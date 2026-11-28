@@ -878,7 +878,10 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
     last_scan_ = scan;
     has_last_scan_ = true;
 
+    const auto t_scan0 = std::chrono::steady_clock::now();
     const CoreOutput out = core_->on_scan(scan);
+    const double scan_ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - t_scan0).count();
     if (out.state == LocState::TRACKING && out.accepted) {
       global_retry_gate_.reset();
     }
@@ -900,7 +903,7 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
     } else {
       stable_tracking_count_ = 0;
     }
-    snap = buildSnapshotLocked(out, odom_stale);
+    snap = buildSnapshotLocked(out, odom_stale, scan_ms);
   }
 
   publishOutputs(snap, scan_stamp.nanoseconds() == 0 ? now() : scan_stamp);
@@ -1109,11 +1112,14 @@ void LocalizerNode::onNoMotionUpdate(
       return;
     }
     active_scan_stamp_s_ = update_stamp.seconds();
+    const auto t_scan0 = std::chrono::steady_clock::now();
     const CoreOutput out = core_->on_scan(last_scan_);
+    const double scan_ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - t_scan0).count();
     if (blackbox_) {
       blackbox_->record_scan(active_scan_stamp_s_, last_scan_, out);
     }
-    snap = buildSnapshotLocked(out, false);
+    snap = buildSnapshotLocked(out, false, scan_ms);
   }
   publishOutputs(snap, update_stamp);
 }
@@ -1152,10 +1158,22 @@ void LocalizerNode::onTfKeepaliveTimer()
 }
 
 LocalizerNode::OutputSnapshot LocalizerNode::buildSnapshotLocked(
-  const CoreOutput & out, bool odom_stale) const
+  const CoreOutput & out, bool odom_stale, double scan_ms) const
 {
   OutputSnapshot snap;
   snap.out = out;
+  snap.scan_ms = scan_ms;
+  if (core_) {
+    snap.gyro_bias = core_->gyro_bias();
+  }
+  if (global_worker_) {
+    snap.worker_busy = global_worker_->is_busy();
+    snap.worker_completed = global_worker_->completed_count();
+    snap.worker_dropped = global_worker_->dropped_count();
+  }
+  if (blackbox_) {
+    snap.blackbox_dumps = blackbox_->dump_count();
+  }
   snap.publish_tf = tf_broadcast_ && core_ &&
     core_->state() != LocState::UNINIT;
   if (snap.publish_tf) {
@@ -1312,6 +1330,24 @@ void LocalizerNode::publishOutputs(
     st.values.push_back(kv);
     kv.key = "tf_broadcast";
     kv.value = snap.tf_broadcast ? "1" : "0";
+    st.values.push_back(kv);
+    kv.key = "scan_ms";
+    kv.value = std::to_string(snap.scan_ms);
+    st.values.push_back(kv);
+    kv.key = "gyro_bias";
+    kv.value = std::to_string(snap.gyro_bias);
+    st.values.push_back(kv);
+    kv.key = "worker_busy";
+    kv.value = snap.worker_busy ? "1" : "0";
+    st.values.push_back(kv);
+    kv.key = "worker_completed";
+    kv.value = std::to_string(snap.worker_completed);
+    st.values.push_back(kv);
+    kv.key = "worker_dropped";
+    kv.value = std::to_string(snap.worker_dropped);
+    st.values.push_back(kv);
+    kv.key = "blackbox_dumps";
+    kv.value = std::to_string(snap.blackbox_dumps);
     st.values.push_back(kv);
     da.status.push_back(st);
     status_pub_->publish(da);

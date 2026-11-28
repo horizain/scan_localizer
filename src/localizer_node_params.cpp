@@ -37,6 +37,34 @@ bool isFiniteNonNegative(double v)
 {
   return std::isfinite(v) && v >= 0.0;
 }
+
+bool isReadOnlyAfterConfigure(const std::string & name)
+{
+  return name == "autostart" ||
+         name == "map_topic" ||
+         name == "scan_topic" ||
+         name == "odom_topic" ||
+         name == "imu_topic" ||
+         name == "initialpose_topic" ||
+         name == "pose_topic" ||
+         name == "status_topic" ||
+         name == "hypotheses_topic" ||
+         name == "global_hypotheses_topic" ||
+         name == "map_path_topic" ||
+         name == "global_relocalize_service" ||
+         name == "set_fine_mode_service" ||
+         name == "nomotion_update_service" ||
+         name == "base_frame" ||
+         name == "odom_frame" ||
+         name == "map_frame" ||
+         name == "map_yaml" ||
+         name == "likelihood_sigma" ||
+         name == "ndt_voxel" ||
+         name == "tf_publish_rate" ||
+         name == "global_async" ||
+         name == "blackbox_enabled" ||
+         name == "blackbox_output_dir";
+}
 }  // namespace
 
 void LocalizerNode::declareParameters()
@@ -325,6 +353,10 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   std::lock_guard<std::mutex> lk(state_mtx_);
   CoreConfig next_cfg = core_cfg_;
   bool next_use_global = use_global_search_;
+  double next_global_max_time_ms = global_max_time_ms_;
+  int next_global_worker_nice = global_worker_nice_;
+  double next_global_retry_cooldown = global_retry_cooldown_s_;
+  double next_global_retry_move = global_retry_move_m_;
   double next_tf_tol = transform_tolerance_;
   bool next_tf_broadcast = tf_broadcast_;
   double next_tf_lookup_timeout = tf_lookup_timeout_;
@@ -340,6 +372,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   std::string next_matcher = matcher_name_;
   bool matcher_changed = false;
   bool core_changed = false;
+  bool worker_changed = false;
 
   auto reject = [&res](const std::string & msg) {
       res.successful = false;
@@ -349,6 +382,9 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
 
   for (const auto & p : params) {
     const std::string & name = p.get_name();
+    if (isReadOnlyAfterConfigure(name)) {
+      return reject("parameter '" + name + "' is read-only after configure()");
+    }
     if (name == "matcher") {
       const std::string val = p.as_string();
       if (!isValidMatcherName(val)) {
@@ -357,14 +393,6 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
       if (val != next_matcher) {
         next_matcher = val;
         matcher_changed = true;
-      }
-    } else if (name == "likelihood_sigma") {
-      if (!isFinitePositive(p.as_double())) {
-        return reject("likelihood_sigma must be > 0");
-      }
-    } else if (name == "ndt_voxel") {
-      if (!isFinitePositive(p.as_double())) {
-        return reject("ndt_voxel must be > 0");
       }
     } else if (name == "min_inlier_ratio") {
       const double v = p.as_double();
@@ -495,12 +523,83 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
         return reject("tf_lookup_timeout must be >= 0");
       }
       next_tf_lookup_timeout = v;
-    } else if (name == "tf_publish_rate") {
-      if (!isFiniteNonNegative(p.as_double())) {
-        return reject("tf_publish_rate must be >= 0");
-      }
     } else if (name == "use_global_search") {
       next_use_global = p.as_bool();
+    } else if (name == "global_max_time_ms") {
+      const double v = p.as_double();
+      if (!isFiniteNonNegative(v)) {
+        return reject("global_max_time_ms must be >= 0");
+      }
+      next_global_max_time_ms = v;
+      worker_changed = true;
+    } else if (name == "global_worker_nice") {
+      const int v = static_cast<int>(p.as_int());
+      if (v < -20 || v > 19) {
+        return reject("global_worker_nice must be in [-20, 19]");
+      }
+      next_global_worker_nice = v;
+      worker_changed = true;
+    } else if (name == "global_retry_cooldown_s") {
+      const double v = p.as_double();
+      if (!isFiniteNonNegative(v)) {
+        return reject("global_retry_cooldown_s must be >= 0");
+      }
+      next_global_retry_cooldown = v;
+    } else if (name == "global_retry_move_m") {
+      const double v = p.as_double();
+      if (!isFiniteNonNegative(v)) {
+        return reject("global_retry_move_m must be >= 0");
+      }
+      next_global_retry_move = v;
+    } else if (name == "min_pred_trans_var") {
+      const double v = p.as_double();
+      if (!isFiniteNonNegative(v)) {
+        return reject("min_pred_trans_var must be >= 0");
+      }
+      next_cfg.min_pred_trans_var = v;
+      core_changed = true;
+    } else if (name == "min_pred_rot_var") {
+      const double v = p.as_double();
+      if (!isFiniteNonNegative(v)) {
+        return reject("min_pred_rot_var must be >= 0");
+      }
+      next_cfg.min_pred_rot_var = v;
+      core_changed = true;
+    } else if (name == "mahal_soft_min_score") {
+      const double v = p.as_double();
+      if (!std::isfinite(v) || v < 0.0 || v > 1.0) {
+        return reject("mahal_soft_min_score must be in [0, 1]");
+      }
+      next_cfg.mahal_soft_min_score = v;
+      core_changed = true;
+    } else if (name == "mahal_soft_min_inlier") {
+      const double v = p.as_double();
+      if (!std::isfinite(v) || v < 0.0 || v > 1.0) {
+        return reject("mahal_soft_min_inlier must be in [0, 1]");
+      }
+      next_cfg.mahal_soft_min_inlier = v;
+      core_changed = true;
+    } else if (name == "mahal_soft_max_cond") {
+      const double v = p.as_double();
+      if (!isFinitePositive(v)) {
+        return reject("mahal_soft_max_cond must be > 0");
+      }
+      next_cfg.mahal_soft_max_cond = v;
+      core_changed = true;
+    } else if (name == "odom_jump_max_trans") {
+      const double v = p.as_double();
+      if (!isFiniteNonNegative(v)) {
+        return reject("odom_jump_max_trans must be >= 0");
+      }
+      next_cfg.odom_jump_max_trans = v;
+      core_changed = true;
+    } else if (name == "odom_jump_max_rot") {
+      const double v = p.as_double();
+      if (!isFiniteNonNegative(v)) {
+        return reject("odom_jump_max_rot must be >= 0");
+      }
+      next_cfg.odom_jump_max_rot = v;
+      core_changed = true;
     } else if (name == "scan_subsample") {
       const int v = static_cast<int>(p.as_int());
       if (v < 1) {
@@ -573,6 +672,10 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   core_cfg_ = next_cfg;
   fine_cfg_ = buildFineConfig(core_cfg_);
   use_global_search_ = next_use_global;
+  global_max_time_ms_ = next_global_max_time_ms;
+  global_worker_nice_ = next_global_worker_nice;
+  global_retry_cooldown_s_ = next_global_retry_cooldown;
+  global_retry_move_m_ = next_global_retry_move;
   transform_tolerance_ = next_tf_tol;
   tf_broadcast_ = next_tf_broadcast;
   tf_lookup_timeout_ = next_tf_lookup_timeout;
@@ -588,6 +691,15 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
 
   if (core_changed && core_) {
     core_->set_options(fine_on_ ? fine_cfg_ : core_cfg_);
+  }
+  if (worker_changed && global_worker_) {
+    GlobalWorkerConfig wcfg;
+    wcfg.beams_subsample = 3;
+    wcfg.ang_step = 0.0;
+    wcfg.n_hypotheses = 8;
+    wcfg.max_time_ms = global_max_time_ms_;
+    wcfg.nice_value = global_worker_nice_;
+    global_worker_->update_config(wcfg);
   }
 
   return res;

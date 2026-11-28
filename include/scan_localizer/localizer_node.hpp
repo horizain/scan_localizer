@@ -35,6 +35,8 @@
 //   localizer/nomotion_update    std_srvs/Empty（静止强制更新）
 // ============================================================================
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -94,6 +96,12 @@ private:
     std::string odom_frame;
     std::string base_frame;
     std::vector<Pose2> hypotheses;
+    double scan_ms{0.0};
+    double gyro_bias{0.0};
+    bool worker_busy{false};
+    std::uint64_t worker_completed{0};
+    std::uint64_t worker_dropped{0};
+    std::size_t blackbox_dumps{0};
   };
 
   // 工具方法
@@ -143,7 +151,7 @@ private:
 
   // 构造快照并在锁外发布 TF / 位姿 / 诊断 / 假设
   OutputSnapshot buildSnapshotLocked(
-    const CoreOutput & out, bool odom_stale) const;
+    const CoreOutput & out, bool odom_stale, double scan_ms = 0.0) const;
   void publishOutputs(
     const OutputSnapshot & snap, const rclcpp::Time & stamp);
 

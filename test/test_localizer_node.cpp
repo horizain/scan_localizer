@@ -638,6 +638,23 @@ TEST_F(LocalizerNodeTest, TfKeepaliveAndDynamicParameters)
   EXPECT_FALSE(bad_gate.successful);
   EXPECT_FALSE(bad_gate.reason.empty());
 
+  auto hot_res = node->set_parameters({
+      rclcpp::Parameter("global_max_time_ms", 180.0),
+      rclcpp::Parameter("min_pred_trans_var", 1.0e-4),
+      rclcpp::Parameter("mahal_soft_min_score", 0.88),
+      rclcpp::Parameter("odom_jump_max_trans", 0.35),
+    });
+  for (const auto & r : hot_res) {
+    EXPECT_TRUE(r.successful) << r.reason;
+  }
+
+  auto ro_sigma = node->set_parameter(rclcpp::Parameter("likelihood_sigma", 0.30));
+  EXPECT_FALSE(ro_sigma.successful);
+  EXPECT_FALSE(ro_sigma.reason.empty());
+  auto ro_bb = node->set_parameter(rclcpp::Parameter("blackbox_enabled", true));
+  EXPECT_FALSE(ro_bb.successful);
+  EXPECT_FALSE(ro_bb.reason.empty());
+
   std::atomic<int> tf_count{0};
   auto tf_sub = helper->create_subscription<tf2_msgs::msg::TFMessage>(
     "/tf", 50,
