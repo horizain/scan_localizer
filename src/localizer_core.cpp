@@ -412,17 +412,45 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   P4_pred = 0.5 * (P4_pred + P4_pred.transpose());
 
   // ---------- 协方差驱动自适应搜窗 + 匹配 ----------
+  auto adapt_wide_coarse_step = [](MatchOptions & opt, const MatchOptions & base) {
+      constexpr double kMaxWideStepLin = 0.06;
+      constexpr double kMaxWideStepAng = 0.04;
+      if (opt.window_lin > 0.25 && base.step_lin > 0.0) {
+        opt.step_lin = std::clamp(
+          opt.window_lin / 10.0, base.step_lin, std::max(base.step_lin, kMaxWideStepLin));
+      }
+      if (opt.window_ang > 0.15 && base.step_ang > 0.0) {
+        opt.step_ang = std::clamp(
+          opt.window_ang / 15.0, base.step_ang, std::max(base.step_ang, kMaxWideStepAng));
+      }
+    };
   MatchOptions active_opt = cfg_.match_opt;
+  const double base_wlin = cfg_.match_opt.window_lin;
+  const double base_wang = cfg_.match_opt.window_ang;
   if (odom_jump) {
-    const double base_wlin = cfg_.match_opt.window_lin;
-    const double base_wang = cfg_.match_opt.window_ang;
-    active_opt.window_lin = std::clamp(
-      std::max(2.0 * base_wlin, raw_dtrans + 0.10), base_wlin, 0.60);
-    active_opt.window_ang = std::clamp(
-      std::max(2.0 * base_wang, raw_drot + 0.10), base_wang, 0.60);
+    // 两段式跳变试探（先窄后宽）：先用常规窗口快速试探 pred，
+    // 真实长步长/低频扫描且里程计准确时一次窄窗即可高置信命中，避免每帧扩窗拖垮实时性；
+    // 仅当窄窗未达高置信门槛时，再扩窗重搜 pred 并在必要时回退至静止先验 last_pose_。
+    if (cfg_.adaptive_window && state_ == LocState::TRACKING && reject_streak_ == 0) {
+      const double nq_t = raw_dtrans * cfg_.odom_trans_var_per_m +
+        raw_drot * cfg_.odom_trans_var_per_rad;
+      const double nq_r = raw_dtrans * cfg_.odom_rot_var_per_m +
+        raw_drot * (imu_used ? cfg_.imu_rot_var_per_rad : cfg_.odom_rot_var_per_rad) +
+        ((imu_used && dt_imu > 0.0) ? dt_imu * cfg_.imu_rot_var_per_rad : 0.0);
+      const double base_p_var = std::max(0.0, std::max(P4_(0, 0), P4_(1, 1)));
+      const double base_a_var = std::max(0.0, P4_(2, 2));
+      const double n_pos_std = std::sqrt(
+        std::max(
+          cfg_.min_pred_trans_var,
+          base_p_var + nq_t + raw_dtrans * raw_dtrans * base_a_var));
+      const double n_ang_std = std::sqrt(
+        std::max(cfg_.min_pred_rot_var, base_a_var + nq_r));
+      active_opt.window_lin = std::clamp(
+        3.5 * n_pos_std + 0.03, std::max(0.06, 0.55 * base_wlin), base_wlin);
+      active_opt.window_ang = std::clamp(
+        3.5 * n_ang_std + 0.02, std::max(0.04, 0.55 * base_wang), base_wang);
+    }
   } else if (cfg_.adaptive_window) {
-    const double base_wlin = cfg_.match_opt.window_lin;
-    const double base_wang = cfg_.match_opt.window_ang;
     const double pos_std = std::sqrt(
       std::max(0.0, std::max(P4_pred(0, 0), P4_pred(1, 1))));
     const double ang_std = std::sqrt(std::max(0.0, P4_pred(2, 2)));
@@ -443,6 +471,7 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
         std::max(3.5 * pos_std + 0.05, streak_scale * base_wlin), base_wlin, max_wlin);
       active_opt.window_ang = std::clamp(
         std::max(3.5 * ang_std + 0.04, streak_scale * base_wang), base_wang, max_wang);
+      adapt_wide_coarse_step(active_opt, cfg_.match_opt);
     }
   }
   MatchResult mr = matcher_->match(*field_, pred, *active_scan, active_opt);
@@ -454,40 +483,74 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
              r.covariance.allFinite();
     };
   bool odom_jump_fallback = false;
+  ScanObservation obs;
+  bool obs_evaluated = false;
   if (odom_jump && first_fix_) {
-    const bool pred_ok = is_mr_finite(mr) &&
+    const bool narrow_in_box = is_mr_finite(mr) &&
       mr.score >= cfg_.min_score &&
       mr.inlier_ratio >= cfg_.min_inlier_ratio &&
-      std::hypot(mr.pose.x - pred.x, mr.pose.y - pred.y) <= active_opt.window_lin;
-    if (!pred_ok) {
-      const MatchResult fb = matcher_->match(*field_, last_pose_, *active_scan, active_opt);
-      if (is_mr_finite(fb) &&
-        (!is_mr_finite(mr) || fb.score > mr.score + 0.05 ||
-        std::hypot(fb.pose.x - last_pose_.x, fb.pose.y - last_pose_.y) <
-        std::hypot(mr.pose.x - pred.x, mr.pose.y - pred.y)))
-      {
-        mr = fb;
-        pred = last_pose_;
-        odom_jump_fallback = true;
-        // 回退至静止先验 last_pose_ 时不应用 delta.theta，因此不做 b_g->theta 交叉耦合
-        Eigen::Matrix4d Q_fb = Eigen::Matrix4d::Zero();
-        const double q_fb_t = std::max(0.0, cfg_.odomless_trans_var);
-        const double q_fb_r = std::max(0.0, cfg_.odomless_rot_var);
-        Q_fb(0, 0) = q_fb_t;
-        Q_fb(1, 1) = q_fb_t;
-        Q_fb(2, 2) = q_fb_r;
-        if (imu_used && dt_imu > 0.0) {
-          Q_fb(3, 3) = std::max(0.0, cfg_.gyro_bias_rw_var_per_s) * dt_imu;
+      std::hypot(mr.pose.x - pred.x, mr.pose.y - pred.y) <= active_opt.window_lin + 1e-6 &&
+      std::abs(wrap_angle(mr.pose.theta - pred.theta)) <= active_opt.window_ang + 1e-6;
+    bool narrow_ok = false;
+    if (narrow_in_box) {
+      obs = evaluate_observation(
+        *field_, mr.pose, *active_scan, mr.score, mr.inlier_ratio,
+        cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);
+      obs_evaluated = true;
+      const double probe_min_score = std::max(cfg_.min_score, 0.70);
+      const double probe_min_inlier = std::max(cfg_.min_inlier_ratio, 0.70);
+      narrow_ok = (obs.wall_visibility >= cfg_.min_wall_visibility) &&
+        (obs.static_score >= probe_min_score) &&
+        (obs.static_inlier >= probe_min_inlier);
+    }
+    if (!narrow_ok) {
+      obs_evaluated = false;
+      MatchOptions wide_opt = cfg_.match_opt;
+      wide_opt.window_lin = std::clamp(
+        std::max(2.0 * base_wlin, raw_dtrans + 0.10), base_wlin, 0.60);
+      wide_opt.window_ang = std::clamp(
+        std::max(2.0 * base_wang, raw_drot + 0.10), base_wang, 0.60);
+      adapt_wide_coarse_step(wide_opt, cfg_.match_opt);
+      active_opt = wide_opt;
+
+      const MatchResult mr_wide = matcher_->match(*field_, pred, *active_scan, wide_opt);
+      if (is_mr_finite(mr_wide) && (!is_mr_finite(mr) || mr_wide.score >= mr.score)) {
+        mr = mr_wide;
+      }
+      const bool pred_ok = is_mr_finite(mr) &&
+        mr.score >= cfg_.min_score &&
+        mr.inlier_ratio >= cfg_.min_inlier_ratio &&
+        std::hypot(mr.pose.x - pred.x, mr.pose.y - pred.y) <= wide_opt.window_lin;
+      if (!pred_ok) {
+        const MatchResult fb = matcher_->match(*field_, last_pose_, *active_scan, wide_opt);
+        if (is_mr_finite(fb) &&
+          (!is_mr_finite(mr) || fb.score > mr.score + 0.05 ||
+          std::hypot(fb.pose.x - last_pose_.x, fb.pose.y - last_pose_.y) <
+          std::hypot(mr.pose.x - pred.x, mr.pose.y - pred.y)))
+        {
+          mr = fb;
+          pred = last_pose_;
+          odom_jump_fallback = true;
+          // 回退至静止先验 last_pose_ 时不应用 delta.theta，因此不做 b_g->theta 交叉耦合
+          Eigen::Matrix4d Q_fb = Eigen::Matrix4d::Zero();
+          const double q_fb_t = std::max(0.0, cfg_.odomless_trans_var);
+          const double q_fb_r = std::max(0.0, cfg_.odomless_rot_var);
+          Q_fb(0, 0) = q_fb_t;
+          Q_fb(1, 1) = q_fb_t;
+          Q_fb(2, 2) = q_fb_r;
+          if (imu_used && dt_imu > 0.0) {
+            Q_fb(3, 3) = std::max(0.0, cfg_.gyro_bias_rw_var_per_s) * dt_imu;
+          }
+          P4_pred = P4_ + Q_fb;
+          if (cfg_.min_pred_trans_var > 0.0) {
+            P4_pred(0, 0) = std::max(P4_pred(0, 0), cfg_.min_pred_trans_var);
+            P4_pred(1, 1) = std::max(P4_pred(1, 1), cfg_.min_pred_trans_var);
+          }
+          if (cfg_.min_pred_rot_var > 0.0) {
+            P4_pred(2, 2) = std::max(P4_pred(2, 2), cfg_.min_pred_rot_var);
+          }
+          P4_pred = 0.5 * (P4_pred + P4_pred.transpose());
         }
-        P4_pred = P4_ + Q_fb;
-        if (cfg_.min_pred_trans_var > 0.0) {
-          P4_pred(0, 0) = std::max(P4_pred(0, 0), cfg_.min_pred_trans_var);
-          P4_pred(1, 1) = std::max(P4_pred(1, 1), cfg_.min_pred_trans_var);
-        }
-        if (cfg_.min_pred_rot_var > 0.0) {
-          P4_pred(2, 2) = std::max(P4_pred(2, 2), cfg_.min_pred_rot_var);
-        }
-        P4_pred = 0.5 * (P4_pred + P4_pred.transpose());
       }
     }
   }
@@ -496,8 +559,7 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   }
   const bool mr_finite = is_mr_finite(mr);
   // 正交观测评估：几何贴合、前景动态遮挡、硬穿墙矛盾、前沿覆盖度完全解耦
-  ScanObservation obs;
-  if (mr_finite) {
+  if (mr_finite && !obs_evaluated) {
     obs = evaluate_observation(
       *field_, mr.pose, *active_scan, mr.score, mr.inlier_ratio,
       cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);

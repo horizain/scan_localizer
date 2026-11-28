@@ -187,6 +187,9 @@ public:
     return swmax_u8_[static_cast<std::size_t>(level)].data();
   }
   const std::uint8_t * likeDataU8() const {return poolDataU8(0);}
+  // 零检查只读 float 似然场 / SDF 指针（与 likelihood / sdf 数值严格一致）
+  const float * likeData() const {return valid_ ? like_.data() : nullptr;}
+  const float * sdfData() const {return valid_ ? sdf_cells_.data() : nullptr;}
 
   // 预计算可通行空间（0 <= cell <= occupied_thresh）包围盒与 O(1) 块存在性查询
   std::size_t freeCells() const {return free_cells_;}

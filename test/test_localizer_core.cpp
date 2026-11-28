@@ -1662,3 +1662,74 @@ TEST(LocalizerCoreTest, ClampedUpdateScalesCovarianceAndTinyAngStepGuardsOverflo
   ASSERT_TRUE(out_c.accepted);
   EXPECT_GT(out_c.covariance(0, 0), out_u.covariance(0, 0));
 }
+
+TEST(LocalizerCoreTest, OdomJumpNarrowProbeFastPathAndWideEscalationWithAdaptedStep)
+{
+  class RecordingMatcher : public sloc::Matcher {
+public:
+    explicit RecordingMatcher(std::shared_ptr<sloc::Matcher> inner)
+    : inner_(std::move(inner)) {}
+
+    mutable std::vector<sloc::MatchOptions> seen_opts;
+
+    sloc::MatchResult match(
+      const sloc::MapField & field, const sloc::Pose2 & prior,
+      const sloc::Scan & scan, const sloc::MatchOptions & opt) const override
+    {
+      seen_opts.push_back(opt);
+      return inner_->match(field, prior, scan, opt);
+    }
+
+private:
+    std::shared_ptr<sloc::Matcher> inner_;
+  };
+
+  const auto & wf = shared_warehouse();
+  std::mt19937 rng(123);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.noise_std = 0.01;
+
+  auto comp = sloc::make_matcher("composed", &wf.grid, 0.5);
+  auto rec = std::make_shared<RecordingMatcher>(comp);
+
+  sloc::CoreConfig cfg;
+  cfg.match_opt.window_lin = 0.25;
+  cfg.match_opt.window_ang = 0.10;
+  cfg.match_opt.step_lin = 0.03;
+  cfg.match_opt.step_ang = 0.02;
+  cfg.odom_jump_max_trans = 0.30;
+  cfg.odom_jump_max_rot = 0.45;
+  cfg.anomaly_window = 0;
+
+  sloc::LocalizerCore core(cfg);
+  core.set_map(wf.field);
+  core.set_matcher(rec);
+  const sloc::Pose2 p0(5.0, 13.5, 0.0);
+  const sloc::Pose2 p1(6.0, 13.5, 0.0);
+  const sloc::Pose2 p2(6.05, 13.5, 0.0);
+  core.on_odom(p0);
+  core.set_initial_pose(p0, sloc::Cov3::Identity() * 1e-4);
+  ASSERT_TRUE(core.on_scan(sloc::sim::make_scan(wf.grid, p0, scfg, rng)).accepted);
+
+  // 1) Legitimate 1.0m long step with accurate odom: must succeed in 1 narrow probe.
+  rec->seen_opts.clear();
+  core.on_odom(p1);
+  const auto out_long = core.on_scan(sloc::sim::make_scan(wf.grid, p1, scfg, rng));
+  ASSERT_TRUE(out_long.accepted);
+  EXPECT_EQ(rec->seen_opts.size(), 1u);
+  EXPECT_LE(rec->seen_opts.front().window_lin, cfg.match_opt.window_lin + 1e-9);
+  EXPECT_NEAR(out_long.pose.x, p1.x, 0.05);
+
+  // 2) Spurious 0.55m odom glitch while robot only moved 0.05m:
+  //    must escalate to wide window with adapted coarse step and recover near p2.
+  rec->seen_opts.clear();
+  core.on_odom(sloc::Pose2(p1.x + 0.55, p1.y, 0.0));
+  const auto out_glitch = core.on_scan(sloc::sim::make_scan(wf.grid, p2, scfg, rng));
+  ASSERT_TRUE(out_glitch.accepted);
+  ASSERT_GE(rec->seen_opts.size(), 2u);
+  EXPECT_LE(rec->seen_opts.front().window_lin, cfg.match_opt.window_lin + 1e-9);
+  EXPECT_GE(rec->seen_opts.back().window_lin, 0.55 - 1e-9);
+  EXPECT_GT(rec->seen_opts.back().step_lin, cfg.match_opt.step_lin);
+  EXPECT_NEAR(out_glitch.pose.x, p2.x, 0.06);
+}

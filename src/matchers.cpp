@@ -41,6 +41,30 @@ inline bool pt_is_finite(const Vec2 & pt)
   return std::isfinite(pt.x()) && std::isfinite(pt.y());
 }
 
+// L1 常驻分段线性查表近似 exp(-u)（u >= 0，最大绝对误差 < 8e-6，消除细轮 libm exp 调用开销）
+inline double fast_neg_exp(double u)
+{
+  constexpr int kLutSize = 2048;
+  constexpr double kMaxU = 16.0;
+  constexpr double kScale = static_cast<double>(kLutSize) / kMaxU;
+  static const std::array<float, kLutSize + 1> kLut = []() {
+      std::array<float, kLutSize + 1> tbl{};
+      for (int i = 0; i <= kLutSize; ++i) {
+        tbl[static_cast<std::size_t>(i)] =
+          static_cast<float>(std::exp(-static_cast<double>(i) / kScale));
+      }
+      return tbl;
+    }();
+  if (!(u >= 0.0)) {return (u <= 0.0) ? 1.0 : 0.0;}
+  const double pos = u * kScale;
+  if (pos >= static_cast<double>(kLutSize)) {return 0.0;}
+  const int idx = static_cast<int>(pos);
+  const double frac = pos - static_cast<double>(idx);
+  const float a = kLut[static_cast<std::size_t>(idx)];
+  const float b = kLut[static_cast<std::size_t>(idx + 1)];
+  return static_cast<double>(a) + frac * static_cast<double>(b - a);
+}
+
 // 平均似然 + 内点率
 inline void eval_stats(
   const MapField & f, const Pose2 & p, const Scan & scan,
@@ -226,6 +250,29 @@ MatchResult CorrelativeMatcher::match(
   std::vector<std::array<double, 4>> coarse_poses;    // (s, x, y, θ)
   std::vector<Eigen::Vector2d> cells;
   cells.reserve(valid_pts.size());
+  std::vector<const float *> inner_rows;
+  std::vector<double> inner_xs;
+  std::vector<const float *> edge_rows;
+  std::vector<double> edge_xs;
+  std::vector<const float *> fine_row0;
+  std::vector<const float *> fine_row1;
+  std::vector<double> fine_xs;
+  std::vector<double> fine_fy;
+  inner_rows.reserve(valid_pts.size());
+  inner_xs.reserve(valid_pts.size());
+  edge_rows.reserve(valid_pts.size());
+  edge_xs.reserve(valid_pts.size());
+  fine_row0.reserve(valid_pts.size());
+  fine_row1.reserve(valid_pts.size());
+  fine_xs.reserve(valid_pts.size());
+  fine_fy.reserve(valid_pts.size());
+  const float * const like_ptr = field.likeData();
+  const float * const sdf_ptr = field.sdfData();
+  const int grid_w = grid->width;
+  const int grid_h = grid->height;
+  const bool fast_fine_ok = (sdf_ptr != nullptr && grid_w > 1 && grid_h > 1);
+  const double inv_res = 1.0 / grid->resolution;
+  const double max_x_bound = static_cast<double>(grid_w) - 0.5;
   const double inv_2sig2 =
     0.5 / std::max(field.sigma_m_ * field.sigma_m_, 1e-6);
   const double max_gx = static_cast<double>(grid->width - 1);
@@ -254,6 +301,12 @@ MatchResult CorrelativeMatcher::match(
     const double cx = round == 0 ? prior.x : best_x;
     const double cy = round == 0 ? prior.y : best_y;
     const double cth = round == 0 ? prior_th : best_th;
+    const double offx_0 =
+      (cx - 0.5 * (n_x - 1) * lin_step - prior.x) * inv_res;
+    const double offx_last =
+      (cx + 0.5 * (n_x - 1) * lin_step - prior.x) * inv_res;
+    const double offx_lo = std::min(offx_0, offx_last);
+    const double offx_hi = std::max(offx_0, offx_last);
     if (round == 0) {
       coarse_poses.reserve(
         static_cast<std::size_t>(n_a) *
@@ -276,18 +329,94 @@ MatchResult CorrelativeMatcher::match(
         const double local_dy = (yi - 0.5 * (n_y - 1)) * lin_step;
         const double cand_y = cy + local_dy;
         const double dy = cand_y - prior.y;
-        const double offy = dy / grid->resolution;
+        const double offy = dy * inv_res;
+        if (round == 0 && like_ptr != nullptr) {
+          inner_rows.clear();
+          inner_xs.clear();
+          edge_rows.clear();
+          edge_xs.clear();
+          constexpr double kSafeEps = 1e-6;
+          for (const auto & cel : cells) {
+            const int iy = static_cast<int>(std::lround(cel.y() + offy));
+            if (iy < 0 || iy >= grid_h) {continue;}
+            const float * const row = like_ptr +
+              static_cast<std::size_t>(iy) * static_cast<std::size_t>(grid_w);
+            const double cx_f = cel.x();
+            const bool is_inner =
+              cx_f + offx_lo > -0.5 + kSafeEps &&
+              cx_f + offx_hi < max_x_bound - kSafeEps;
+            const bool is_edge =
+              !is_inner &&
+              cx_f + offx_hi > -0.5 - kSafeEps &&
+              cx_f + offx_lo < max_x_bound + kSafeEps;
+            if (is_inner) {
+              inner_rows.push_back(row);
+              inner_xs.push_back(cx_f);
+            } else if (is_edge) {
+              edge_rows.push_back(row);
+              edge_xs.push_back(cx_f);
+            }
+          }
+        } else if (round == 1 && fast_fine_ok) {
+          fine_row0.clear();
+          fine_row1.clear();
+          fine_xs.clear();
+          fine_fy.clear();
+          for (const auto & cel : cells) {
+            const double gy = cel.y() + offy;
+            if (gy < 0.0 || gy > max_gy) {continue;}
+            const double cx_f = cel.x();
+            if (cx_f + offx_hi < 0.0 || cx_f + offx_lo > max_gx) {continue;}
+            const int y0 = std::min(static_cast<int>(gy), grid_h - 2);
+            const std::size_t r0 =
+              static_cast<std::size_t>(y0) * static_cast<std::size_t>(grid_w);
+            fine_row0.push_back(sdf_ptr + r0);
+            fine_row1.push_back(sdf_ptr + r0 + static_cast<std::size_t>(grid_w));
+            fine_xs.push_back(cx_f);
+            fine_fy.push_back(gy - static_cast<double>(y0));
+          }
+        }
+        const std::size_t n_in = inner_rows.size();
+        const std::size_t n_ed = edge_rows.size();
+        const std::size_t n_fine = fine_xs.size();
         for (int xi = 0; xi < n_x; ++xi) {
           const double local_dx = (xi - 0.5 * (n_x - 1)) * lin_step;
           const double cand_x = cx + local_dx;
           const double dx = cand_x - prior.x;
-          const double offx = dx / grid->resolution;
+          const double offx = dx * inv_res;
           double sc = 0.0;
-          if (round == 0) {
+          if (round == 0 && like_ptr != nullptr) {
+            const double offx_half = offx + 0.5;
+            for (std::size_t k = 0; k < n_in; ++k) {
+              sc += inner_rows[k][static_cast<int>(inner_xs[k] + offx_half)];
+            }
+            for (std::size_t k = 0; k < n_ed; ++k) {
+              const int ix = static_cast<int>(std::lround(edge_xs[k] + offx));
+              if (ix >= 0 && ix < grid_w) {
+                sc += edge_rows[k][ix];
+              }
+            }
+          } else if (round == 0) {
             for (const auto & cel : cells) {
               sc += field.likelihood(
                 static_cast<int>(std::lround(cel.x() + offx)),
                 static_cast<int>(std::lround(cel.y() + offy)));
+            }
+          } else if (fast_fine_ok) {
+            for (std::size_t k = 0; k < n_fine; ++k) {
+              const double gx = fine_xs[k] + offx;
+              if (gx < 0.0 || gx > max_gx) {continue;}
+              const int x0 = std::min(static_cast<int>(gx), grid_w - 2);
+              const double fx = gx - static_cast<double>(x0);
+              const double fy = fine_fy[k];
+              const float * const r0 = fine_row0[k];
+              const float * const r1 = fine_row1[k];
+              const double top = static_cast<double>(r0[x0]) +
+                fx * static_cast<double>(r0[x0 + 1] - r0[x0]);
+              const double bot = static_cast<double>(r1[x0]) +
+                fx * static_cast<double>(r1[x0 + 1] - r1[x0]);
+              const double r = top + fy * (bot - top);
+              sc += fast_neg_exp(r * r * inv_2sig2);
             }
           } else {
             for (const auto & cel : cells) {
