@@ -5,9 +5,9 @@
   <version>1.0.0</version>
   <description>
     生产级 2D 激光已知地图定位：SDF 似然场 + 两级扫描匹配（correlative 捕获
-    + field-GN 精修）+ 三门限状态机 + 分支定界全局重定位。算法核心与 ROS
-    解耦，可独立单测/基准；含仿真端到端集成测试与组件对比基准
-    （correlative / field-GN / ICP-P2P / NDT / PF）。
+    + field-GN 精修）+ 4D EKF 五道正交门控状态机 + 分支定界异步全局重定位
+    与零堆分配黑盒录制。算法核心与 ROS 解耦，支持独立 CMake 构建、单测与
+    组件对比基准（correlative / field-GN / ICP-P2P / NDT / PF）。
   </description>
   <maintainer email="dingruijian2021@163.com">ruijianding</maintainer>
   <license>Apache-2.0</license>

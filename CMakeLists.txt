@@ -11,20 +11,27 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-find_package(ament_cmake REQUIRED)
+option(SLOC_BUILD_ROS "Build ROS 2 lifecycle node and ament integration" ON)
+
 find_package(Eigen3 REQUIRED)
 find_package(Threads REQUIRED)
-find_package(rclcpp REQUIRED)
-find_package(rclcpp_lifecycle REQUIRED)
-find_package(rclcpp_components REQUIRED)
-find_package(sensor_msgs REQUIRED)
-find_package(nav_msgs REQUIRED)
-find_package(geometry_msgs REQUIRED)
-find_package(diagnostic_msgs REQUIRED)
-find_package(lifecycle_msgs REQUIRED)
-find_package(std_msgs REQUIRED)
-find_package(std_srvs REQUIRED)
-find_package(tf2_ros REQUIRED)
+
+if(SLOC_BUILD_ROS)
+  find_package(ament_cmake REQUIRED)
+  find_package(rclcpp REQUIRED)
+  find_package(rclcpp_lifecycle REQUIRED)
+  find_package(rclcpp_components REQUIRED)
+  find_package(sensor_msgs REQUIRED)
+  find_package(nav_msgs REQUIRED)
+  find_package(geometry_msgs REQUIRED)
+  find_package(diagnostic_msgs REQUIRED)
+  find_package(lifecycle_msgs REQUIRED)
+  find_package(std_msgs REQUIRED)
+  find_package(std_srvs REQUIRED)
+  find_package(tf2_ros REQUIRED)
+else()
+  include(CTest)
+endif()
 
 set(SCAN_LOCALIZER_WARN_FLAGS -Wall -Wextra -Wpedantic)
 
@@ -62,7 +69,7 @@ set_property(TARGET scan_localizer_sim_lib PROPERTY POSITION_INDEPENDENT_CODE ON
 target_compile_options(scan_localizer_sim_lib PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
 
 # ============================================================================
-# 基准测试（组件级对比实验：E1-E10）
+# 基准测试与离线工具（ROS 无关）
 # ============================================================================
 add_executable(scan_localizer_benchmark test/benchmark.cpp)
 target_link_libraries(scan_localizer_benchmark PRIVATE
@@ -70,47 +77,6 @@ target_link_libraries(scan_localizer_benchmark PRIVATE
   scan_localizer_sim_lib
 )
 target_compile_options(scan_localizer_benchmark PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
-
-# ============================================================================
-# ROS 组件节点 + 仿真源
-# ============================================================================
-add_library(localizer_node_component SHARED
-  src/localizer_node.cpp
-  src/localizer_node_params.cpp
-)
-ament_target_dependencies(localizer_node_component PUBLIC
-  rclcpp
-  rclcpp_lifecycle
-  rclcpp_components
-  sensor_msgs
-  nav_msgs
-  geometry_msgs
-  diagnostic_msgs
-  lifecycle_msgs
-  std_msgs
-  std_srvs
-  tf2_ros
-)
-target_link_libraries(localizer_node_component PUBLIC scan_localizer_core)
-target_compile_options(localizer_node_component PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
-rclcpp_components_register_node(localizer_node_component
-  PLUGIN "sloc::LocalizerNode"
-  EXECUTABLE scan_localizer_node
-)
-
-add_executable(scan_localizer_sim src/localizer_sim.cpp)
-ament_target_dependencies(scan_localizer_sim PUBLIC
-  rclcpp
-  geometry_msgs
-  sensor_msgs
-  nav_msgs
-  tf2_ros
-)
-target_link_libraries(scan_localizer_sim PRIVATE
-  scan_localizer_core
-  scan_localizer_sim_lib
-)
-target_compile_options(scan_localizer_sim PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
 
 add_executable(sim_map_export src/sim_map_export.cpp)
 target_link_libraries(sim_map_export PRIVATE
@@ -120,114 +86,138 @@ target_link_libraries(sim_map_export PRIVATE
 target_compile_options(sim_map_export PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
 
 # ============================================================================
-# 安装
+# ROS 2 组件节点与仿真源（SLOC_BUILD_ROS=ON 时启用）
 # ============================================================================
-install(TARGETS scan_localizer_core
-  EXPORT export_${PROJECT_NAME}
-  ARCHIVE DESTINATION lib
-  LIBRARY DESTINATION lib
-  RUNTIME DESTINATION bin
-)
-install(TARGETS localizer_node_component
-  ARCHIVE DESTINATION lib
-  LIBRARY DESTINATION lib
-  RUNTIME DESTINATION bin
-)
-install(TARGETS scan_localizer_benchmark scan_localizer_sim sim_map_export
-  DESTINATION lib/${PROJECT_NAME}
-)
-install(DIRECTORY include/
-  DESTINATION include
-)
-install(DIRECTORY launch config
-  DESTINATION share/${PROJECT_NAME}
-)
+if(SLOC_BUILD_ROS)
+  add_library(localizer_node_component SHARED
+    src/localizer_node.cpp
+    src/localizer_node_params.cpp
+  )
+  ament_target_dependencies(localizer_node_component PUBLIC
+    rclcpp
+    rclcpp_lifecycle
+    rclcpp_components
+    sensor_msgs
+    nav_msgs
+    geometry_msgs
+    diagnostic_msgs
+    lifecycle_msgs
+    std_msgs
+    std_srvs
+    tf2_ros
+  )
+  target_link_libraries(localizer_node_component PUBLIC scan_localizer_core)
+  target_compile_options(localizer_node_component PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
+  rclcpp_components_register_node(localizer_node_component
+    PLUGIN "sloc::LocalizerNode"
+    EXECUTABLE scan_localizer_node
+  )
+
+  add_executable(scan_localizer_sim src/localizer_sim.cpp)
+  ament_target_dependencies(scan_localizer_sim PUBLIC
+    rclcpp
+    geometry_msgs
+    sensor_msgs
+    nav_msgs
+    tf2_ros
+  )
+  target_link_libraries(scan_localizer_sim PRIVATE
+    scan_localizer_core
+    scan_localizer_sim_lib
+  )
+  target_compile_options(scan_localizer_sim PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
+
+  install(TARGETS scan_localizer_core
+    EXPORT export_${PROJECT_NAME}
+    ARCHIVE DESTINATION lib
+    LIBRARY DESTINATION lib
+    RUNTIME DESTINATION bin
+  )
+  install(TARGETS localizer_node_component
+    ARCHIVE DESTINATION lib
+    LIBRARY DESTINATION lib
+    RUNTIME DESTINATION bin
+  )
+  install(TARGETS scan_localizer_benchmark scan_localizer_sim sim_map_export
+    DESTINATION lib/${PROJECT_NAME}
+  )
+  install(PROGRAMS tools/inspect_blackbox.py
+    DESTINATION lib/${PROJECT_NAME}
+  )
+  install(DIRECTORY include/
+    DESTINATION include
+  )
+  install(DIRECTORY launch config
+    DESTINATION share/${PROJECT_NAME}
+  )
+else()
+  install(TARGETS scan_localizer_core
+    ARCHIVE DESTINATION lib
+    LIBRARY DESTINATION lib
+  )
+  install(PROGRAMS tools/inspect_blackbox.py
+    DESTINATION bin
+  )
+  install(DIRECTORY include/
+    DESTINATION include
+  )
+endif()
+
+# ============================================================================
+# 单元测试（统一宏同时支持 ament_add_gtest 与独立 CTest）
+# ============================================================================
+function(sloc_add_gtest target_name src_file)
+  if(SLOC_BUILD_ROS)
+    ament_add_gtest(${target_name} ${src_file})
+    if(TARGET ${target_name})
+      # ament_add_gtest internally uses plain target_link_libraries
+      target_link_libraries(${target_name} ${ARGN})
+      target_compile_options(${target_name} PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
+    endif()
+  else()
+    add_executable(${target_name} ${src_file})
+    target_link_libraries(${target_name} PRIVATE ${ARGN} GTest::gtest GTest::gtest_main)
+    target_compile_options(${target_name} PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
+    add_test(NAME ${target_name} COMMAND ${target_name} --gtest_brief=1)
+  endif()
+endfunction()
 
 if(BUILD_TESTING)
-  find_package(ament_lint_auto REQUIRED)
-  ament_lint_auto_find_test_dependencies()
-
-  find_package(ament_cmake_gtest REQUIRED)
-  ament_add_gtest(test_odom_sync_buffer test/test_odom_sync_buffer.cpp)
-  if(TARGET test_odom_sync_buffer)
-    target_link_libraries(test_odom_sync_buffer scan_localizer_core)
-    target_compile_options(test_odom_sync_buffer PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
+  if(SLOC_BUILD_ROS)
+    find_package(ament_lint_auto REQUIRED)
+    ament_lint_auto_find_test_dependencies()
+    find_package(ament_cmake_gtest REQUIRED)
+  else()
+    find_package(GTest REQUIRED)
   endif()
 
-  ament_add_gtest(test_se2 test/test_se2.cpp)
-  if(TARGET test_se2)
-    # ament_add_gtest internally uses plain target_link_libraries
-    target_link_libraries(test_se2 scan_localizer_core)
-    target_compile_options(test_se2 PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
-  endif()
+  sloc_add_gtest(test_odom_sync_buffer test/test_odom_sync_buffer.cpp scan_localizer_core)
+  sloc_add_gtest(test_se2 test/test_se2.cpp scan_localizer_core)
+  sloc_add_gtest(test_map_io test/test_map_io.cpp scan_localizer_core)
+  sloc_add_gtest(test_map_field test/test_map_field.cpp scan_localizer_core)
+  sloc_add_gtest(test_blackbox_recorder test/test_blackbox_recorder.cpp scan_localizer_core)
+  sloc_add_gtest(test_matchers test/test_matchers.cpp scan_localizer_core scan_localizer_sim_lib)
+  sloc_add_gtest(test_particle_filter test/test_particle_filter.cpp
+    scan_localizer_core scan_localizer_sim_lib)
+  sloc_add_gtest(test_localizer_core test/test_localizer_core.cpp
+    scan_localizer_core scan_localizer_sim_lib)
+  sloc_add_gtest(test_sim_world test/test_sim_world.cpp
+    scan_localizer_core scan_localizer_sim_lib)
+  sloc_add_gtest(test_benchmark_regression test/test_benchmark_regression.cpp
+    scan_localizer_core scan_localizer_sim_lib)
+  sloc_add_gtest(test_generalization_matrix test/test_generalization_matrix.cpp
+    scan_localizer_core scan_localizer_sim_lib)
+  sloc_add_gtest(test_async_global_worker test/test_async_global_worker.cpp
+    scan_localizer_core scan_localizer_sim_lib)
 
-  ament_add_gtest(test_map_io test/test_map_io.cpp)
-  if(TARGET test_map_io)
-    target_link_libraries(test_map_io scan_localizer_core)
-    target_compile_options(test_map_io PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
-  endif()
-
-  ament_add_gtest(test_map_field test/test_map_field.cpp)
-  if(TARGET test_map_field)
-    target_link_libraries(test_map_field scan_localizer_core)
-    target_compile_options(test_map_field PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
-  endif()
-
-  ament_add_gtest(test_matchers test/test_matchers.cpp)
-  if(TARGET test_matchers)
-    target_link_libraries(test_matchers scan_localizer_core scan_localizer_sim_lib)
-    target_compile_options(test_matchers PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
-  endif()
-
-  ament_add_gtest(test_particle_filter test/test_particle_filter.cpp)
-  if(TARGET test_particle_filter)
-    target_link_libraries(test_particle_filter scan_localizer_core scan_localizer_sim_lib)
-    target_compile_options(test_particle_filter PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
-  endif()
-
-  ament_add_gtest(test_localizer_core test/test_localizer_core.cpp)
-  if(TARGET test_localizer_core)
-    target_link_libraries(test_localizer_core scan_localizer_core scan_localizer_sim_lib)
-    target_compile_options(test_localizer_core PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
-  endif()
-
-  ament_add_gtest(test_localizer_node test/test_localizer_node.cpp)
-  if(TARGET test_localizer_node)
-    target_link_libraries(test_localizer_node localizer_node_component scan_localizer_sim_lib)
-    target_compile_options(test_localizer_node PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
-  endif()
-
-  ament_add_gtest(test_sim_world test/test_sim_world.cpp)
-  if(TARGET test_sim_world)
-    target_link_libraries(test_sim_world scan_localizer_core scan_localizer_sim_lib)
-    target_compile_options(test_sim_world PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
-  endif()
-
-  ament_add_gtest(test_benchmark_regression test/test_benchmark_regression.cpp)
-  if(TARGET test_benchmark_regression)
-    target_link_libraries(test_benchmark_regression scan_localizer_core scan_localizer_sim_lib)
-    target_compile_options(test_benchmark_regression PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
-  endif()
-
-  ament_add_gtest(test_generalization_matrix test/test_generalization_matrix.cpp)
-  if(TARGET test_generalization_matrix)
-    target_link_libraries(test_generalization_matrix scan_localizer_core scan_localizer_sim_lib)
-    target_compile_options(test_generalization_matrix PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
-  endif()
-
-  ament_add_gtest(test_blackbox_recorder test/test_blackbox_recorder.cpp)
-  if(TARGET test_blackbox_recorder)
-    target_link_libraries(test_blackbox_recorder scan_localizer_core)
-    target_compile_options(test_blackbox_recorder PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
-  endif()
-
-  ament_add_gtest(test_async_global_worker test/test_async_global_worker.cpp)
-  if(TARGET test_async_global_worker)
-    target_link_libraries(test_async_global_worker scan_localizer_core scan_localizer_sim_lib)
-    target_compile_options(test_async_global_worker PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
+  if(SLOC_BUILD_ROS)
+    sloc_add_gtest(test_localizer_node test/test_localizer_node.cpp
+      localizer_node_component scan_localizer_sim_lib)
   endif()
 endif()
 
-ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
-ament_export_dependencies(Eigen3)
-ament_package()
+if(SLOC_BUILD_ROS)
+  ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
+  ament_export_dependencies(Eigen3)
+  ament_package()
+endif()
