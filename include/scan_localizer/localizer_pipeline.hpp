@@ -34,6 +34,7 @@
 #include "scan_localizer/map_io.hpp"
 #include "scan_localizer/matchers.hpp"
 #include "scan_localizer/odom_sync_buffer.hpp"
+#include "scan_localizer/online_calib_monitor.hpp"
 #include "scan_localizer/pose_persistence.hpp"
 #include "scan_localizer/scan_filter.hpp"
 #include "scan_localizer/se2.hpp"
@@ -63,6 +64,7 @@ struct PipelineConfig
   double pose_persist_interval_s{15.0};
   std::string semantic_zones_path{};
   bool semantic_zones_strict_hash{false};
+  OnlineCalibConfig online_calib{};
 };
 
 struct PipelineDiagnostics
@@ -80,6 +82,7 @@ struct PipelineDiagnostics
   bool last_map_load_ok{true};
   std::string last_map_load_error;
   std::vector<Pose2> hypotheses;
+  OnlineCalibStatus calib{};
 };
 
 class LocalizerPipeline {
@@ -118,6 +121,8 @@ public:
     double pose_persist_interval_s,
     bool semantic_zones_strict_hash);
   void update_global_worker(const GlobalWorkerConfig & wcfg);
+  void set_online_calib_config(const OnlineCalibConfig & cfg);
+  void reset_online_calib();
 
   void push_odom(
     double stamp_s, const Pose2 & odom_pose,
@@ -179,6 +184,7 @@ private:
   std::shared_ptr<BlackboxRecorder> blackbox_;
   std::shared_ptr<SemanticZoneMap> zone_map_;
   GlobalRetryGate retry_gate_{};
+  OnlineCalibMonitor calib_monitor_{};
 
   bool fine_on_{false};
   bool last_map_load_ok_{true};

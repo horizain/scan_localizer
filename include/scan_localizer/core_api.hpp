@@ -29,6 +29,7 @@
 #include "scan_localizer/map_io.hpp"
 #include "scan_localizer/matchers.hpp"
 #include "scan_localizer/odom_sync_buffer.hpp"
+#include "scan_localizer/online_calib_monitor.hpp"
 #include "scan_localizer/pose_persistence.hpp"
 #include "scan_localizer/scan_filter.hpp"
 #include "scan_localizer/se2.hpp"

@@ -54,7 +54,7 @@ CoreConfig LocalizerPipeline::build_fine_config(const CoreConfig & base)
 }
 
 LocalizerPipeline::LocalizerPipeline(PipelineConfig cfg)
-: cfg_(std::move(cfg))
+: cfg_(std::move(cfg)), calib_monitor_(cfg_.online_calib)
 {
   effective_filter_cfg_ = cfg_.filter;
   core_ = std::make_unique<LocalizerCore>(cfg_.core);
@@ -182,6 +182,7 @@ bool LocalizerPipeline::load_map(
   stable_tracking_count_ = 0;
   if (global_worker_) {global_worker_->invalidate();}
   retry_gate_.reset();
+  calib_monitor_.break_continuity();
   core_->set_map(field_);
   core_->set_matcher(matcher_);
   zone_map_ = std::move(loaded_zones);
@@ -231,6 +232,7 @@ void LocalizerPipeline::set_initial_pose(const Pose2 & pose, const Cov3 & cov)
   std::lock_guard<std::mutex> lk(state_mtx_);
   if (global_worker_) {global_worker_->invalidate();}
   retry_gate_.reset();
+  calib_monitor_.break_continuity();
   pending_hypotheses_.clear();
   global_alternates_.clear();
   stable_tracking_count_ = 0;
@@ -263,6 +265,7 @@ bool LocalizerPipeline::request_global(bool manual, double trigger_stamp_s)
     stable_tracking_count_ = 0;
     if (global_worker_) {global_worker_->invalidate();}
     retry_gate_.reset();
+    calib_monitor_.break_continuity();
     if (blackbox_) {
       double stamp_s = trigger_stamp_s;
       if (active_scan_stamp_s_ > 0.0) {
@@ -323,6 +326,19 @@ void LocalizerPipeline::update_global_worker(const GlobalWorkerConfig & wcfg)
   if (global_worker_) {
     global_worker_->update_config(wcfg);
   }
+}
+
+void LocalizerPipeline::set_online_calib_config(const OnlineCalibConfig & cfg)
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  cfg_.online_calib = cfg;
+  calib_monitor_.set_config(cfg);
+}
+
+void LocalizerPipeline::reset_online_calib()
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  calib_monitor_.reset();
 }
 
 void LocalizerPipeline::push_odom(
@@ -510,6 +526,10 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
     if (out.state == LocState::TRACKING && out.accepted) {
       retry_gate_.reset();
     }
+    calib_monitor_.update(
+      out.pose, odom_at_scan,
+      have_odom && out.state == LocState::TRACKING && out.accepted,
+      out.score, out.inlier_ratio);
     if (blackbox_) {
       blackbox_->record_scan(stamp_s, active_scan, out);
     }
@@ -759,6 +779,7 @@ PipelineDiagnostics LocalizerPipeline::diagnostics_snapshot(
   const auto core_hyps = core_->hypothesis_poses();
   diag.hypotheses.insert(
     diag.hypotheses.end(), core_hyps.begin(), core_hyps.end());
+  diag.calib = calib_monitor_.status();
   return diag;
 }
 

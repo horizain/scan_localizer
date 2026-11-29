@@ -121,3 +121,9 @@
     transform_tolerance: 0.1          # TF 未来时间戳裕度 (s)
     tf_publish_rate: 10.0             # TF 保活定时发布频率 (Hz，0 表示关闭保活)
     tf_lookup_timeout: 0.05           # TF2 查询等待超时 (s)
+
+    # 运行期在线自标定与外参松动自动告警（默认关闭；prod profile 默认开启被动监测）
+    online_calib_enabled: false
+    online_calib_max_odom_scale_err: 0.05
+    online_calib_max_ext_xy_m: 0.03
+    online_calib_max_ext_yaw_deg: 1.5

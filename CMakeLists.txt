@@ -70,6 +70,7 @@ add_library(scan_localizer_core STATIC
   src/particle_filter.cpp
   src/localizer_core.cpp
   src/localizer_pipeline.cpp
+  src/online_calib_monitor.cpp
   src/hypothesis_tracker.cpp
   src/blackbox_recorder.cpp
   src/async_global_worker.cpp
@@ -286,6 +287,9 @@ if(BUILD_TESTING)
   sloc_add_gtest(test_localizer_pipeline
     test/test_localizer_pipeline.cpp
     scan_localizer_core scan_localizer_sim_lib)
+  sloc_add_gtest(test_online_calib_monitor
+    test/test_online_calib_monitor.cpp
+    scan_localizer_core)
 
   if(SLOC_BUILD_ROS)
     sloc_add_gtest(test_localizer_node test/test_localizer_node.cpp
