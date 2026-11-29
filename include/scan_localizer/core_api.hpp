@@ -21,6 +21,7 @@
 // localizer_node）。
 // ============================================================================
 #include "scan_localizer/async_global_worker.hpp"
+#include "scan_localizer/async_loop_worker.hpp"
 #include "scan_localizer/blackbox_recorder.hpp"
 #include "scan_localizer/localizer_core.hpp"
 #include "scan_localizer/localizer_pipeline.hpp"
@@ -28,6 +29,7 @@
 #include "scan_localizer/map_field.hpp"
 #include "scan_localizer/map_io.hpp"
 #include "scan_localizer/mapper_core.hpp"
+#include "scan_localizer/mapper_pipeline.hpp"
 #include "scan_localizer/matchers.hpp"
 #include "scan_localizer/odom_sync_buffer.hpp"
 #include "scan_localizer/online_calib_monitor.hpp"

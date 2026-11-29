@@ -67,6 +67,8 @@ add_library(scan_localizer_core STATIC
   src/submap_grid.cpp
   src/pose_graph_2d.cpp
   src/mapper_core.cpp
+  src/async_loop_worker.cpp
+  src/mapper_pipeline.cpp
   src/matchers.cpp
   src/global_search.cpp
   src/beam_physics.cpp
@@ -301,6 +303,9 @@ if(BUILD_TESTING)
     scan_localizer_core)
   sloc_add_gtest(test_mapper_core
     test/test_mapper_core.cpp
+    scan_localizer_core scan_localizer_sim_lib)
+  sloc_add_gtest(test_mapper_pipeline
+    test/test_mapper_pipeline.cpp
     scan_localizer_core scan_localizer_sim_lib)
 
   if(SLOC_BUILD_ROS)

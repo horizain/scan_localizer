@@ -17,9 +17,10 @@
 // MapperCore —— 零 ROS 依赖的 2D 激光子图建图与闭环优化核心引擎
 //
 // 架构（与 scan_localizer 共用同一套 SE(2)/MapField/Matchers/MapIO 底座）：
-//   1. 前端：双活跃交叠 SubmapGrid + 关键帧门控 + 两级 Scan-to-Submap 配准；
-//   2. 闭环：冻结子图转 sloc::MapField（SDF + 似然场 + 滑窗栈），
-//            用 ComposedMatcher 宽窗捕获 + Field-GN 精修 + beam_physics 门控；
+//   1. 前端：双活跃交叠 SubmapGrid + 关键帧门控 + 两级 Scan-to-Submap 配准
+//            + 可选 IMU 陀螺航向融合与在线零偏估计 b_g；
+//   2. 闭环：冻结子图转 sloc::MapField（SDF + 似然场 + 滑窗栈），支持同步闭环
+//            或导出不可变快照交由 AsyncLoopWorker 后台异步执行；
 //   3. 后端：纯 Eigen Sparse LM 2D SE(2) PoseGraph2D（闭环边挂 Cauchy 鲁棒核）；
 //   4. 交付：按优化后关键帧位姿重投影合成标准 OccupancyGrid，直接导出给
 //            scan_localizer 加载定位。
@@ -30,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "scan_localizer/async_loop_worker.hpp"
 #include "scan_localizer/map_field.hpp"
 #include "scan_localizer/map_io.hpp"
 #include "scan_localizer/matchers.hpp"
@@ -52,6 +54,11 @@ struct MapperConfig
   double keyframe_ang_rad{0.15};     // 关键帧旋转门限 (rad)
   int scan_subsample{1};             // 激光降采样步长（>=1）
 
+  // IMU 陀螺航向融合与在线零偏估计
+  bool use_imu{false};
+  double imu_bias_alpha{0.08};       // 陀螺零偏在线 EMA 融合系数 ∈ (0, 1)
+  double max_gyro_bias{0.5};         // 陀螺零偏安全限幅 (rad/s)
+
   // 前端 Scan-to-Submap 配准参数
   double match_window_lin{0.20};     // ±m
   double match_window_ang{0.15};     // ±rad
@@ -59,10 +66,11 @@ struct MapperConfig
   double match_step_ang{0.03};       // 粗搜角步长 (rad)
   double match_huber_delta{0.15};
   int match_max_iterations{15};
-  double min_match_score{0.35};      // 低于此得分回退纯里程计预测
+  double min_match_score{0.35};      // 低于此得分回退先验预测
 
   // 闭环检测参数
   bool enable_loop_closure{true};
+  bool async_loop_closure{false};    // true 时由外层 AsyncLoopWorker 异步执行
   int loop_min_submap_gap{2};        // 跳过最近若干个子图避免局部重复闭环
   double loop_search_radius_m{6.0};  // 候选历史子图空间检索半径 (m)
   double loop_window_lin{1.5};       // 闭环粗搜平移窗 (±m)
@@ -95,10 +103,12 @@ struct MapperUpdate
   Pose2 pose{};
   bool keyframe_inserted{false};
   int keyframe_id{-1};
+  bool loop_check_due{false};        // async_loop_closure=true 时提示外层提交 LoopJob
   int new_loop_closures{0};
   int total_loop_closures{0};
   int num_finished_submaps{0};
   double match_score{0.0};
+  double gyro_bias{0.0};
 };
 
 class MapperCore
@@ -108,7 +118,10 @@ public:
 
   void reset();
 
-  // 以里程计增量 odom_delta 驱动一帧建图（has_odom=false 时用零位移先验）
+  // 喂入 IMU 陀螺角速度 wz (rad/s) 与步长 dt_s (s)，供下一帧扫描预测与零偏估计
+  void onImuGyro(double wz, double dt_s);
+
+  // 以里程计增量 odom_delta 驱动一帧建图（has_odom=false 时用零平移先验）
   MapperUpdate processScanWithDelta(
     double stamp_s,
     const Scan & raw_scan,
@@ -121,6 +134,12 @@ public:
     const Scan & raw_scan,
     const Pose2 & odom_pose);
 
+  // 为指定关键帧生成不可变闭环搜索快照（供 AsyncLoopWorker 无锁后台消费）
+  bool buildLoopJob(int kf_id, LoopJob & out) const;
+
+  // 应用后台异步闭环线程返回的闭环约束并触发位姿图优化
+  int applyLoopClosureEdges(const std::vector<PoseEdge2D> & edges);
+
   // 触发一次全局位姿图优化并同步当前位姿
   PoseGraphStats optimizeGraph();
 
@@ -131,6 +150,7 @@ public:
   bool saveMapYaml(const std::string & base_path, std::string & err);
 
   const Pose2 & currentPose() const {return current_pose_;}
+  double gyroBias() const {return gyro_bias_;}
   std::size_t numKeyframes() const {return keyframes_.size();}
   std::size_t numFinishedSubmaps() const {return finished_submaps_.size();}
   std::size_t numLoopClosures() const {return graph_.numLoopEdges();}
@@ -158,6 +178,12 @@ private:
   Pose2 last_odom_pose_{};
   bool initialized_{false};
   bool has_last_odom_{false};
+
+  // IMU 航向增量累积与在线陀螺零偏估计
+  double imu_dyaw_{0.0};
+  double imu_dt_accum_{0.0};
+  bool has_imu_delta_{false};
+  double gyro_bias_{0.0};
 
   int next_submap_id_{0};
   std::deque<SubmapRecord> active_submaps_;

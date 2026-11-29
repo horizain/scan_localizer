@@ -26,6 +26,8 @@ MapperCore::MapperCore(const MapperConfig & cfg)
 {
   cfg_.submap_num_scans = std::max(6, cfg_.submap_num_scans);
   cfg_.scan_subsample = std::max(1, cfg_.scan_subsample);
+  cfg_.imu_bias_alpha = std::clamp(cfg_.imu_bias_alpha, 0.001, 0.5);
+  cfg_.max_gyro_bias = std::max(0.05, cfg_.max_gyro_bias);
   loop_matcher_ = std::make_shared<ComposedMatcher>(
     std::make_shared<CorrelativeMatcher>(),
     std::make_shared<FieldGnMatcher>());
@@ -38,11 +40,25 @@ void MapperCore::reset()
   last_odom_pose_ = Pose2{};
   initialized_ = false;
   has_last_odom_ = false;
+  imu_dyaw_ = 0.0;
+  imu_dt_accum_ = 0.0;
+  has_imu_delta_ = false;
+  gyro_bias_ = 0.0;
   next_submap_id_ = 0;
   active_submaps_.clear();
   finished_submaps_.clear();
   keyframes_.clear();
   graph_.clear();
+}
+
+void MapperCore::onImuGyro(double wz, double dt_s)
+{
+  if (!std::isfinite(wz) || !std::isfinite(dt_s) || dt_s <= 0.0 || dt_s > 1.0) {
+    return;
+  }
+  imu_dyaw_ += wz * dt_s;
+  imu_dt_accum_ += dt_s;
+  has_imu_delta_ = true;
 }
 
 Scan MapperCore::preprocessScan(const Scan & raw_scan) const
@@ -120,6 +136,7 @@ MapperUpdate MapperCore::processScanWithDelta(
   const Scan scan = preprocessScan(raw_scan);
   if (scan.points.empty()) {
     out.pose = current_pose_;
+    out.gyro_bias = gyro_bias_;
     out.total_loop_closures = static_cast<int>(graph_.numLoopEdges());
     out.num_finished_submaps = static_cast<int>(finished_submaps_.size());
     return out;
@@ -127,6 +144,10 @@ MapperUpdate MapperCore::processScanWithDelta(
 
   // 首帧初始化：创建第 0 个关键帧与第 0 个活跃子图
   if (!initialized_) {
+    imu_dyaw_ = 0.0;
+    imu_dt_accum_ = 0.0;
+    has_imu_delta_ = false;
+
     current_pose_ = Pose2{0.0, 0.0, 0.0};
     last_kf_pose_ = current_pose_;
     const int kf_id = graph_.addNode(current_pose_, /*fixed=*/true);
@@ -146,11 +167,25 @@ MapperUpdate MapperCore::processScanWithDelta(
     out.keyframe_inserted = true;
     out.keyframe_id = kf_id;
     out.match_score = 1.0;
+    out.gyro_bias = gyro_bias_;
     return out;
   }
 
-  // 1. 先验预测 + Scan-to-Submap 配准（在最老的活跃子图坐标系中匹配）
-  const Pose2 prior_world = has_odom ? (current_pose_ * odom_delta) : current_pose_;
+  // 1. 消费 IMU 航向增量并构建运动先验（启用 IMU 时以去零偏陀螺角增量替代轮式旋转）
+  const bool use_imu_step = cfg_.use_imu && has_imu_delta_ && imu_dt_accum_ > 1e-4;
+  const double step_imu_dyaw = imu_dyaw_;
+  const double step_imu_dt = imu_dt_accum_;
+  imu_dyaw_ = 0.0;
+  imu_dt_accum_ = 0.0;
+  has_imu_delta_ = false;
+
+  Pose2 pred_delta = has_odom ? odom_delta : Pose2{};
+  if (use_imu_step) {
+    pred_delta.theta = wrap_angle(step_imu_dyaw - gyro_bias_ * step_imu_dt);
+  }
+  const Pose2 prev_pose = current_pose_;
+  const Pose2 prior_world = prev_pose * pred_delta;
+
   const auto & primary_sm = active_submaps_.front();
 
   // 将当前世界先验映射到主活跃子图创建时的刚体坐标系
@@ -170,16 +205,28 @@ MapperUpdate MapperCore::processScanWithDelta(
   const MatchResult mr = primary_sm.grid->matchScan(prior_in_sm, scan, mopt);
   Pose2 est_world = prior_world;
   Cov3 match_cov = Cov3::Identity() * 0.04;
-  if (mr.valid && mr.score >= cfg_.min_match_score) {
+  const bool match_ok = mr.valid && mr.score >= cfg_.min_match_score;
+  if (match_ok) {
     est_world = sm_to_world * mr.pose;
     match_cov = mr.covariance;
-    out.match_score = mr.score;
-  } else {
-    out.match_score = mr.score;
+  }
+  out.match_score = mr.score;
+
+  // 在线陀螺零偏估计：用高质量激光匹配角增量校正 gyro_bias_
+  if (use_imu_step && match_ok && step_imu_dt >= 0.02) {
+    const double matched_dth = wrap_angle(est_world.theta - prev_pose.theta);
+    const double bias_meas = wrap_angle(step_imu_dyaw - matched_dth) / step_imu_dt;
+    if (std::isfinite(bias_meas) && std::abs(bias_meas - gyro_bias_) < 1.0) {
+      gyro_bias_ = std::clamp(
+        (1.0 - cfg_.imu_bias_alpha) * gyro_bias_ + cfg_.imu_bias_alpha * bias_meas,
+        -cfg_.max_gyro_bias,
+        cfg_.max_gyro_bias);
+    }
   }
 
   current_pose_ = est_world;
   out.pose = current_pose_;
+  out.gyro_bias = gyro_bias_;
 
   // 2. 关键帧门控：未达位移/转角门限则仅跟踪不插入
   if (!shouldInsertKeyframe(current_pose_)) {
@@ -198,7 +245,6 @@ MapperUpdate MapperCore::processScanWithDelta(
   odom_edge.to_id = kf_id;
   odom_edge.measurement = prev_kf_pose.inverse() * current_pose_;
   odom_edge.is_loop_closure = false;
-  // 融合前端匹配各向异性信息与基础里程计信息，保证退化方向仍有界
   Eigen::Matrix3d base_info = Eigen::Matrix3d::Zero();
   base_info(0, 0) = cfg_.odom_info_xy;
   base_info(1, 1) = cfg_.odom_info_xy;
@@ -230,7 +276,7 @@ MapperUpdate MapperCore::processScanWithDelta(
     active_submaps_.push_back(std::move(next_sm));
   }
 
-  // 当最老活跃子图满帧时冻结并构建 MapField（供后续 B&B / 宽窗闭环搜索）
+  // 当最老活跃子图满帧时冻结并构建 MapField（供后续闭环搜索）
   if (active_submaps_.front().grid->numInserts() >= cfg_.submap_num_scans) {
     SubmapRecord done = std::move(active_submaps_.front());
     active_submaps_.pop_front();
@@ -238,17 +284,23 @@ MapperUpdate MapperCore::processScanWithDelta(
     finished_submaps_.push_back(std::move(done));
   }
 
-  // 5. 闭环检测与图优化
+  // 5. 闭环检测：同步执行或标记由外层 AsyncLoopWorker 异步执行
   int new_loops = 0;
-  if (cfg_.enable_loop_closure &&
+  const bool loop_due =
+    cfg_.enable_loop_closure &&
     !finished_submaps_.empty() &&
-    (kf_id % std::max(1, cfg_.loop_check_every_n_keyframes) == 0))
-  {
-    new_loops = detectAndAddLoopClosures(kf_id, scan);
-    if (new_loops > 0) {
-      graph_.optimize(cfg_.graph_opt);
-      current_pose_ = graph_.nodePose(kf_id);
-      last_kf_pose_ = current_pose_;
+    (kf_id % std::max(1, cfg_.loop_check_every_n_keyframes) == 0);
+
+  if (loop_due) {
+    if (cfg_.async_loop_closure) {
+      out.loop_check_due = true;
+    } else {
+      new_loops = detectAndAddLoopClosures(kf_id, scan);
+      if (new_loops > 0) {
+        graph_.optimize(cfg_.graph_opt);
+        current_pose_ = graph_.nodePose(kf_id);
+        last_kf_pose_ = current_pose_;
+      }
     }
   }
 
@@ -261,22 +313,36 @@ MapperUpdate MapperCore::processScanWithDelta(
   return out;
 }
 
-int MapperCore::detectAndAddLoopClosures(int kf_id, const Scan & scan)
+bool MapperCore::buildLoopJob(int kf_id, LoopJob & out) const
 {
+  if (!cfg_.enable_loop_closure ||
+    finished_submaps_.empty() ||
+    active_submaps_.empty() ||
+    kf_id < 0 ||
+    static_cast<std::size_t>(kf_id) >= keyframes_.size())
+  {
+    return false;
+  }
+
   const int cur_sm_id = active_submaps_.front().id;
   const Pose2 cur_pose = graph_.nodePose(kf_id);
-  int added = 0;
 
-  MatchOptions lopt;
-  lopt.window_lin = cfg_.loop_window_lin;
-  lopt.window_ang = cfg_.loop_window_ang;
-  lopt.step_lin = cfg_.loop_step_lin;
-  lopt.step_ang = cfg_.loop_step_ang;
-  lopt.correlative_two_stage = false;  // 粗捕获后直接交由 FieldGnMatcher 精修
-  lopt.max_iterations = 20;
-  lopt.huber_delta = 0.10;
-  lopt.trim_dist = 0.40;
-  lopt.inlier_gate = 0.12;
+  out = LoopJob{};
+  out.kf_id = kf_id;
+  out.scan = keyframes_[static_cast<std::size_t>(kf_id)].scan;
+  out.match_opt.window_lin = cfg_.loop_window_lin;
+  out.match_opt.window_ang = cfg_.loop_window_ang;
+  out.match_opt.step_lin = cfg_.loop_step_lin;
+  out.match_opt.step_ang = cfg_.loop_step_ang;
+  out.match_opt.correlative_two_stage = false;
+  out.match_opt.max_iterations = 20;
+  out.match_opt.huber_delta = 0.10;
+  out.match_opt.trim_dist = 0.40;
+  out.match_opt.inlier_gate = 0.12;
+  out.min_score = cfg_.loop_min_score;
+  out.min_inlier_ratio = cfg_.loop_min_inlier_ratio;
+  out.min_visibility = cfg_.loop_min_visibility;
+  out.info_scale = cfg_.loop_info_scale;
 
   for (const auto & sm : finished_submaps_) {
     if (cur_sm_id - sm.id < cfg_.loop_min_submap_gap) {
@@ -286,7 +352,6 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, const Scan & scan)
       continue;
     }
 
-    // 计算该冻结子图在当前优化坐标系下的中心位置，做空间近邻过滤
     const Pose2 sm_anchor_opt = graph_.nodePose(sm.anchor_kf_id);
     const Pose2 sm_to_world = sm_anchor_opt * sm.anchor_pose_at_creation.inverse();
     const Vec2 sm_center_local = sm.grid->centerWorld();
@@ -296,41 +361,76 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, const Scan & scan)
       sm_to_world.x + c * sm_center_local.x() - s * sm_center_local.y(),
       sm_to_world.y + s * sm_center_local.x() + c * sm_center_local.y());
 
-    const double dist = (cur_pose.trans() - sm_center_world).norm();
-    if (dist > cfg_.loop_search_radius_m) {
+    if ((cur_pose.trans() - sm_center_world).norm() > cfg_.loop_search_radius_m) {
       continue;
     }
 
-    // 在冻结子图创建坐标系中运行宽窗 Correlative → Field-GN 闭环匹配
-    const Pose2 prior_in_sm = sm.anchor_pose_at_creation * (sm_anchor_opt.inverse() * cur_pose);
-    const MatchResult mr = loop_matcher_->match(*sm.field, prior_in_sm, scan, lopt);
+    LoopCandidateSnapshot snap;
+    snap.submap_id = sm.id;
+    snap.anchor_kf_id = sm.anchor_kf_id;
+    snap.anchor_pose_at_creation = sm.anchor_pose_at_creation;
+    snap.prior_in_sm = sm.anchor_pose_at_creation * (sm_anchor_opt.inverse() * cur_pose);
+    snap.field = sm.field;
+    out.candidates.push_back(std::move(snap));
+  }
+
+  return !out.candidates.empty();
+}
+
+int MapperCore::applyLoopClosureEdges(const std::vector<PoseEdge2D> & edges)
+{
+  int added = 0;
+  for (const auto & e : edges) {
+    if (e.from_id >= 0 && e.to_id >= 0 &&
+      static_cast<std::size_t>(e.from_id) < graph_.numNodes() &&
+      static_cast<std::size_t>(e.to_id) < graph_.numNodes() &&
+      e.from_id != e.to_id)
+    {
+      graph_.addEdge(e);
+      ++added;
+    }
+  }
+  if (added > 0) {
+    (void)optimizeGraph();
+  }
+  return added;
+}
+
+int MapperCore::detectAndAddLoopClosures(int kf_id, const Scan & scan)
+{
+  LoopJob job;
+  if (!buildLoopJob(kf_id, job)) {
+    return 0;
+  }
+
+  int added = 0;
+  for (const auto & cand : job.candidates) {
+    const MatchResult mr = loop_matcher_->match(
+      *cand.field, cand.prior_in_sm, scan, job.match_opt);
     if (!mr.valid ||
-      mr.score < cfg_.loop_min_score ||
-      mr.inlier_ratio < cfg_.loop_min_inlier_ratio)
+      mr.score < job.min_score ||
+      mr.inlier_ratio < job.min_inlier_ratio)
     {
       continue;
     }
 
-    // 复用 beam_physics 穿墙可见性门控，彻底拦截反向/错位假闭环
     const BeamPhysicsStats bp = evaluate_beam_physics(
-      *sm.field, mr.pose, scan, lopt.inlier_gate, /*check_occupied=*/true);
-    if (bp.wall_visibility < cfg_.loop_min_visibility) {
+      *cand.field, mr.pose, scan, job.match_opt.inlier_gate,
+      /*check_occupied=*/true);
+    if (bp.wall_visibility < job.min_visibility) {
       continue;
     }
 
-    // 构造从子图锚点关键帧到当前关键帧的精确相对闭环约束
     PoseEdge2D loop_edge;
-    loop_edge.from_id = sm.anchor_kf_id;
+    loop_edge.from_id = cand.anchor_kf_id;
     loop_edge.to_id = kf_id;
-    loop_edge.measurement = sm.anchor_pose_at_creation.inverse() * mr.pose;
-    loop_edge.information = covarianceToInfo(mr.covariance, cfg_.loop_info_scale);
+    loop_edge.measurement = cand.anchor_pose_at_creation.inverse() * mr.pose;
+    loop_edge.information = covarianceToInfo(mr.covariance, job.info_scale);
     loop_edge.is_loop_closure = true;
     graph_.addEdge(loop_edge);
     ++added;
-    // 单帧最多采纳 1 条最强候选闭环，控制后端计算开销
     break;
   }
-
   return added;
 }
 

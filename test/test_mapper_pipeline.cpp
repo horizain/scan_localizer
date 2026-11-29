@@ -1,0 +1,223 @@
+// Copyright 2026 ruijianding
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "gtest/gtest.h"
+#include "scan_localizer/map_io.hpp"
+#include "scan_localizer/mapper_pipeline.hpp"
+#include "scan_localizer/sim_world.hpp"
+
+using namespace sloc;  // NOLINT
+
+TEST(MapperPipelineTest, ImuFusionSurvivesHeavyRotationSlipAndConvergesBias)
+{
+  const auto gt_map = sim::make_warehouse(0.05);
+  const auto traj = sim::make_warehouse_trajectory(/*laps=*/2, /*step_m=*/0.30);
+  ASSERT_GT(traj.size(), 100u);
+
+  std::mt19937 rng(777);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.01;
+
+  MapperPipelineConfig pcfg;
+  pcfg.core.use_imu = true;
+  pcfg.core.imu_bias_alpha = 0.08;
+  pcfg.core.submap_num_scans = 35;
+  pcfg.core.keyframe_dist_m = 0.25;
+  pcfg.core.keyframe_ang_rad = 0.15;
+  pcfg.core.enable_loop_closure = true;
+  pcfg.core.async_loop_closure = true;
+  pcfg.core.loop_min_submap_gap = 2;
+  pcfg.core.loop_search_radius_m = 8.0;
+  pcfg.core.loop_check_every_n_keyframes = 3;
+
+  MapperPipeline pipeline(pcfg);
+
+  constexpr double kTrueBias = 0.06;  // rad/s 显著陀螺零偏
+  constexpr double kDt = 0.10;        // 10 Hz 扫描
+
+  Pose2 odom_pose{0.0, 0.0, 0.0};
+  const Pose2 world_to_map0 = traj.front().inverse();
+
+  for (std::size_t i = 0; i < traj.size(); ++i) {
+    const double t = static_cast<double>(i) * kDt;
+    if (i > 0) {
+      const Pose2 gt_delta = traj[i - 1].inverse() * traj[i];
+      // 注入 15% 重度轮式旋转打滑（无 IMU 时极易失锁）
+      Pose2 noisy_odom = gt_delta;
+      noisy_odom.x *= 1.02;
+      noisy_odom.theta = wrap_angle(gt_delta.theta * 1.15);
+      odom_pose = odom_pose * noisy_odom;
+
+      // 模拟 50 Hz 陀螺采样（真角速度 + 零偏）
+      const double true_wz = gt_delta.theta / kDt;
+      for (int k = 1; k <= 5; ++k) {
+        pipeline.push_imu_gyro(t - kDt + k * (kDt / 5.0), true_wz + kTrueBias);
+      }
+    } else {
+      pipeline.push_imu_gyro(t, kTrueBias);
+    }
+
+    pipeline.push_odom(t, odom_pose);
+    const Scan scan = sim::make_scan(gt_map, traj[i], scfg, rng);
+    (void)pipeline.process_scan(t, scan);
+  }
+
+  ASSERT_TRUE(pipeline.wait_async_idle(10000));
+  const auto diag = pipeline.diagnostics();
+
+  // 在线陀螺零偏应收敛到真值 0.06 rad/s 附近
+  EXPECT_NEAR(diag.gyro_bias, kTrueBias, 0.015);
+  EXPECT_GE(diag.num_finished_submaps, 2u);
+  EXPECT_GT(diag.worker_completed, 0u);
+  EXPECT_GE(diag.num_loop_closures, 1u);
+
+  // 验证终态位姿相对真值误差有界
+  const Pose2 gt_end = world_to_map0 * traj.back();
+  const double end_err = std::hypot(diag.pose.x - gt_end.x, diag.pose.y - gt_end.y);
+  EXPECT_LT(end_err, 0.35);
+}
+
+TEST(MapperPipelineTest, ConcurrentOdomImuScanAndDiagnosticsAreThreadSafe)
+{
+  const auto gt_map = sim::make_warehouse(0.05);
+  const auto traj = sim::make_warehouse_trajectory(/*laps=*/2, /*step_m=*/0.35);
+  ASSERT_GT(traj.size(), 80u);
+
+  std::mt19937 rng(999);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 240;
+  scfg.range_max = 12.0;
+
+  std::vector<Scan> scans;
+  scans.reserve(traj.size());
+  for (const auto & p : traj) {
+    scans.push_back(sim::make_scan(gt_map, p, scfg, rng));
+  }
+
+  MapperPipelineConfig pcfg;
+  pcfg.core.use_imu = true;
+  pcfg.core.submap_num_scans = 30;
+  pcfg.core.enable_loop_closure = true;
+  pcfg.core.async_loop_closure = true;
+  pcfg.core.loop_min_submap_gap = 2;
+  pcfg.core.loop_search_radius_m = 8.0;
+  pcfg.core.loop_check_every_n_keyframes = 3;
+
+  MapperPipeline pipeline(pcfg);
+  std::atomic<bool> done{false};
+
+  // 并发线程 1：高频读取位姿、TF 与诊断快照（专为 TSan 数据竞争压力测试）
+  std::thread reader_thread([&]() {
+      while (!done.load(std::memory_order_acquire)) {
+        const auto p = pipeline.pose();
+        const auto tf = pipeline.map_to_odom();
+        const auto bg = pipeline.gyro_bias();
+        const auto d = pipeline.diagnostics();
+        EXPECT_TRUE(std::isfinite(p.x));
+        EXPECT_TRUE(std::isfinite(tf.x));
+        EXPECT_TRUE(std::isfinite(bg));
+        EXPECT_GE(d.num_keyframes, 0u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    });
+
+  // 并发线程 2：异步高频推送 IMU 数据
+  std::thread imu_thread([&]() {
+      double t = 0.0;
+      while (!done.load(std::memory_order_acquire)) {
+        pipeline.push_imu_gyro(t, 0.02);
+        t += 0.02;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    });
+
+  // 主线程：推送 Odom 并驱动扫描建图（同时后台 AsyncLoopWorker 持续运行）
+  Pose2 odom_pose{0.0, 0.0, 0.0};
+  for (std::size_t i = 0; i < traj.size(); ++i) {
+    const double t = static_cast<double>(i) * 0.1;
+    if (i > 0) {
+      odom_pose = odom_pose * (traj[i - 1].inverse() * traj[i]);
+    }
+    pipeline.push_odom(t, odom_pose, 0.3, 0.0, 0.0);
+    (void)pipeline.process_scan(t, scans[i]);
+  }
+
+  done.store(true, std::memory_order_release);
+  reader_thread.join();
+  imu_thread.join();
+
+  ASSERT_TRUE(pipeline.wait_async_idle(10000));
+  const auto diag = pipeline.diagnostics();
+  EXPECT_GT(diag.num_keyframes, 40u);
+  EXPECT_GT(diag.worker_completed, 0u);
+
+  const auto out_base = (std::filesystem::temp_directory_path() / "sloc_mapper_pipe_tsan").string();
+  std::string err;
+  ASSERT_TRUE(pipeline.finalize_and_save_map(out_base, err)) << err;
+
+  OccupancyGrid loaded;
+  ASSERT_TRUE(load_map_yaml(out_base + ".yaml", loaded, err)) << err;
+  EXPECT_GT(loaded.width, 50);
+  EXPECT_GT(loaded.height, 50);
+
+  std::error_code ec;
+  std::filesystem::remove(out_base + ".yaml", ec);
+  std::filesystem::remove(out_base + ".pgm", ec);
+}
+
+TEST(MapperPipelineTest, ResetInvalidatesInFlightAsyncJobs)
+{
+  const auto gt_map = sim::make_warehouse(0.05);
+  const auto traj = sim::make_warehouse_trajectory(/*laps=*/1, /*step_m=*/0.35);
+
+  std::mt19937 rng(321);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+
+  MapperPipelineConfig pcfg;
+  pcfg.core.submap_num_scans = 15;
+  pcfg.core.async_loop_closure = true;
+  pcfg.core.loop_check_every_n_keyframes = 2;
+
+  MapperPipeline pipeline(pcfg);
+  Pose2 odom_pose{0.0, 0.0, 0.0};
+  for (std::size_t i = 0; i < std::min<std::size_t>(traj.size(), 50); ++i) {
+    const double t = static_cast<double>(i) * 0.1;
+    if (i > 0) {
+      odom_pose = odom_pose * (traj[i - 1].inverse() * traj[i]);
+    }
+    pipeline.push_odom(t, odom_pose);
+    (void)pipeline.process_scan(t, sim::make_scan(gt_map, traj[i], scfg, rng));
+  }
+
+  // 在后台可能仍在跑闭环任务时执行 reset()，旧会话结果不得污染新会话
+  pipeline.reset();
+  ASSERT_TRUE(pipeline.wait_async_idle(5000));
+  const auto d = pipeline.diagnostics();
+  EXPECT_EQ(d.num_keyframes, 0u);
+  EXPECT_EQ(d.num_loop_closures, 0u);
+  EXPECT_EQ(d.num_finished_submaps, 0u);
+}
