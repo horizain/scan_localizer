@@ -1020,9 +1020,20 @@ bool LocalizerNode::parseLaserScan(
     msg.header.frame_id != base_frame)
   {
     try {
-      const auto tf = tf_buffer_->lookupTransform(
-        base_frame, msg.header.frame_id, tf2::TimePointZero,
-        tf2::durationFromSec(tf_timeout));
+      tf2::TimePoint query = tf2::TimePointZero;
+      if (out_stamp.nanoseconds() != 0) {
+        query = tf2::TimePoint(std::chrono::nanoseconds(out_stamp.nanoseconds()));
+      }
+      geometry_msgs::msg::TransformStamped tf;
+      try {
+        tf = tf_buffer_->lookupTransform(
+          base_frame, msg.header.frame_id, query,
+          tf2::durationFromSec(tf_timeout));
+      } catch (const tf2::ExtrapolationException &) {
+        tf = tf_buffer_->lookupTransform(
+          base_frame, msg.header.frame_id, tf2::TimePointZero,
+          tf2::durationFromSec(tf_timeout));
+      }
       const auto & q = tf.transform.rotation;
       Eigen::Quaterniond eq(q.w, q.x, q.y, q.z);
       if (eq.norm() > 1e-6) {
@@ -1140,152 +1151,28 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
 {
   if (!active_.load() || !m) {return;}
 
-  // 读取扫描参数快照
-  std::string base_frame;
-  int subsample = 1;
   int min_pts = 10;
-  double range_max_override = 0.0;
-  double tf_timeout = 0.05;
-  double lx = 0.0;
-  double ly = 0.0;
-  double lth = 0.0;
-  ScanFilterConfig filter_cfg;
+  bool multi_lidar = false;
+  double sync_win_s = 0.15;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     if (!map_received_ || !core_) {return;}
-    base_frame = base_frame_;
-    subsample = scan_subsample_;
     min_pts = min_scan_points_;
-    range_max_override = range_max_;
-    tf_timeout = tf_lookup_timeout_;
-    lx = laser_x_;
-    ly = laser_y_;
-    lth = laser_theta_;
-    filter_cfg.self_crop_radius = scan_self_crop_radius_;
-    filter_cfg.outlier_radius = scan_outlier_radius_;
+    multi_lidar = (scan_topics_.size() >= 2u);
+    sync_win_s = multi_scan_sync_window_s_;
   }
 
-  const rclcpp::Time scan_stamp(m->header.stamp);
-
-  // 1) 获取 base_frame -> laser_frame 3D 外参（支持倒装 roll=π 雷达）
-  bool use_3d_tf = false;
-  Eigen::Matrix3d R_bl = Eigen::Matrix3d::Identity();
-  Eigen::Vector3d t_bl = Eigen::Vector3d::Zero();
-  if (tf_buffer_ && !m->header.frame_id.empty() &&
-    m->header.frame_id != base_frame)
-  {
-    try {
-      const tf2::TimePoint query =
-        scan_stamp.nanoseconds() == 0 ?
-        tf2::TimePointZero :
-        tf2::TimePoint(std::chrono::nanoseconds(scan_stamp.nanoseconds()));
-      geometry_msgs::msg::TransformStamped tf;
-      try {
-        tf = tf_buffer_->lookupTransform(
-          base_frame, m->header.frame_id, query,
-          tf2::durationFromSec(tf_timeout));
-      } catch (const tf2::ExtrapolationException &) {
-        tf = tf_buffer_->lookupTransform(
-          base_frame, m->header.frame_id, tf2::TimePointZero,
-          tf2::durationFromSec(tf_timeout));
-      }
-      Eigen::Quaterniond q(
-        tf.transform.rotation.w,
-        tf.transform.rotation.x,
-        tf.transform.rotation.y,
-        tf.transform.rotation.z);
-      if (q.norm() > 1e-9) {
-        q.normalize();
-      } else {
-        q = Eigen::Quaterniond::Identity();
-      }
-      R_bl = q.toRotationMatrix();
-      t_bl = Eigen::Vector3d(
-        tf.transform.translation.x,
-        tf.transform.translation.y,
-        tf.transform.translation.z);
-      use_3d_tf = true;
-    } catch (const tf2::TransformException &) {
-      use_3d_tf = false;
-    }
-  }
-
-  // 2) LaserScan -> base_frame 2D 点云（过滤 NaN/Inf 及超界点）
   Scan scan;
-  const double rmax =
-    range_max_override > 0.0 ?
-    range_max_override :
-    (std::isfinite(m->range_max) && m->range_max > 0.0 ?
-    static_cast<double>(m->range_max) : kDefaultFallbackRangeMax);
-  const double rmin =
-    (std::isfinite(m->range_min) && m->range_min > 0.0) ?
-    static_cast<double>(m->range_min) : 0.0;
-  const int n = static_cast<int>(m->ranges.size());
-  const int step = std::max(1, subsample);
-  scan.points.reserve(static_cast<std::size_t>(n / step + 1));
+  rclcpp::Time scan_stamp(0, 0, get_clock()->get_clock_type());
+  (void)parseLaserScan(*m, multi_lidar, scan, scan_stamp);
 
-  double beam_dt = 0.0;
-  const bool valid_inc = std::isfinite(m->time_increment) &&
-    m->time_increment > 0.0f &&
-    static_cast<double>(n) * static_cast<double>(m->time_increment) <= 0.5;
-  const bool valid_scan_t = std::isfinite(m->scan_time) &&
-    m->scan_time > 0.0f && m->scan_time <= 0.5 && n > 1;
-  if (valid_inc) {
-    beam_dt = static_cast<double>(m->time_increment);
-  } else if (valid_scan_t) {
-    beam_dt = static_cast<double>(m->scan_time) / static_cast<double>(n);
-  }
-
-  double vx = 0.0;
-  double vy = 0.0;
-  double wz = 0.0;
-  if (beam_dt > 0.0) {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    estimateTwistAtLocked(scan_stamp, vx, vy, wz);
-  }
-
-  const double lc = std::cos(lth);
-  const double ls = std::sin(lth);
-  for (int i = 0; i < n; i += step) {
-    const double r = static_cast<double>(m->ranges[static_cast<std::size_t>(i)]);
-    if (!std::isfinite(r) || r <= 0.0 || r < rmin || r >= rmax) {continue;}
-    const double a =
-      static_cast<double>(m->angle_min) +
-      static_cast<double>(m->angle_increment) * static_cast<double>(i);
-    if (!std::isfinite(a)) {continue;}
-    const double px = r * std::cos(a);
-    const double py = r * std::sin(a);
-    double bx = 0.0;
-    double by = 0.0;
-    if (use_3d_tf) {
-      const Eigen::Vector3d p_base = R_bl * Eigen::Vector3d(px, py, 0.0) + t_bl;
-      bx = p_base.x();
-      by = p_base.y();
-    } else {
-      bx = lx + lc * px - ls * py;
-      by = ly + ls * px + lc * py;
-    }
-    if (beam_dt > 0.0) {
-      const Vec2 deskewed = deskew_point(
-        Vec2(bx, by), static_cast<double>(i) * beam_dt, vx, vy, wz);
-      scan.points.emplace_back(deskewed.x(), deskewed.y());
-    } else {
-      scan.points.emplace_back(bx, by);
-    }
-  }
-
-  if (filter_cfg.active()) {
-    scan = filter_scan(scan, filter_cfg);
-  }
-  if (scan_topics_.size() >= 2u) {
-    const Vec2 primary_origin = use_3d_tf ? Vec2(t_bl.x(), t_bl.y()) : Vec2(lx, ly);
-    scan.origins.assign(scan.points.size(), primary_origin);
+  if (multi_lidar) {
     const double primary_s =
       scan_stamp.nanoseconds() > 0 ? scan_stamp.seconds() : now().seconds();
     std::lock_guard<std::mutex> slk(sensor_mtx_);
     for (const auto & sec : secondary_scans_) {
       if (!sec.valid || sec.scan.points.empty()) {continue;}
-      if (std::abs(primary_s - sec.stamp_s) <= multi_scan_sync_window_s_) {
+      if (std::abs(primary_s - sec.stamp_s) <= sync_win_s) {
         scan.points.insert(
           scan.points.end(), sec.scan.points.begin(), sec.scan.points.end());
         scan.origins.insert(
