@@ -15,9 +15,13 @@
 #include "scan_localizer/async_global_worker.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <string>
 #include <utility>
+
+#include "scan_localizer/logging.hpp"
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -147,13 +151,24 @@ void AsyncGlobalWorker::apply_thread_isolation()
       }
     }
     if (any_valid) {
-      // 绑核失败（如容器限制或核号超限）时静默降级，不影响定位功能
-      (void)pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &set);
+      // 绑核失败（如容器限制或核号超限）时记录告警并继续运行，不影响定位功能
+      const int rc = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &set);
+      if (rc != 0) {
+        log_message(
+          LogLevel::kWarn, "AsyncGlobalWorker",
+          "pthread_setaffinity_np failed (rc=" + std::to_string(rc) + ")");
+      }
     }
   }
   if (nice_val != 0) {
     const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
-    (void)setpriority(PRIO_PROCESS, static_cast<id_t>(tid), std::clamp(nice_val, -20, 19));
+    const int clamped = std::clamp(nice_val, -20, 19);
+    if (setpriority(PRIO_PROCESS, static_cast<id_t>(tid), clamped) != 0) {
+      log_message(
+        LogLevel::kWarn, "AsyncGlobalWorker",
+        "setpriority(nice=" + std::to_string(clamped) +
+        ") failed (errno=" + std::to_string(errno) + ")");
+    }
   }
 #endif
 }

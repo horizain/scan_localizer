@@ -406,4 +406,27 @@ TEST(MapIoTest, SaveAndLoadExactRoundtripWithNonZeroOrigin)
   EXPECT_FALSE(err.empty());
 }
 
+TEST(MapIoTest, RejectsHugeCorruptPgmDimensionsWithoutOom)
+{
+  const fs::path dir = fs::temp_directory_path() / "sloc_map_io_huge_test";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir, ec);
+  const fs::path pgm = dir / "huge.pgm";
+  const fs::path yaml = dir / "huge.yaml";
+  {
+    std::ofstream f(pgm, std::ios::binary);
+    f << "P5\n50000 50000\n255\n";
+  }
+  {
+    std::ofstream f(yaml);
+    f << "image: huge.pgm\nresolution: 0.05\norigin: [0.0, 0.0, 0.0]\n";
+  }
+  sloc::OccupancyGrid grid;
+  std::string err;
+  EXPECT_FALSE(sloc::load_map_yaml(yaml.string(), grid, err));
+  EXPECT_NE(err.find("safety limit"), std::string::npos);
+  fs::remove_all(dir, ec);
+}
+
 }  // namespace

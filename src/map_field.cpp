@@ -26,6 +26,8 @@
 #include <utility>
 #include <vector>
 
+#include "scan_localizer/logging.hpp"
+
 namespace sloc
 {
 
@@ -162,22 +164,36 @@ bool MapField::build(
   prior_w_ = 0;
   prior_h_ = 0;
 
-  if (!grid || grid->width <= 0 || grid->height <= 0) {return false;}
-  if (!std::isfinite(grid->resolution) || grid->resolution <= 0.0) {
+  if (!grid || grid->width <= 0 || grid->height <= 0) {
+    log_message(LogLevel::kError, "MapField", "build failed: invalid grid dimensions");
     return false;
   }
-  if (!std::isfinite(sigma_m) || sigma_m <= 0.0) {return false;}
+  if (!std::isfinite(grid->resolution) || grid->resolution <= 0.0) {
+    log_message(LogLevel::kError, "MapField", "build failed: invalid grid resolution");
+    return false;
+  }
+  if (!std::isfinite(sigma_m) || sigma_m <= 0.0) {
+    log_message(LogLevel::kError, "MapField", "build failed: sigma_m must be finite and > 0");
+    return false;
+  }
   if (occupied_thresh < 0 || occupied_thresh > 100 ||
     free_thresh < 0 || free_thresh > occupied_thresh)
   {
+    log_message(LogLevel::kError, "MapField", "build failed: invalid occupancy thresholds");
     return false;
   }
-  if (max_pool_levels < 1) {return false;}
+  if (max_pool_levels < 1) {
+    log_message(LogLevel::kError, "MapField", "build failed: max_pool_levels must be >= 1");
+    return false;
+  }
 
   const std::size_t n =
     static_cast<std::size_t>(grid->width) *
     static_cast<std::size_t>(grid->height);
-  if (grid->cells.size() != n) {return false;}
+  if (grid->cells.size() != n) {
+    log_message(LogLevel::kError, "MapField", "build failed: grid cells size mismatch");
+    return false;
+  }
 
   grid_ = std::move(grid);
   sigma_m_ = sigma_m;

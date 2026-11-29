@@ -220,6 +220,11 @@ bool read_pgm(
     err = "invalid pgm dimensions";
     return false;
   }
+  constexpr std::uint64_t kMaxPgmPixels = 100000000ULL;
+  if (static_cast<std::uint64_t>(w) * static_cast<std::uint64_t>(h) > kMaxPgmPixels) {
+    err = "pgm dimensions exceed safety limit";
+    return false;
+  }
   if (maxval <= 0 || maxval > 255) {
     err = "unsupported pgm maxval (only 8-bit 1..255 supported)";
     return false;

@@ -23,6 +23,8 @@
 #include <sstream>
 #include <utility>
 
+#include "scan_localizer/logging.hpp"
+
 namespace sloc
 {
 namespace
@@ -199,7 +201,13 @@ bool load_blackbox_bundle(const std::string & path, BlackboxBundle & out_bundle)
   {
     return false;
   }
-  if (n_odoms > kMaxBundleOdoms || n_scans > kMaxBundleScans) {
+  if (!std::isfinite(out_bundle.trigger_stamp_s) ||
+    reason_u8 > static_cast<std::uint8_t>(BlackboxTrigger::kExternalRequest) ||
+    n_odoms > kMaxBundleOdoms || n_scans > kMaxBundleScans)
+  {
+    log_message(
+      LogLevel::kWarn, "BlackboxRecorder",
+      "load_blackbox_bundle rejected invalid header in: " + path);
     return false;
   }
   out_bundle.reason = static_cast<BlackboxTrigger>(reason_u8);
@@ -215,6 +223,14 @@ bool load_blackbox_bundle(const std::string & path, BlackboxBundle & out_bundle)
       !read_pod(ifs, od.imu_yaw) ||
       !read_pod(ifs, has_imu_u8))
     {
+      return false;
+    }
+    if (!std::isfinite(od.stamp_s) || !std::isfinite(od.odom_pose.x) ||
+      !std::isfinite(od.odom_pose.y) || !std::isfinite(od.odom_pose.theta))
+    {
+      log_message(
+        LogLevel::kWarn, "BlackboxRecorder",
+        "load_blackbox_bundle rejected non-finite odom record in: " + path);
       return false;
     }
     od.has_imu = (has_imu_u8 != 0u);
@@ -248,7 +264,14 @@ bool load_blackbox_bundle(const std::string & path, BlackboxBundle & out_bundle)
     {
       return false;
     }
-    if (npts > PackedScanRecord::kMaxPoints) {
+    if (npts > PackedScanRecord::kMaxPoints ||
+      st_u8 > static_cast<std::uint8_t>(LocState::GLOBAL) ||
+      !std::isfinite(sc.stamp_s) || !std::isfinite(sc.out_pose.x) ||
+      !std::isfinite(sc.out_pose.y) || !std::isfinite(sc.out_pose.theta))
+    {
+      log_message(
+        LogLevel::kWarn, "BlackboxRecorder",
+        "load_blackbox_bundle rejected corrupt scan record in: " + path);
       return false;
     }
     sc.state = static_cast<LocState>(st_u8);

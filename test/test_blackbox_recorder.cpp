@@ -21,7 +21,7 @@
 #include <string>
 #include <vector>
 
-#include "scan_localizer/blackbox_recorder.hpp"
+#include "scan_localizer/core_api.hpp"
 
 namespace
 {
@@ -359,6 +359,38 @@ TEST(BlackboxRecorderTest, TimeRollbackResetsInFlightCaptureAndCooldown)
   rec.record_scan(7.2, scan, ok_out);
   rec.flush_and_wait();
   EXPECT_EQ(rec.dump_count(), 1u);
+}
+
+TEST(BlackboxRecorderTest, RejectsInvalidEnumAndNonFiniteTimestampWithLogHook)
+{
+  ScopedTempDir tmp("corrupt_enum");
+  const fs::path bad_enum = tmp.path / "bad_enum.slocbb";
+
+  sloc::BlackboxBundle in;
+  in.trigger_stamp_s = 12.0;
+  in.reason = sloc::BlackboxTrigger::kExternalRequest;
+  ASSERT_TRUE(sloc::save_blackbox_bundle(bad_enum.string(), in));
+
+  // Corrupt reason byte (offset 8+4+8 = 20) to invalid enum value 99
+  {
+    std::fstream fs_io(bad_enum, std::ios::binary | std::ios::in | std::ios::out);
+    ASSERT_TRUE(fs_io.is_open());
+    fs_io.seekp(20);
+    const char invalid_reason = static_cast<char>(99);
+    fs_io.write(&invalid_reason, 1);
+  }
+
+  int warn_hits = 0;
+  sloc::set_log_callback(
+    [&](sloc::LogLevel lvl, const char *, const std::string &) {
+      if (lvl == sloc::LogLevel::kWarn) {++warn_hits;}
+    });
+
+  sloc::BlackboxBundle out;
+  EXPECT_FALSE(sloc::load_blackbox_bundle(bad_enum.string(), out));
+  EXPECT_GE(warn_hits, 1);
+
+  sloc::set_log_callback(nullptr);
 }
 
 }  // namespace

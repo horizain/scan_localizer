@@ -49,6 +49,7 @@ add_library(scan_localizer_core STATIC
   src/hypothesis_tracker.cpp
   src/blackbox_recorder.cpp
   src/async_global_worker.cpp
+  src/logging.cpp
 )
 target_include_directories(scan_localizer_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

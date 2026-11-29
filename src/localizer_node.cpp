@@ -29,6 +29,7 @@
 #include <tf2/time.hpp>
 
 #include "Eigen/Geometry"
+#include "scan_localizer/logging.hpp"
 #include "scan_localizer/map_io.hpp"
 
 namespace sloc
@@ -124,6 +125,7 @@ Pose2 LocalizerNode::odomToPose(const nav_msgs::msg::Odometry & m) const
 void LocalizerNode::resetResources()
 {
   active_.store(false);
+  sloc::set_log_callback(nullptr);
 
   if (autostart_timer_) {
     autostart_timer_->cancel();
@@ -197,6 +199,19 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
   RCLCPP_INFO(
     get_logger(), "configuring scan_localizer (matcher=%s)",
     matcher_name_.c_str());
+  {
+    const auto logger = get_logger();
+    sloc::set_log_callback(
+      [logger](sloc::LogLevel level, const char * tag, const std::string & msg) {
+        if (level == sloc::LogLevel::kError) {
+          RCLCPP_ERROR(logger, "[%s] %s", tag, msg.c_str());
+        } else if (level == sloc::LogLevel::kWarn) {
+          RCLCPP_WARN(logger, "[%s] %s", tag, msg.c_str());
+        } else if (level == sloc::LogLevel::kInfo) {
+          RCLCPP_INFO(logger, "[%s] %s", tag, msg.c_str());
+        }
+      });
+  }
 
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
