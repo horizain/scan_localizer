@@ -431,7 +431,9 @@ TEST(BlackboxRecorderTest, DeterministicFuzzMutationsNeverCrashOrLeak)
       }
     } else {
       buf.resize(rng() % 64u);
-      for (char & ch : buf) {ch = static_cast<char>(rng() & 0xFFu);}
+      for (char & ch : buf) {
+        ch = static_cast<char>(rng() & 0xFFu);
+      }
     }
     {
       std::ofstream ofs(mut_path, std::ios::binary | std::ios::trunc);
