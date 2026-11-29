@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "scan_localizer/core_api.hpp"
+#include "scan_localizer/sim_world.hpp"
 
 namespace
 {
@@ -443,6 +444,180 @@ TEST(BlackboxRecorderTest, DeterministicFuzzMutationsNeverCrashOrLeak)
     sloc::BlackboxBundle out;
     (void)sloc::load_blackbox_bundle(mut_path.string(), out);
   }
+}
+
+TEST(BlackboxRecorderTest, CompoundFaultEndToEndDrill)
+{
+  ScopedTempDir tmp("compound_fault_drill");
+
+  const sloc::OccupancyGrid grid = sloc::sim::make_warehouse(0.05);
+  auto field = std::make_shared<sloc::MapField>();
+  ASSERT_TRUE(field->build(grid, 0.15));
+  const std::string map_hash = field->map_hash();
+  ASSERT_EQ(map_hash.size(), 16u);
+
+  sloc::CoreConfig cfg;
+  cfg.use_imu_yaw = true;
+  cfg.degraded_after = 3;
+  cfg.lost_after = 6;
+  cfg.anomaly_window = 8;
+  cfg.anomaly_bad_threshold = 5;
+  sloc::LocalizerCore core(cfg);
+  core.set_map(field);
+  core.set_matcher(sloc::make_matcher("composed"));
+
+  sloc::BlackboxConfig bb_cfg;
+  bb_cfg.output_dir = tmp.path.string();
+  bb_cfg.pre_seconds = 1.5;
+  bb_cfg.post_seconds = 0.4;
+  bb_cfg.cooldown_s = 1.0;
+  sloc::BlackboxRecorder rec(bb_cfg);
+  rec.set_map_hash(map_hash);
+
+  sloc::ScanFilterConfig fcfg;
+  fcfg.self_crop_radius = 0.25;
+  fcfg.outlier_radius = 0.35;
+  fcfg.outlier_min_neighbors = 2;
+
+  const auto traj = sloc::sim::make_warehouse_trajectory(1, 0.12);
+  ASSERT_GE(traj.size(), 60u);
+
+  std::mt19937 rng(20261129u);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.noise_std = 0.01;
+
+  sloc::Pose2 odom_pose(0.0, 0.0, 0.0);
+  double imu_yaw = 0.0;
+  double t = 10.0;
+  constexpr double kDt = 0.1;
+
+  core.on_odom(odom_pose);
+  core.set_initial_pose(traj[0]);
+  rec.record_odom(t, odom_pose, imu_yaw, true);
+
+  // Phase 1 (10 frames, 1.0 s): healthy tracking with self-body & isolated outlier injection
+  for (std::size_t i = 0; i < 10u; ++i) {
+    t += kDt;
+    const sloc::Pose2 delta = traj[i].inverse() * traj[i + 1u];
+    odom_pose = odom_pose * delta;
+    imu_yaw = sloc::wrap_angle(imu_yaw + delta.theta);
+    core.on_odom(odom_pose);
+    core.on_imu_gyro(delta.theta / kDt, kDt);
+    rec.record_odom(t, odom_pose, imu_yaw, true);
+
+    sloc::Scan raw_scan = sloc::sim::make_scan(grid, traj[i + 1u], scfg, rng);
+    raw_scan.points.emplace_back(0.08, 0.05);   // Self-body point (< 0.25m)
+    raw_scan.points.emplace_back(-0.10, -0.04);  // Self-body point (< 0.25m)
+    raw_scan.points.emplace_back(9.50, 9.50);   // Isolated far outlier
+    const sloc::Scan filtered = sloc::filter_scan(raw_scan, fcfg);
+    EXPECT_LT(filtered.points.size(), raw_scan.points.size());
+
+    const auto out = core.on_scan(filtered);
+    rec.record_scan(t, filtered, out);
+    EXPECT_TRUE(out.accepted) << "healthy frame " << i;
+    EXPECT_EQ(out.state, sloc::LocState::TRACKING);
+    const double err = std::hypot(
+      out.pose.x - traj[i + 1u].x, out.pose.y - traj[i + 1u].y);
+    EXPECT_LT(err, 0.08);
+  }
+  EXPECT_FALSE(rec.is_capturing_post());
+
+  // Phase 2 (20 steps, 2.0 s): laser dropout + 50% wheel slip + 0.03 rad/s gyro bias
+  for (std::size_t i = 10u; i < 30u; ++i) {
+    t += kDt;
+    const sloc::Pose2 true_delta = traj[i].inverse() * traj[i + 1u];
+    const sloc::Pose2 slipped_delta(
+      true_delta.x * 1.5, true_delta.y * 1.5, true_delta.theta);
+    odom_pose = odom_pose * slipped_delta;
+    const double biased_wz = (true_delta.theta / kDt) + 0.03;
+    imu_yaw = sloc::wrap_angle(imu_yaw + biased_wz * kDt);
+    core.on_odom(odom_pose);
+    core.on_imu_gyro(biased_wz, kDt);
+    rec.record_odom(t, odom_pose, imu_yaw, true);
+  }
+
+  // Phase 3 (12 frames, 1.2 s): kidnapped robot teleported to distant warehouse room
+  const sloc::Pose2 kidnap_base(34.0, 22.0, 1.57);
+  int rejected_frames = 0;
+  bool left_tracking = false;
+  for (std::size_t k = 0; k < 12u; ++k) {
+    t += kDt;
+    odom_pose = odom_pose * sloc::Pose2(0.05, 0.0, 0.0);
+    imu_yaw = sloc::wrap_angle(imu_yaw + 0.03 * kDt);
+    core.on_odom(odom_pose);
+    core.on_imu_gyro(0.03, kDt);
+    rec.record_odom(t, odom_pose, imu_yaw, true);
+
+    const sloc::Pose2 kidnap_pose(
+      kidnap_base.x, kidnap_base.y + 0.05 * static_cast<double>(k), kidnap_base.theta);
+    const sloc::Scan raw_scan = sloc::sim::make_scan(grid, kidnap_pose, scfg, rng);
+    const sloc::Scan filtered = sloc::filter_scan(raw_scan, fcfg);
+    const auto out = core.on_scan(filtered);
+    rec.record_scan(t, filtered, out);
+    if (!out.accepted) {
+      ++rejected_frames;
+    }
+    if (out.state != sloc::LocState::TRACKING) {
+      left_tracking = true;
+    }
+  }
+  EXPECT_GE(rejected_frames, 5);
+  EXPECT_TRUE(left_tracking);
+
+  // Phase 4: flush and verify .slocbb + .json bundle completeness & metadata
+  rec.flush_and_wait();
+  ASSERT_GE(rec.dump_count(), 1u);
+
+  std::vector<fs::path> bins;
+  std::vector<fs::path> jsons;
+  std::size_t tmp_files = 0u;
+  for (const auto & e : fs::directory_iterator(tmp.path)) {
+    if (e.path().extension() == ".slocbb") {
+      bins.push_back(e.path());
+    } else if (e.path().extension() == ".json") {
+      jsons.push_back(e.path());
+    } else if (e.path().extension() == ".tmp") {
+      ++tmp_files;
+    }
+  }
+  EXPECT_EQ(tmp_files, 0u);
+  ASSERT_EQ(bins.size(), 1u);
+  ASSERT_EQ(jsons.size(), 1u);
+
+  std::ifstream ifs(jsons[0]);
+  const std::string jtxt(
+    (std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  EXPECT_EQ(jtxt.find("nan"), std::string::npos);
+  EXPECT_EQ(jtxt.find("inf"), std::string::npos);
+  EXPECT_NE(
+    jtxt.find(std::string("\"version\": \"") + sloc::version_string() + "\""),
+    std::string::npos);
+  EXPECT_NE(
+    jtxt.find(std::string("\"map_hash\": \"") + map_hash + "\""),
+    std::string::npos);
+
+  sloc::BlackboxBundle bundle;
+  ASSERT_TRUE(sloc::load_blackbox_bundle(bins[0].string(), bundle));
+  EXPECT_GE(bundle.trigger_stamp_s, 13.0);
+  EXPECT_GE(bundle.odoms.size(), 15u);
+  EXPECT_GE(bundle.scans.size(), 4u);
+
+  bool saw_imu = false;
+  for (const auto & od : bundle.odoms) {
+    if (od.has_imu) {
+      saw_imu = true;
+    }
+  }
+  EXPECT_TRUE(saw_imu);
+
+  std::size_t bad_scans = 0u;
+  for (const auto & sc : bundle.scans) {
+    if (!sc.accepted && sc.diag.reject_flags != 0u) {
+      ++bad_scans;
+    }
+  }
+  EXPECT_GE(bad_scans, 1u);
 }
 
 }  // namespace

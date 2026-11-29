@@ -1,23 +1,23 @@
-scan_localizer benchmark (quick x5)
-warehouse map: 800x600 cells, MapField build: 0.0627 s
+scan_localizer 1.0.0+cd67607 benchmark (quick x5)
+warehouse map: 800x600 cells, MapField build: 0.0467 s
 
 == E1 tracking accuracy (prior err ~2cm/0.5deg, clean scan) ==
 matcher                 pos_med    pos_p90  ang_med(deg)     ms_med     succ%
-correlative               0.018      0.027         0.064      8.676     100.0
-field_gn                  0.018      0.027         0.042      0.221     100.0
-icp_p2p                   0.022      0.031         0.047      0.282     100.0
-ndt                       0.035      0.035         0.000      0.196     100.0
-composed                  0.018      0.026         0.048      8.838     100.0
+correlative               0.018      0.027         0.064      2.996     100.0
+field_gn                  0.018      0.027         0.042      0.194     100.0
+icp_p2p                   0.022      0.031         0.047      0.337     100.0
+ndt                       0.035      0.035         0.000      0.179     100.0
+composed                  0.018      0.026         0.048      3.208     100.0
 
 == E2 capture range (paired trials, success% by initial error) ==
 matcher                  0.05m     0.15m     0.40m     0.80m     1.50m    ms@large
-correlative              100.0     100.0       0.0       0.0       0.0         8.7
-correlative_wide         100.0     100.0     100.0     100.0     100.0       256.1
+correlative              100.0     100.0       0.0       0.0       0.0         2.5
+correlative_wide         100.0     100.0     100.0     100.0     100.0        50.0
 field_gn                 100.0     100.0      80.0      20.0      10.0         0.5
-icp_p2p                  100.0     100.0      40.0      20.0       0.0         2.9
-ndt                      100.0      90.0       0.0       0.0       0.0         0.4
-composed                 100.0     100.0     100.0      60.0      20.0         9.0
-composed_wide            100.0     100.0     100.0     100.0     100.0       255.5
+icp_p2p                  100.0     100.0      40.0      20.0       0.0         2.2
+ndt                      100.0      90.0       0.0       0.0       0.0         0.3
+composed                 100.0     100.0     100.0      60.0      20.0         3.1
+composed_wide            100.0     100.0     100.0     100.0     100.0        49.5
 
 == E3 range noise (paired trials, median pos err m, prior 2cm) ==
 matcher               sigma=0.00  sigma=0.01  sigma=0.03  sigma=0.05
@@ -31,12 +31,12 @@ composed                   0.018       0.020       0.013       0.012
 
 == E4 dynamic obstacles (2 boxes 0.7m near robot) ==
 matcher                 pos_med    pos_p90  ang_med(deg)     ms_med     succ%
-correlative               0.021      0.031         0.088      8.818     100.0
-field_gn                  0.018      0.027         0.050      0.196     100.0
-field_gn_tight            0.017      0.027         0.054      0.194     100.0
-ndt                       0.035      0.035         0.001      0.200     100.0
-composed                  0.017      0.027         0.050      8.884     100.0
-composed_tight            0.017      0.027         0.050      8.904     100.0
+correlative               0.018      0.031         0.088      2.941     100.0
+field_gn                  0.018      0.027         0.050      0.179     100.0
+field_gn_tight            0.017      0.027         0.054      0.190     100.0
+ndt                       0.035      0.035         0.001      0.175     100.0
+composed                  0.017      0.027         0.050      3.262     100.0
+composed_tight            0.017      0.027         0.050      3.195     100.0
 
 == E5 corridor degeneracy (30x3m, strictly x in [13,17]) ==
 matcher               err_along(m) err_across(m)  cov_along_med cov_across_med
@@ -49,41 +49,41 @@ composed                    0.0120        0.0007         12.500        0.00010
 
 == E6 scan density (720/360/180/90 beams, prior 2cm, noise 1cm) ==
 matcher                  beams    pos_med(m)      ms_med
-correlative                720        0.0199       8.563
-correlative                360        0.0170       4.419
-correlative                180        0.0217       2.243
-correlative                 90        0.0218       1.157
-field_gn                   720        0.0208       0.221
-field_gn                   360        0.0212       0.116
-field_gn                   180        0.0195       0.058
+correlative                720        0.0199       3.036
+correlative                360        0.0170       1.514
+correlative                180        0.0217       0.791
+correlative                 90        0.0218       0.423
+field_gn                   720        0.0208       0.200
+field_gn                   360        0.0212       0.110
+field_gn                   180        0.0195       0.056
 field_gn                    90        0.0201       0.030
-composed                   720        0.0208       8.924
-composed                   360        0.0209       4.503
-composed                   180        0.0205       2.243
-composed                    90        0.0206       1.198
+composed                   720        0.0208       3.157
+composed                   360        0.0209       1.601
+composed                   180        0.0205       0.830
+composed                    90        0.0206       0.458
 
 == E7 per-matcher CPU latency summary (720 beams, E1 dataset) ==
 matcher                   ms_med      ms_p90     ms_mean
-correlative                8.676      10.483       8.441
-field_gn                   0.221       0.816       0.291
-icp_p2p                    0.282       0.405       0.277
-ndt                        0.196       0.433       0.237
-composed                   8.838      10.531       8.656
+correlative                2.996       3.479       2.866
+field_gn                   0.194       0.693       0.250
+icp_p2p                    0.337       0.467       0.332
+ndt                        0.179       0.364       0.205
+composed                   3.208       3.879       3.127
 
 == E8 global localization (cold start, 6 trials) ==
-global_correlative     : succ 50.0%  median 15.25 ms (n=6)
-pf_global(20000,10步)  : succ 0.0%  median 775.07 ms  err_med 15.926 m
+global_correlative     : succ 50.0%  median 15.76 ms (n=6)
+pf_global(20000,10步)  : succ 0.0%  median 772.62 ms  err_med 15.926 m
 
 == E9 trajectory tracking (104m loop, 2% odom slip, 10 crowd scan frames) ==
-A core+composed   : mean_err 0.0175 m, max_err 0.0317 m, accept 100.0%, cpu 13.77 ms/scan (total 1432.56 ms)
-B particle_filter : mean_err 0.0355 m, max_err 0.1012 m (2000 particles), cpu 5.72 ms/scan (total 594.49 ms)
+A core+composed   : mean_err 0.0175 m, max_err 0.0334 m, accept 100.0%, cpu 2.81 ms/scan (total 292.66 ms)
+B particle_filter : mean_err 0.0355 m, max_err 0.1012 m (2000 particles), cpu 5.61 ms/scan (total 583.52 ms)
 
 == E10 IMU yaw fusion (104m loop, 20 crowd scan frames, gyro bias=0.02 rad/s + RW) ==
   [wheel rot slip 3% (realistic)]
-    A wheel_only : mean_err 0.0168 m, max_err 0.0298 m, accept 100.0% (reject 0)
-    B imu_fused  : mean_err 0.0166 m, max_err 0.0311 m, accept 100.0% (reject 0), est_bg 0.0218 rad/s (true 0.0224)
+    A wheel_only : mean_err 0.0168 m, max_err 0.0334 m, accept 100.0% (reject 0)
+    B imu_fused  : mean_err 0.0167 m, max_err 0.0334 m, accept 100.0% (reject 0), est_bg 0.0223 rad/s (true 0.0224)
   [wheel rot slip 10% (carpet)]
-    A wheel_only : mean_err 0.0166 m, max_err 0.0308 m, accept 100.0% (reject 0)
-    B imu_fused  : mean_err 0.0164 m, max_err 0.0308 m, accept 100.0% (reject 0), est_bg 0.0190 rad/s (true 0.0185)
+    A wheel_only : mean_err 0.0171 m, max_err 0.0338 m, accept 100.0% (reject 0)
+    B imu_fused  : mean_err 0.0163 m, max_err 0.0334 m, accept 100.0% (reject 0), est_bg 0.0188 rad/s (true 0.0185)
 
 benchmark done.

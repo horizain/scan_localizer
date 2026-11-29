@@ -246,7 +246,8 @@ if(BUILD_TESTING)
   sloc_add_gtest(test_se2 test/test_se2.cpp scan_localizer_core)
   sloc_add_gtest(test_map_io test/test_map_io.cpp scan_localizer_core)
   sloc_add_gtest(test_map_field test/test_map_field.cpp scan_localizer_core)
-  sloc_add_gtest(test_blackbox_recorder test/test_blackbox_recorder.cpp scan_localizer_core)
+  sloc_add_gtest(test_blackbox_recorder test/test_blackbox_recorder.cpp
+    scan_localizer_core scan_localizer_sim_lib)
   sloc_add_gtest(test_matchers test/test_matchers.cpp scan_localizer_core scan_localizer_sim_lib)
   sloc_add_gtest(test_particle_filter test/test_particle_filter.cpp
     scan_localizer_core scan_localizer_sim_lib)
