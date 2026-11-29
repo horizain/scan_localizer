@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "scan_localizer/localizer_core.hpp"
+#include "scan_localizer/version.hpp"
 #include "scan_localizer/map_field.hpp"
 #include "scan_localizer/matchers.hpp"
 #include "scan_localizer/sim_world.hpp"
@@ -1732,4 +1733,20 @@ private:
   EXPECT_GE(rec->seen_opts.back().window_lin, 0.55 - 1e-9);
   EXPECT_GT(rec->seen_opts.back().step_lin, cfg.match_opt.step_lin);
   EXPECT_NEAR(out_glitch.pose.x, p2.x, 0.06);
+}
+
+TEST(LocalizerCoreTest, EmbeddedVersionStringAndBannerAreWellFormed)
+{
+  const std::string ver(sloc::version_string());
+  const std::string banner(sloc::version_banner());
+  const std::string semver(sloc::semver_string());
+  EXPECT_FALSE(semver.empty());
+  EXPECT_NE(ver.find(semver + "+"), std::string::npos);
+  EXPECT_EQ(banner, "scan_localizer_version=" + ver);
+  if (sloc::is_dirty_build()) {
+    EXPECT_EQ(std::string(sloc::dirty_hash_string()).size(), 7u);
+    EXPECT_NE(ver.find("-dirty."), std::string::npos);
+  } else {
+    EXPECT_TRUE(std::string(sloc::dirty_hash_string()).empty());
+  }
 }

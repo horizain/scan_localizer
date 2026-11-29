@@ -31,6 +31,7 @@
 #include "Eigen/Geometry"
 #include "scan_localizer/logging.hpp"
 #include "scan_localizer/map_io.hpp"
+#include "scan_localizer/version.hpp"
 
 namespace sloc
 {
@@ -197,8 +198,8 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
   }
 
   RCLCPP_INFO(
-    get_logger(), "configuring scan_localizer (matcher=%s)",
-    matcher_name_.c_str());
+    get_logger(), "configuring scan_localizer %s (matcher=%s)",
+    sloc::version_string(), matcher_name_.c_str());
   {
     const auto logger = get_logger();
     sloc::set_log_callback(
@@ -1364,6 +1365,9 @@ void LocalizerNode::publishOutputs(
     st.values.push_back(kv);
     kv.key = "blackbox_dumps";
     kv.value = std::to_string(snap.blackbox_dumps);
+    st.values.push_back(kv);
+    kv.key = "version";
+    kv.value = sloc::version_string();
     st.values.push_back(kv);
     da.status.push_back(st);
     status_pub_->publish(da);

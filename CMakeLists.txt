@@ -36,6 +36,27 @@ endif()
 set(SCAN_LOCALIZER_WARN_FLAGS -Wall -Wextra -Wpedantic)
 
 # ============================================================================
+# 构建期自动注入版本号 + Git 短提交号 + 本地脏改动短哈希（仅内容变化时重写）
+# ============================================================================
+set(SLOC_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(SLOC_VERSION_HEADER "${SLOC_GEN_DIR}/scan_localizer/version_info.hpp")
+execute_process(
+  COMMAND "${CMAKE_COMMAND}"
+    -DSLOC_PROJECT_VERSION=${PROJECT_VERSION}
+    -DSLOC_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+    -DSLOC_VERSION_OUTPUT=${SLOC_VERSION_HEADER}
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/gen_version.cmake"
+)
+add_custom_target(scan_localizer_gen_version ALL
+  COMMAND "${CMAKE_COMMAND}"
+    -DSLOC_PROJECT_VERSION=${PROJECT_VERSION}
+    -DSLOC_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+    -DSLOC_VERSION_OUTPUT=${SLOC_VERSION_HEADER}
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/gen_version.cmake"
+  COMMENT "Checking scan_localizer build version"
+)
+
+# ============================================================================
 # 算法核心库（无 ROS 依赖，无仿真代码，可独立复用/单测/交叉编译）
 # ============================================================================
 add_library(scan_localizer_core STATIC
@@ -50,10 +71,15 @@ add_library(scan_localizer_core STATIC
   src/blackbox_recorder.cpp
   src/async_global_worker.cpp
   src/logging.cpp
+  src/version.cpp
 )
-target_include_directories(scan_localizer_core PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<INSTALL_INTERFACE:include>
+add_dependencies(scan_localizer_core scan_localizer_gen_version)
+target_include_directories(scan_localizer_core
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+  PRIVATE
+    ${SLOC_GEN_DIR}
 )
 target_link_libraries(scan_localizer_core PUBLIC Eigen3::Eigen Threads::Threads)
 set_property(TARGET scan_localizer_core PROPERTY POSITION_INDEPENDENT_CODE ON)

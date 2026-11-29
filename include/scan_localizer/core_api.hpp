@@ -29,3 +29,4 @@
 #include "scan_localizer/matchers.hpp"
 #include "scan_localizer/odom_sync_buffer.hpp"
 #include "scan_localizer/se2.hpp"
+#include "scan_localizer/version.hpp"

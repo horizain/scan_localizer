@@ -24,6 +24,7 @@
 #include <utility>
 
 #include "localizer_core_internal.hpp"
+#include "scan_localizer/version.hpp"
 
 namespace sloc
 {
@@ -42,6 +43,7 @@ using detail::ScanObservation;
 LocalizerCore::LocalizerCore(CoreConfig cfg)
 : cfg_(cfg)
 {
+  (void)version_banner();
   P4_ = Cov4::Identity();
   P4_(3, 3) = std::max(1e-9, cfg_.gyro_bias_init_var);
 }
