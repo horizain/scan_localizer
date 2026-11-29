@@ -4,8 +4,8 @@
 /**:
   ros__parameters:
     # --- 生命周期 ---
-    autostart: false
-    enable_bond: true               # 需编译期检测到 bondcpp，对齐 Nav2 lifecycle_manager                  # 生产由 Nav2 lifecycle_manager 驱动；演示/单机可在 launch 覆写 true
+    autostart: false                  # 生产由 Nav2 lifecycle_manager 驱动；演示/单机可在 launch 覆写 true
+    enable_bond: true                # 需编译期检测到 bondcpp，对齐 Nav2 lifecycle_manager
 
     # --- 话题与服务名（相对名，自动适配命名空间隔离） ---
     map_topic: "map"

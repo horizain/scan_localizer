@@ -43,10 +43,16 @@
 #include <string>
 #include <vector>
 
+#ifdef SLOC_HAS_BOND
+#include <bondcpp/bond.hpp>
+#endif
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <geometry_msgs/msg/pose_array.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/quaternion.hpp>
+#ifdef SLOC_HAS_NAV2_MSGS
+#include <nav2_msgs/srv/load_map.hpp>
+#endif
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rcl_interfaces/msg/set_parameters_result.hpp>
@@ -58,12 +64,6 @@
 #include <std_srvs/srv/empty.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 #include <std_srvs/srv/trigger.hpp>
-#ifdef SLOC_HAS_BOND
-#include <bondcpp/bond.hpp>
-#endif
-#ifdef SLOC_HAS_NAV2_MSGS
-#include <nav2_msgs/srv/load_map.hpp>
-#endif
 #include <tf2_ros/buffer.hpp>
 #include <tf2_ros/transform_broadcaster.hpp>
 #include <tf2_ros/transform_listener.hpp>
