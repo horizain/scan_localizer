@@ -75,6 +75,7 @@
     global_async: true                # 异步隔离线程跑 B&B，不阻塞 TRACKING 回调
     global_max_time_ms: 250.0         # 全局搜索墙钟熔断预算 (ms)
     global_worker_nice: 10            # 后台线程 nice 降权值
+    global_worker_cpu_affinity: []    # Linux 绑核列表（空=不绑核，如 RK3399 可设 [0, 1]）
     global_retry_cooldown_s: 1.5      # 原地静止失锁时的全局搜索重试冷却 (s)
     global_retry_move_m: 0.15         # 位移超过此阈值立即解除冷却重试 (m)
 

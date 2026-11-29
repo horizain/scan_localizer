@@ -101,6 +101,8 @@ void LocalizerNode::declareParameters()
   declare_parameter<bool>("global_async", global_async_);
   declare_parameter<double>("global_max_time_ms", global_max_time_ms_);
   declare_parameter<int>("global_worker_nice", global_worker_nice_);
+  declare_parameter<std::vector<int64_t>>(
+    "global_worker_cpu_affinity", std::vector<int64_t>{});
   declare_parameter<double>("global_retry_cooldown_s", global_retry_cooldown_s_);
   declare_parameter<double>("global_retry_move_m", global_retry_move_m_);
   // P0 协方差下限、高置信度 kMahal 软门控与里程计跳变防护
@@ -201,6 +203,19 @@ bool LocalizerNode::readAndValidateParameters()
     get_parameter("global_max_time_ms").as_double();
   const int global_worker_nice =
     static_cast<int>(get_parameter("global_worker_nice").as_int());
+  const auto raw_cpu_aff =
+    get_parameter("global_worker_cpu_affinity").as_integer_array();
+  std::vector<int> global_worker_cpu_affinity;
+  global_worker_cpu_affinity.reserve(raw_cpu_aff.size());
+  for (int64_t cpu : raw_cpu_aff) {
+    if (cpu < 0 || cpu > 1023) {
+      RCLCPP_ERROR(
+        get_logger(), "global_worker_cpu_affinity entry %s out of [0, 1023]",
+        std::to_string(cpu).c_str());
+      return false;
+    }
+    global_worker_cpu_affinity.push_back(static_cast<int>(cpu));
+  }
   const double global_retry_cooldown_s =
     get_parameter("global_retry_cooldown_s").as_double();
   const double global_retry_move_m =
@@ -321,6 +336,7 @@ bool LocalizerNode::readAndValidateParameters()
   global_async_ = global_async;
   global_max_time_ms_ = global_max_time_ms;
   global_worker_nice_ = global_worker_nice;
+  global_worker_cpu_affinity_ = std::move(global_worker_cpu_affinity);
   global_retry_cooldown_s_ = std::max(0.0, global_retry_cooldown_s);
   global_retry_move_m_ = std::max(0.0, global_retry_move_m);
   blackbox_enabled_ = blackbox_enabled;
@@ -355,6 +371,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   bool next_use_global = use_global_search_;
   double next_global_max_time_ms = global_max_time_ms_;
   int next_global_worker_nice = global_worker_nice_;
+  std::vector<int> next_cpu_affinity = global_worker_cpu_affinity_;
   double next_global_retry_cooldown = global_retry_cooldown_s_;
   double next_global_retry_move = global_retry_move_m_;
   double next_tf_tol = transform_tolerance_;
@@ -539,6 +556,18 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
       }
       next_global_worker_nice = v;
       worker_changed = true;
+    } else if (name == "global_worker_cpu_affinity") {
+      const auto arr = p.as_integer_array();
+      std::vector<int> parsed;
+      parsed.reserve(arr.size());
+      for (int64_t cpu : arr) {
+        if (cpu < 0 || cpu > 1023) {
+          return reject("global_worker_cpu_affinity entries must be in [0, 1023]");
+        }
+        parsed.push_back(static_cast<int>(cpu));
+      }
+      next_cpu_affinity = std::move(parsed);
+      worker_changed = true;
     } else if (name == "global_retry_cooldown_s") {
       const double v = p.as_double();
       if (!isFiniteNonNegative(v)) {
@@ -674,6 +703,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   use_global_search_ = next_use_global;
   global_max_time_ms_ = next_global_max_time_ms;
   global_worker_nice_ = next_global_worker_nice;
+  global_worker_cpu_affinity_ = std::move(next_cpu_affinity);
   global_retry_cooldown_s_ = next_global_retry_cooldown;
   global_retry_move_m_ = next_global_retry_move;
   transform_tolerance_ = next_tf_tol;
@@ -699,6 +729,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
     wcfg.n_hypotheses = 8;
     wcfg.max_time_ms = global_max_time_ms_;
     wcfg.nice_value = global_worker_nice_;
+    wcfg.cpu_affinity = global_worker_cpu_affinity_;
     global_worker_->update_config(wcfg);
   }
 

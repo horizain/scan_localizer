@@ -152,8 +152,8 @@ public:
   Eigen::Vector2i descendToObstacle(int ix, int iy) const;
 
   // 滑动窗口最大值栈（Carto PrecomputationGrid 思路）：
-  // swmax_[k][cell] = 以 cell 为锚点、2^k×2^k 窗口内 like_ 的最大值。
-  int poolLevels() const {return static_cast<int>(swmax_.size());}
+  // 仅保留紧凑 uint8 上界金字塔（1 B/格，大地图节省 75% 内存），0 层精确复用 like_。
+  int poolLevels() const {return static_cast<int>(swmax_u8_.size());}
   int poolWidth(int) const {return grid_ ? grid_->width : 0;}
   int poolHeight(int) const {return grid_ ? grid_->height : 0;}
   int poolFactor(int level) const
@@ -164,16 +164,19 @@ public:
   double poolScore(int level, int px, int py) const
   {
     if (!valid_ || level < 0 ||
-      level >= static_cast<int>(swmax_.size()))
+      level >= static_cast<int>(swmax_u8_.size()))
     {
       return 0.0;
     }
     const int w = grid_->width, h = grid_->height;
     px = std::min(std::max(px, 0), w - 1);
     py = std::min(std::max(py, 0), h - 1);
-    return swmax_[static_cast<std::size_t>(level)]
-           .data[static_cast<std::size_t>(py) * static_cast<std::size_t>(w) +
-             static_cast<std::size_t>(px)];
+    const std::size_t idx =
+      static_cast<std::size_t>(py) * static_cast<std::size_t>(w) +
+      static_cast<std::size_t>(px);
+    if (level == 0) {return like_[idx];}
+    return static_cast<double>(
+      swmax_u8_[static_cast<std::size_t>(level)][idx]) / 255.0;
   }
 
   // 零检查只读 uint8 量化金字塔指针（1 B/格，适配 RK3399 L2 缓存与 NEON 批量查表）
@@ -222,6 +225,7 @@ public:
   // O(1) 查询世界坐标 (wx, wy) 处的地图可定位性、退化主轴与对称孪生区先验
   LocalMapPrior queryPrior(double wx, double wy) const;
 
+  double sigma_m() const {return sigma_m_;}
   double sigma_m_{0.20};
   double unknown_score_{0.10};
 
@@ -234,8 +238,6 @@ private:
   int free_thresh_{25};
   std::vector<float> sdf_cells_;     // m，=0 于障碍表面
   std::vector<float> like_;          // [0,1]
-  struct SWGrid { int width{0}, height{0}; std::vector<float> data; };
-  std::vector<SWGrid> swmax_;        // [0]=like，[k]=2^k 滑窗最大值
   std::vector<std::vector<std::uint8_t>> swmax_u8_;  // ceil(255*swmax) 紧致上界金字塔
   std::vector<std::int32_t> free_ps_;  // (H+1)*(W+1) 可通行栅格 2D 前缀和
   std::size_t free_cells_{0};

@@ -212,6 +212,7 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
       wcfg.n_hypotheses = 8;
       wcfg.max_time_ms = global_max_time_ms_;
       wcfg.nice_value = global_worker_nice_;
+      wcfg.cpu_affinity = global_worker_cpu_affinity_;
       global_worker_ = std::make_unique<AsyncGlobalWorker>(wcfg);
     } else {
       global_worker_.reset();

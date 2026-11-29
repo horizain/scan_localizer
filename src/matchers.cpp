@@ -236,7 +236,24 @@ MatchResult CorrelativeMatcher::match(
   }
   const auto * grid = &field.grid();
 
-  std::vector<Vec2> valid_pts;
+  struct CorrelativeScratchpad
+  {
+    std::vector<Vec2> valid_pts;
+    std::vector<std::array<double, 4>> coarse_poses;
+    std::vector<Eigen::Vector2d> cells;
+    std::vector<const float *> inner_rows;
+    std::vector<double> inner_xs;
+    std::vector<const float *> edge_rows;
+    std::vector<double> edge_xs;
+    std::vector<const float *> fine_row0;
+    std::vector<const float *> fine_row1;
+    std::vector<double> fine_xs;
+    std::vector<double> fine_fy;
+  };
+  // 线程局部复用工作区：稳态跟踪期零堆分配，消除频繁 malloc/free 引发的 P99 抖动
+  thread_local CorrelativeScratchpad ws;
+  auto & valid_pts = ws.valid_pts;
+  valid_pts.clear();
   valid_pts.reserve(scan.points.size());
   for (const auto & pt : scan.points) {
     if (pt_is_finite(pt)) {valid_pts.push_back(pt);}
@@ -247,17 +264,19 @@ MatchResult CorrelativeMatcher::match(
     // 粗搜 + 细搜两轮（细轮在粗最优 ± 一个粗步长内以 1/3 步长重扫）
   double best_s = -1.0;
   double best_x = prior.x, best_y = prior.y, best_th = wrap_angle(prior.theta);
-  std::vector<std::array<double, 4>> coarse_poses;    // (s, x, y, θ)
-  std::vector<Eigen::Vector2d> cells;
+  auto & coarse_poses = ws.coarse_poses;
+  coarse_poses.clear();
+  auto & cells = ws.cells;
+  cells.clear();
   cells.reserve(valid_pts.size());
-  std::vector<const float *> inner_rows;
-  std::vector<double> inner_xs;
-  std::vector<const float *> edge_rows;
-  std::vector<double> edge_xs;
-  std::vector<const float *> fine_row0;
-  std::vector<const float *> fine_row1;
-  std::vector<double> fine_xs;
-  std::vector<double> fine_fy;
+  auto & inner_rows = ws.inner_rows;
+  auto & inner_xs = ws.inner_xs;
+  auto & edge_rows = ws.edge_rows;
+  auto & edge_xs = ws.edge_xs;
+  auto & fine_row0 = ws.fine_row0;
+  auto & fine_row1 = ws.fine_row1;
+  auto & fine_xs = ws.fine_xs;
+  auto & fine_fy = ws.fine_fy;
   inner_rows.reserve(valid_pts.size());
   inner_xs.reserve(valid_pts.size());
   edge_rows.reserve(valid_pts.size());
@@ -512,12 +531,6 @@ MatchResult FieldGnMatcher::match(
   const int n = static_cast<int>(scan.points.size());
   if (n < 5) {return res;}
 
-  const double corr_len = std::max(2.0 * grid->resolution, field.sigma_m_);
-  std::vector<double> arc_w;
-  std::vector<Vec2> contour_n;
-  double rms_arm = 2.0;
-  compute_scan_info_weights(scan, corr_len, arc_w, rms_arm, &contour_n);
-
   struct PtObs
   {
     Eigen::Vector3d J_sdf;
@@ -526,7 +539,21 @@ MatchResult FieldGnMatcher::match(
     double nu_w;
     int bin;
   };
-  std::vector<PtObs> obs_buf;
+  struct FieldGnScratchpad
+  {
+    std::vector<double> arc_w;
+    std::vector<Vec2> contour_n;
+    std::vector<PtObs> obs_buf;
+  };
+  thread_local FieldGnScratchpad ws;
+  const double corr_len = std::max(2.0 * grid->resolution, field.sigma_m_);
+  auto & arc_w = ws.arc_w;
+  auto & contour_n = ws.contour_n;
+  double rms_arm = 2.0;
+  compute_scan_info_weights(scan, corr_len, arc_w, rms_arm, &contour_n);
+
+  auto & obs_buf = ws.obs_buf;
+  obs_buf.clear();
   obs_buf.reserve(scan.points.size());
 
   auto eval_pose = [&](

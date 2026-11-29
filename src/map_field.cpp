@@ -157,7 +157,6 @@ bool MapField::build(
   grid_.reset();
   sdf_cells_.clear();
   like_.clear();
-  swmax_.clear();
   swmax_u8_.clear();
   prior_grid_.clear();
   prior_w_ = 0;
@@ -243,25 +242,23 @@ bool MapField::build(
     }
   }
 
-  // 3) 滑动窗口最大值栈：[0]=like，[k]=2^k 窗口最大（锚点为胞元自身）
-  SWGrid base;
-  base.width = grid_->width;
-  base.height = grid_->height;
-  base.data = like_;
-  swmax_.push_back(std::move(base));
+  // 3) 直接构建 uint8 滑动窗口上界金字塔（ceil(255*x) 单调，与 float 栈等价且省 75% 内存）
+  std::vector<std::uint8_t> base_u8(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    const int q = static_cast<int>(std::ceil(like_[i] * 255.0f));
+    base_u8[i] = static_cast<std::uint8_t>(std::clamp(q, 0, 255));
+  }
+  swmax_u8_.push_back(std::move(base_u8));
   const std::size_t max_dim =
     static_cast<std::size_t>(std::max(grid_->width, grid_->height));
-  while (static_cast<int>(swmax_.size()) < max_pool_levels &&
-    swmax_.size() < 62 &&
-    (std::size_t{1} << swmax_.size()) < max_dim)
+  while (static_cast<int>(swmax_u8_.size()) < max_pool_levels &&
+    swmax_u8_.size() < 62 &&
+    (std::size_t{1} << swmax_u8_.size()) < max_dim)
   {
-    const SWGrid & src = swmax_.back();
-    const std::size_t h_sz = std::size_t{1} << (swmax_.size() - 1);
+    const auto & src = swmax_u8_.back();
+    const std::size_t h_sz = std::size_t{1} << (swmax_u8_.size() - 1);
     const int h = static_cast<int>(std::min(h_sz, max_dim));
-    SWGrid dst;
-    dst.width = grid_->width;
-    dst.height = grid_->height;
-    dst.data.assign(n, 0.f);
+    std::vector<std::uint8_t> dst(n, 0u);
     for (int y = 0; y < grid_->height; ++y) {
       const int yh = std::min(y + h, grid_->height - 1);
       const std::size_t row_y =
@@ -272,26 +269,14 @@ bool MapField::build(
         const int xh = std::min(x + h, grid_->width - 1);
         const std::size_t ux = static_cast<std::size_t>(x);
         const std::size_t uxh = static_cast<std::size_t>(xh);
-        float m = src.data[row_y + ux];
-        m = std::max(m, src.data[row_y + uxh]);
-        m = std::max(m, src.data[row_yh + ux]);
-        m = std::max(m, src.data[row_yh + uxh]);
-        dst.data[row_y + ux] = m;
+        std::uint8_t m = src[row_y + ux];
+        m = std::max(m, src[row_y + uxh]);
+        m = std::max(m, src[row_yh + ux]);
+        m = std::max(m, src[row_yh + uxh]);
+        dst[row_y + ux] = m;
       }
     }
-    swmax_.push_back(std::move(dst));
-  }
-
-  // 构建 uint8 量化上界金字塔（使用 ceil 严格保持 B&B 上界可采纳性，体积缩至 1/4）
-  swmax_u8_.resize(swmax_.size());
-  for (std::size_t lv = 0; lv < swmax_.size(); ++lv) {
-    const auto & src = swmax_[lv].data;
-    auto & dst = swmax_u8_[lv];
-    dst.resize(src.size());
-    for (std::size_t i = 0; i < src.size(); ++i) {
-      const int q = static_cast<int>(std::ceil(src[i] * 255.0f));
-      dst[i] = static_cast<std::uint8_t>(std::clamp(q, 0, 255));
-    }
+    swmax_u8_.push_back(std::move(dst));
   }
 
   // 构建可通行栅格（0 <= c <= occupied_thresh_）2D 前缀和，供全局搜索 O(1) 跳过空块

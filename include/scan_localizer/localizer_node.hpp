@@ -186,6 +186,7 @@ private:
   bool global_async_{true};
   double global_max_time_ms_{250.0};
   int global_worker_nice_{10};
+  std::vector<int> global_worker_cpu_affinity_{};
   double global_retry_cooldown_s_{1.5};
   double global_retry_move_m_{0.15};
   bool blackbox_enabled_{false};

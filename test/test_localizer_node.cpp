@@ -640,6 +640,7 @@ TEST_F(LocalizerNodeTest, TfKeepaliveAndDynamicParameters)
 
   auto hot_res = node->set_parameters({
       rclcpp::Parameter("global_max_time_ms", 180.0),
+      rclcpp::Parameter("global_worker_cpu_affinity", std::vector<int64_t>{0}),
       rclcpp::Parameter("min_pred_trans_var", 1.0e-4),
       rclcpp::Parameter("mahal_soft_min_score", 0.88),
       rclcpp::Parameter("odom_jump_max_trans", 0.35),
