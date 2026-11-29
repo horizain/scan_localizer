@@ -1,0 +1,11 @@
+# 现场交付 / 单机覆写层模板（仅需填写本机与基线/预设不同的 5~10 项参数）
+# 用法: ros2 launch scan_localizer localizer.launch.py profile:=prod override_params_file:=/path/to/site.yaml
+/**:
+  ros__parameters:
+    map_yaml: "/maps/warehouse_f1.yaml"
+    use_imu: true
+    laser_x: 0.25
+    laser_y: 0.0
+    laser_theta: 0.0
+    pose_persist_path: "/var/lib/scan_localizer/last_pose.json"
+    blackbox_output_dir: "/var/log/scan_localizer/blackbox"

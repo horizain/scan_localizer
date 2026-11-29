@@ -1,0 +1,8 @@
+# 工业双斜对角 2D 激光 AGV 差量层
+# 与 localizer.yaml + localizer_prod.yaml 叠加使用 (profile:=dual_lidar_agv)
+/**:
+  ros__parameters:
+    scan_topics: ["scan_front", "scan_rear"]  # 首项为主触发雷达，各雷达独立外参与独立去畸变
+    multi_scan_sync_window_s: 0.15
+    use_imu: true                     # 工业地坪/重载转向打滑场景强烈建议开启 4D EKF 陀螺融合
+    scan_self_crop_radius: 0.45       # 按实际车体半宽裁剪自遮挡点
