@@ -1,0 +1,185 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  standalone-core-and-docs:
+    name: Core Unit Tests & Blackbox Tool
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake g++ libeigen3-dev libgtest-dev
+
+      - name: Build & run all non-ROS scan_localizer gtest suites via standalone CMake
+        run: |
+          set -e
+          cmake -S . -B /tmp/sloc_ci \
+            -DSLOC_BUILD_ROS=OFF -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/sloc_ci -j"$(nproc)"
+          ctest --test-dir /tmp/sloc_ci --output-on-failure
+
+      - name: Verify blackbox offline inspector
+        run: |
+          python3 -B test/test_inspect_blackbox.py -v
+
+  core-asan-ubsan:
+    name: Core Unit Tests (ASan + UBSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake g++ libeigen3-dev libgtest-dev
+
+      - name: Build & run all non-ROS scan_localizer tests under ASan + UBSan
+        run: |
+          set -e
+          cmake -S . -B /tmp/sloc_asan \
+            -DSLOC_BUILD_ROS=OFF -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build /tmp/sloc_asan -j"$(nproc)"
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ctest --test-dir /tmp/sloc_asan --output-on-failure
+
+  core-tsan:
+    name: Core Unit Tests (TSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake g++ libeigen3-dev libgtest-dev
+
+      - name: Build & run concurrency/core tests under ThreadSanitizer
+        run: |
+          set -e
+          cmake -S . -B /tmp/sloc_tsan \
+            -DSLOC_BUILD_ROS=OFF -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=thread" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+          cmake --build /tmp/sloc_tsan -j"$(nproc)"
+          TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" \
+            setarch "$(uname -m)" -R ctest --test-dir /tmp/sloc_tsan \
+            -R "test_async_global_worker|test_blackbox_recorder|test_odom_sync_buffer|test_localizer_core|test_map_io" \
+            --output-on-failure
+
+  aarch64-cross-compile:
+    name: ARM64 (RK3399 NEON) Cross-Compile
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install aarch64 toolchain, QEMU & Eigen3
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake g++-aarch64-linux-gnu qemu-user-static libeigen3-dev
+
+      - name: Cross-compile scan_localizer_core & run ARM64 NEON smoke test under QEMU
+        run: |
+          set -e
+          cmake -S . -B /tmp/sloc_arm64 \
+            -DSLOC_BUILD_ROS=OFF -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++
+          cmake --build /tmp/sloc_arm64 --target scan_localizer_core scan_localizer_sim_lib -j"$(nproc)"
+          cat << 'NEON_EOF' > /tmp/sloc_arm64/neon_smoke.cpp
+          #include <cmath>
+          #include <iostream>
+          #include <random>
+          #include "scan_localizer/map_field.hpp"
+          #include "scan_localizer/matchers.hpp"
+          #include "scan_localizer/sim_world.hpp"
+
+          int main() {
+            const auto grid = sloc::sim::make_warehouse(0.05);
+            sloc::MapField field;
+            if (!field.build(grid, 0.20) || field.likeDataU8() == nullptr) {
+              std::cerr << "MapField build failed\n";
+              return 1;
+            }
+            std::mt19937 rng(99);
+            sloc::sim::ScanSimConfig scfg;
+            scfg.beams = 360;
+            scfg.noise_std = 0.01;
+            const sloc::Pose2 gt(6.0, 5.0, 0.7);
+            const auto scan = sloc::sim::make_scan(grid, gt, scfg, rng);
+            const double ang_step = sloc::compute_adaptive_ang_step(field, scan);
+            const auto res = sloc::global_correlative(field, scan, 3, ang_step, 8, 2500.0);
+            const double pos_err = std::hypot(res.pose.x - gt.x, res.pose.y - gt.y);
+            const double ang_err = std::abs(sloc::wrap_angle(res.pose.theta - gt.theta));
+            std::cout << "ARM64 NEON global_correlative: valid=" << res.valid
+                      << " pos_err=" << pos_err << "m ang_err=" << ang_err << "rad\n";
+            if (!res.valid || pos_err >= 0.30 || ang_err >= 0.20) {
+              return 2;
+            }
+            return 0;
+          }
+          NEON_EOF
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic \
+            -Iinclude -I/usr/include/eigen3 -static \
+            /tmp/sloc_arm64/neon_smoke.cpp \
+            /tmp/sloc_arm64/libscan_localizer_sim_lib.a \
+            /tmp/sloc_arm64/libscan_localizer_core.a \
+            -lpthread -o /tmp/sloc_arm64/neon_smoke
+          qemu-aarch64-static /tmp/sloc_arm64/neon_smoke
+
+  ros2-jazzy-scan-localizer:
+    name: ROS 2 Jazzy Build, Test & Lint
+    runs-on: ubuntu-24.04
+    container:
+      image: ros:jazzy-ros-base
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install ROS 2 dependencies
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq \
+            cppcheck \
+            libeigen3-dev \
+            python3-colcon-common-extensions \
+            ros-jazzy-rclcpp-lifecycle \
+            ros-jazzy-rclcpp-components \
+            ros-jazzy-sensor-msgs \
+            ros-jazzy-nav-msgs \
+            ros-jazzy-geometry-msgs \
+            ros-jazzy-diagnostic-msgs \
+            ros-jazzy-lifecycle-msgs \
+            ros-jazzy-std-srvs \
+            ros-jazzy-tf2-ros \
+            ros-jazzy-ament-cmake-gtest \
+            ros-jazzy-ament-lint-auto \
+            ros-jazzy-ament-lint-common
+
+      - name: Colcon build & test (scan_localizer)
+        shell: bash
+        run: |
+          set -e
+          source /opt/ros/jazzy/setup.bash
+          colcon build --base-paths . --packages-select scan_localizer \
+            --cmake-args -DCMAKE_BUILD_TYPE=Release
+          colcon test --base-paths . --packages-select scan_localizer \
+            --event-handlers console_cohesion+
+          colcon test-result --all --verbose
