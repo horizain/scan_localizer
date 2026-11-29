@@ -166,7 +166,10 @@ private:
 
   // ---------- 生命周期与并发 ----------
   std::atomic<bool> active_{false};
+  // 锁序约定（防死锁）：若需同时持锁，始终先 state_mtx_ 后 sensor_mtx_；
+  // 高频 onOdom/onImu 仅持 sensor_mtx_，绝不阻塞于耗时 onScan。
   mutable std::mutex state_mtx_;
+  mutable std::mutex sensor_mtx_;
   rclcpp::CallbackGroup::SharedPtr sensor_cb_group_;
   rclcpp::CallbackGroup::SharedPtr work_cb_group_;
 
@@ -214,7 +217,7 @@ private:
   double range_max_{0.0};    // 0 = 用消息自带 range_max
   double scan_self_crop_radius_{0.0};
   double scan_outlier_radius_{0.0};
-  double max_imu_dt_{0.5};
+  std::atomic<double> max_imu_dt_{0.5};
   double odom_timeout_{1.0};
   double scan_timeout_{0.0};
   double laser_x_{0.0};
@@ -236,6 +239,8 @@ private:
 
   double imu_yaw_{0.0};
   double last_imu_wz_{0.0};
+  double pending_imu_dt_{0.0};
+  bool has_pending_imu_{false};
   bool imu_started_{false};
   rclcpp::Time last_imu_stamp_{0, 0, RCL_ROS_TIME};
 
@@ -260,7 +265,7 @@ private:
   std::shared_ptr<Matcher> matcher_;
   std::unique_ptr<LocalizerCore> core_;
   std::unique_ptr<AsyncGlobalWorker> global_worker_;
-  std::unique_ptr<BlackboxRecorder> blackbox_;
+  std::shared_ptr<BlackboxRecorder> blackbox_;
   std::shared_ptr<SemanticZoneMap> zone_map_;
   ZoneMask active_zone_mask_{};
   std::string active_zones_str_;

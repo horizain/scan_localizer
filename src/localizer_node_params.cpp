@@ -132,7 +132,7 @@ void LocalizerNode::declareParameters()
   declare_parameter<double>("range_max_override", range_max_);
   declare_parameter<double>("scan_self_crop_radius", scan_self_crop_radius_);
   declare_parameter<double>("scan_outlier_radius", scan_outlier_radius_);
-  declare_parameter<double>("max_imu_dt", max_imu_dt_);
+  declare_parameter<double>("max_imu_dt", max_imu_dt_.load());
   declare_parameter<double>("odom_timeout", odom_timeout_);
   declare_parameter<double>("scan_timeout", scan_timeout_);
 
@@ -396,7 +396,7 @@ bool LocalizerNode::readAndValidateParameters()
   range_max_ = range_max;
   scan_self_crop_radius_ = scan_self_crop_radius;
   scan_outlier_radius_ = scan_outlier_radius;
-  max_imu_dt_ = max_imu_dt;
+  max_imu_dt_.store(max_imu_dt);
   odom_timeout_ = odom_timeout;
   scan_timeout_ = scan_timeout;
   laser_x_ = laser_x;
@@ -433,7 +433,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   double next_scan_outlier = scan_outlier_radius_;
   double next_pose_persist_interval = pose_persist_interval_s_;
   bool next_zones_strict_hash = semantic_zones_strict_hash_;
-  double next_max_imu_dt = max_imu_dt_;
+  double next_max_imu_dt = max_imu_dt_.load();
   double next_odom_timeout = odom_timeout_;
   double next_scan_timeout = scan_timeout_;
   double next_laser_x = laser_x_;
@@ -834,7 +834,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   scan_outlier_radius_ = next_scan_outlier;
   pose_persist_interval_s_ = next_pose_persist_interval;
   semantic_zones_strict_hash_ = next_zones_strict_hash;
-  max_imu_dt_ = next_max_imu_dt;
+  max_imu_dt_.store(next_max_imu_dt);
   odom_timeout_ = next_odom_timeout;
   scan_timeout_ = next_scan_timeout;
   laser_x_ = next_laser_x;

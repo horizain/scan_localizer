@@ -189,7 +189,7 @@ void LocalizerNode::resetResources()
   tf_buffer_.reset();
 
   std::unique_ptr<AsyncGlobalWorker> old_worker;
-  std::unique_ptr<BlackboxRecorder> old_blackbox;
+  std::shared_ptr<BlackboxRecorder> old_blackbox;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     old_worker = std::move(global_worker_);
@@ -201,15 +201,20 @@ void LocalizerNode::resetResources()
     map_received_ = false;
     fine_on_ = false;
     stable_tracking_count_ = 0;
-    imu_yaw_ = 0.0;
-    last_imu_wz_ = 0.0;
-    imu_started_ = false;
-    last_imu_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
-    odom_sync_.clear();
     global_retry_gate_.reset();
-    has_odom_sample_ = false;
     first_odom_fed_ = false;
-    last_odom_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
+    {
+      std::lock_guard<std::mutex> slk(sensor_mtx_);
+      imu_yaw_ = 0.0;
+      last_imu_wz_ = 0.0;
+      pending_imu_dt_ = 0.0;
+      has_pending_imu_ = false;
+      imu_started_ = false;
+      last_imu_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
+      odom_sync_.clear();
+      has_odom_sample_ = false;
+      last_odom_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
+    }
     last_pose_persist_s_ = -1e18;
     last_scan_.points.clear();
     has_last_scan_ = false;
@@ -271,7 +276,7 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
       BlackboxConfig bbcfg;
       bbcfg.enabled = true;
       bbcfg.output_dir = blackbox_output_dir_;
-      blackbox_ = std::make_unique<BlackboxRecorder>(bbcfg);
+      blackbox_ = std::make_shared<BlackboxRecorder>(bbcfg);
     } else {
       blackbox_.reset();
     }
@@ -281,15 +286,20 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
     fine_on_ = false;
     map_received_ = false;
     stable_tracking_count_ = 0;
-    imu_yaw_ = 0.0;
-    last_imu_wz_ = 0.0;
-    imu_started_ = false;
-    last_imu_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
-    odom_sync_.clear();
     global_retry_gate_.reset();
-    has_odom_sample_ = false;
     first_odom_fed_ = false;
-    last_odom_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
+    {
+      std::lock_guard<std::mutex> slk(sensor_mtx_);
+      imu_yaw_ = 0.0;
+      last_imu_wz_ = 0.0;
+      pending_imu_dt_ = 0.0;
+      has_pending_imu_ = false;
+      imu_started_ = false;
+      last_imu_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
+      odom_sync_.clear();
+      has_odom_sample_ = false;
+      last_odom_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
+    }
     last_pose_persist_s_ = -1e18;
     last_scan_.points.clear();
     has_last_scan_ = false;
@@ -336,7 +346,7 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
     [this](const nav_msgs::msg::Odometry::SharedPtr m) {onOdom(m);},
     sensor_sub_opts);
   imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
-    imu_topic_, rclcpp::SensorDataQoS(),
+    imu_topic_, rclcpp::SensorDataQoS().keep_last(50),
     [this](const sensor_msgs::msg::Imu::SharedPtr m) {onImu(m);},
     sensor_sub_opts);
 
@@ -687,18 +697,20 @@ void LocalizerNode::onOdom(const nav_msgs::msg::Odometry::SharedPtr m)
     stamp = now();
   }
 
-  std::lock_guard<std::mutex> lk(state_mtx_);
-  if (!core_) {return;}
-
-  odom_sync_.push(stamp.seconds(), pose, vx, vy, wz);
-  last_odom_stamp_ = stamp;
-  has_odom_sample_ = true;
-  if (!first_odom_fed_) {
-    core_->on_odom(pose);
-    first_odom_fed_ = true;
+  double imu_yaw_snap = 0.0;
+  bool imu_started_snap = false;
+  std::shared_ptr<BlackboxRecorder> bb;
+  {
+    std::lock_guard<std::mutex> lk(sensor_mtx_);
+    odom_sync_.push(stamp.seconds(), pose, vx, vy, wz);
+    last_odom_stamp_ = stamp;
+    has_odom_sample_ = true;
+    imu_yaw_snap = imu_yaw_;
+    imu_started_snap = imu_started_;
+    bb = blackbox_;
   }
-  if (blackbox_) {
-    blackbox_->record_odom(stamp.seconds(), pose, imu_yaw_, imu_started_);
+  if (bb) {
+    bb->record_odom(stamp.seconds(), pose, imu_yaw_snap, imu_started_snap);
   }
 }
 
@@ -712,29 +724,38 @@ void LocalizerNode::onImu(const sensor_msgs::msg::Imu::SharedPtr m)
     stamp = now();
   }
 
-  std::lock_guard<std::mutex> lk(state_mtx_);
-  if (!core_) {return;}
-  if (!imu_started_) {
-    imu_started_ = true;
-    last_imu_stamp_ = stamp;
-    last_imu_wz_ = wz;
-    return;
+  const double max_dt = max_imu_dt_.load();
+  double bad_dt = 0.0;
+  bool invalid_dt = false;
+  {
+    std::lock_guard<std::mutex> lk(sensor_mtx_);
+    if (!imu_started_) {
+      imu_started_ = true;
+      last_imu_stamp_ = stamp;
+      last_imu_wz_ = wz;
+      return;
+    }
+    const double dt = (stamp - last_imu_stamp_).seconds();
+    if (dt <= 0.0 || dt > max_dt) {
+      bad_dt = dt;
+      invalid_dt = true;
+      last_imu_stamp_ = stamp;
+      last_imu_wz_ = wz;
+    } else {
+      const double prev_wz = last_imu_wz_;
+      last_imu_stamp_ = stamp;
+      last_imu_wz_ = wz;
+      imu_yaw_ += 0.5 * (prev_wz + wz) * dt;
+      pending_imu_dt_ += dt;
+      has_pending_imu_ = true;
+    }
   }
-  const double dt = (stamp - last_imu_stamp_).seconds();
-  if (dt <= 0.0 || dt > max_imu_dt_) {
+  if (invalid_dt) {
     RCLCPP_WARN_THROTTLE(
       get_logger(), *get_clock(), 2000,
       "dropping IMU sample with invalid dt=%.4f s (max=%.3f s)",
-      dt, max_imu_dt_);
-    last_imu_stamp_ = stamp;
-    last_imu_wz_ = wz;
-    return;
+      bad_dt, max_dt);
   }
-  const double prev_wz = last_imu_wz_;
-  last_imu_stamp_ = stamp;
-  last_imu_wz_ = wz;
-  imu_yaw_ += 0.5 * (prev_wz + wz) * dt;
-  core_->on_imu_yaw(imu_yaw_, dt);
 }
 
 void LocalizerNode::onMapPath(const std_msgs::msg::String::SharedPtr m)
@@ -819,11 +840,18 @@ bool LocalizerNode::lookupOdomAt(
   }
 
   // 2) 回退至带时间戳的 /odom 环形缓冲插值（委托 OdomSyncBuffer）
-  std::lock_guard<std::mutex> lk(state_mtx_);
+  double timeout_s = 1.0;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    timeout_s = odom_timeout_;
+  }
   const double query_s = stamp.nanoseconds() > 0 ? stamp.seconds() : 0.0;
   double stale_age_s = 0.0;
-  if (!odom_sync_.lookup(query_s, out, odom_timeout_, stale, stale_age_s)) {
-    return false;
+  {
+    std::lock_guard<std::mutex> slk(sensor_mtx_);
+    if (!odom_sync_.lookup(query_s, out, timeout_s, stale, stale_age_s)) {
+      return false;
+    }
   }
   if (stale) {
     RCLCPP_WARN_THROTTLE(
@@ -837,13 +865,22 @@ bool LocalizerNode::lookupOdomAt(
 void LocalizerNode::estimateTwistAtLocked(
   const rclcpp::Time & stamp, double & vx, double & vy, double & wz) const
 {
-  const double query_s = stamp.nanoseconds() > 0 ? stamp.seconds() : odom_sync_.latest_stamp();
-  odom_sync_.estimate_twist(query_s, vx, vy, wz);
-
-  if (core_cfg_.use_imu_yaw && imu_started_ &&
-    (stamp - last_imu_stamp_).seconds() < max_imu_dt_)
+  const double max_dt = max_imu_dt_.load();
+  double imu_wz = 0.0;
+  bool use_imu_wz = false;
   {
-    wz = last_imu_wz_ - (core_ ? core_->gyro_bias() : 0.0);
+    std::lock_guard<std::mutex> slk(sensor_mtx_);
+    const double query_s = stamp.nanoseconds() > 0 ? stamp.seconds() : odom_sync_.latest_stamp();
+    odom_sync_.estimate_twist(query_s, vx, vy, wz);
+    if (core_cfg_.use_imu_yaw && imu_started_ &&
+      (stamp - last_imu_stamp_).seconds() < max_dt)
+    {
+      imu_wz = last_imu_wz_;
+      use_imu_wz = true;
+    }
+  }
+  if (use_imu_wz) {
+    wz = imu_wz - (core_ ? core_->gyro_bias() : 0.0);
   }
 }
 
@@ -1013,6 +1050,14 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
     if (have_odom) {
       core_->on_odom(odom_at_scan);
       first_odom_fed_ = true;
+    }
+    {
+      std::lock_guard<std::mutex> slk(sensor_mtx_);
+      if (has_pending_imu_) {
+        core_->on_imu_yaw(imu_yaw_, pending_imu_dt_);
+        pending_imu_dt_ = 0.0;
+        has_pending_imu_ = false;
+      }
     }
     const rclcpp::Time rx_now = now();
     const rclcpp::Time eff_scan_stamp =
@@ -1207,12 +1252,21 @@ GlobalResult LocalizerNode::runGlobalMultiSearchLocked(const Scan & scan)
       g = std::move(wres.result);
       // 补偿异步搜索耗时期间的机器人运动增量，避免运动中返回陈旧位姿
       Pose2 odom_delta{};
-      if (odom_sync_.compute_delta(wres.stamp_s, cur_stamp_s, odom_delta)) {
+      bool has_delta = false;
+      {
+        std::lock_guard<std::mutex> slk(sensor_mtx_);
+        has_delta = odom_sync_.compute_delta(wres.stamp_s, cur_stamp_s, odom_delta);
+      }
+      if (has_delta) {
         OdomSyncBuffer::extrapolate_global_result(g, odom_delta);
       }
     } else {
       Pose2 cur_odom{};
-      const bool has_cur = odom_sync_.latest_pose(cur_odom);
+      bool has_cur = false;
+      {
+        std::lock_guard<std::mutex> slk(sensor_mtx_);
+        has_cur = odom_sync_.latest_pose(cur_odom);
+      }
       if (global_retry_gate_.should_submit(
           cur_stamp_s, has_cur, cur_odom, global_worker_->is_busy(),
           global_retry_cooldown_s_, global_retry_move_m_))
