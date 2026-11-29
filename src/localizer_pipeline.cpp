@@ -57,9 +57,10 @@ LocalizerPipeline::LocalizerPipeline(PipelineConfig cfg)
   core_ = std::make_unique<LocalizerCore>(cfg_.core);
   core_->set_global_multi_fn(
     [this](const Scan & s) {
-      return cfg_.use_global_search ?
-      run_global_locked(s, active_scan_stamp_s_) :
-      GlobalResult{};
+      if (cfg_.use_global_search) {
+        return run_global_locked(s, active_scan_stamp_s_);
+      }
+      return GlobalResult{};
     });
   if (cfg_.use_global_search && cfg_.global_async) {
     global_worker_ = std::make_unique<AsyncGlobalWorker>(cfg_.global_worker);
