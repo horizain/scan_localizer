@@ -16,28 +16,12 @@
 // ============================================================================
 // LocalizerNode —— ROS 2 生命周期节点（可组合，Nav2 对齐）
 //
-// 输入（均为可配相对话题，支持命名空间隔离）：
-//   map                          nav_msgs/OccupancyGrid（transient_local，支持动态重载）
-//   scan                         sensor_msgs/LaserScan（SensorDataQoS，支持 TF2 3D 外参）
-//   odom                         nav_msgs/Odometry（优先查 TF2 odom->base，回退插值缓冲）
-//   imu                          sensor_msgs/Imu（SensorDataQoS，陀螺航向融合）
-//   initialpose                  geometry_msgs/PoseWithCovarianceStamped
-//   localizer/map_path           std_msgs/String（YAML 地图热切换）
-//   localizer/global_hypotheses  geometry_msgs/PoseArray（外部全局假设注入）
-// 输出：
-//   TF: map → odom（扫描时刻对齐 + 可配置保活定时器 + tf_broadcast 开关）
-//   localizer/pose               geometry_msgs/PoseWithCovarianceStamped（标准 6×6 协方差）
-//   localizer/status             diagnostic_msgs/DiagnosticArray
-//   localizer/hypotheses         geometry_msgs/PoseArray（当前位姿与候选假设可视化）
-// 服务：
-//   localizer/global_relocalize  std_srvs/Trigger（手动触发全局重定位）
-//   localizer/set_fine_mode      std_srvs/SetBool（精修/对接模式切换）
-//   localizer/nomotion_update    std_srvs/Empty（静止强制更新）
+// 核心算法编排统一委托给零 ROS 依赖的 sloc::LocalizerPipeline，本类仅负责
+// ROS 2 生命周期、参数管理、话题/服务适配、TF2 外参/里程计查询与诊断发布。
 // ============================================================================
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -68,14 +52,7 @@
 #include <tf2_ros/transform_broadcaster.hpp>
 #include <tf2_ros/transform_listener.hpp>
 
-#include "scan_localizer/async_global_worker.hpp"
-#include "scan_localizer/blackbox_recorder.hpp"
-#include "scan_localizer/localizer_core.hpp"
-#include "scan_localizer/matchers.hpp"
-#include "scan_localizer/odom_sync_buffer.hpp"
-#include "scan_localizer/pose_persistence.hpp"
-#include "scan_localizer/scan_filter.hpp"
-#include "scan_localizer/semantic_zone.hpp"
+#include "scan_localizer/localizer_pipeline.hpp"
 
 namespace sloc
 {
@@ -120,8 +97,9 @@ private:
   // 工具方法
   static double quatToYaw(const geometry_msgs::msg::Quaternion & q);
   static bool isValidMatcherName(const std::string & name);
-  static CoreConfig buildFineConfig(const CoreConfig & base);
   Pose2 odomToPose(const nav_msgs::msg::Odometry & m) const;
+  PipelineConfig buildPipelineConfigLocked() const;
+  std::shared_ptr<LocalizerPipeline> getPipeline() const;
 
   // 参数声明、读取、校验与动态更新（实现位于 src/localizer_node_params.cpp）
   void declareParameters();
@@ -132,14 +110,13 @@ private:
   // 资源统一清理（cleanup / shutdown / configure 失败回滚共用）
   void resetResources();
 
-  // 统一建图与切图入口（锁外构场与匹配器，加锁原子交换）
+  // 统一建图与切图入口（委托 LocalizerPipeline 锁外构场与原子交换）
   bool applyMap(
     std::shared_ptr<OccupancyGrid> grid, bool keep_pose,
     const std::string & map_yaml_hint = "");
-  void syncEffectiveConfigLocked();
   bool loadMapFromYaml(const std::string & yaml_path);
 
-  // Odom 查询：优先 TF2，回退带时间戳环形缓冲插值
+  // Odom 查询：优先 TF2，回退 LocalizerPipeline 插值缓冲
   bool lookupOdomAt(const rclcpp::Time & stamp, Pose2 & out, bool & stale);
 
   // 回调
@@ -168,11 +145,9 @@ private:
   void onTfKeepaliveTimer();
   void onWatchdogTimer();
 
-  // 执行一次多峰全局搜索（在持有 state_mtx_ 的上下文中调用，候选交由 Core 统一裁决）
-  GlobalResult runGlobalMultiSearchLocked(const Scan & scan);
-
   // 构造快照并在锁外发布 TF / 位姿 / 诊断 / 假设
-  OutputSnapshot buildSnapshotLocked(
+  OutputSnapshot buildSnapshot(
+    const LocalizerPipeline & pipe,
     const CoreOutput & out, bool odom_stale, double scan_ms = 0.0) const;
   void publishOutputs(
     const OutputSnapshot & snap, const rclcpp::Time & stamp);
@@ -180,7 +155,7 @@ private:
   // ---------- 生命周期与并发 ----------
   std::atomic<bool> active_{false};
   // 锁序约定（防死锁）：若需同时持锁，始终先 state_mtx_ 后 sensor_mtx_；
-  // 高频 onOdom/onImu 仅持 sensor_mtx_，绝不阻塞于耗时 onScan。
+  // 高频 onOdom/onImu 仅短暂持 sensor_mtx_ 获取 pipeline 句柄，绝不阻塞于 onScan。
   mutable std::mutex state_mtx_;
   mutable std::mutex sensor_mtx_;
   rclcpp::CallbackGroup::SharedPtr sensor_cb_group_;
@@ -224,7 +199,6 @@ private:
   std::string semantic_zones_path_{};
   bool semantic_zones_strict_hash_{false};
   double pose_persist_interval_s_{15.0};
-  double last_pose_persist_s_{-1e18};
   double transform_tolerance_{0.1};
   bool tf_broadcast_{true};
   double tf_publish_rate_{10.0};
@@ -249,35 +223,12 @@ private:
   int map_max_memory_mb_{0};
   std::string map_yaml_{};
 
-  // ---------- 算法与内部状态（受 state_mtx_ 保护） ----------
+  // ---------- 核心编排与少量 ROS 侧状态 ----------
   CoreConfig core_cfg_{};
-  CoreConfig fine_cfg_{};
-  bool fine_on_{false};
-  bool map_received_{false};
-  bool last_map_load_ok_{true};
-  std::string last_map_load_error_;
-  int stable_tracking_count_{0};
-
-  // 辅助函数与状态
-  void estimateTwistAtLocked(
-    const rclcpp::Time & stamp, double & vx, double & vy, double & wz) const;
-
-  double imu_yaw_{0.0};
-  double last_imu_wz_{0.0};
-  double pending_imu_dt_{0.0};
-  bool has_pending_imu_{false};
-  bool imu_started_{false};
+  std::shared_ptr<LocalizerPipeline> pipeline_;
   bool has_imu_tilt_{false};
   double imu_roll_{0.0};
   double imu_pitch_{0.0};
-  rclcpp::Time last_imu_stamp_{0, 0, RCL_ROS_TIME};
-
-  OdomSyncBuffer odom_sync_{200};
-  GlobalRetryGate global_retry_gate_{};
-  bool has_odom_sample_{false};
-  bool first_odom_fed_{false};
-  rclcpp::Time last_odom_stamp_{0, 0, RCL_ROS_TIME};
-  double active_scan_stamp_s_{0.0};
 
   struct SecondaryScanCache
   {
@@ -287,27 +238,9 @@ private:
   };
   std::vector<SecondaryScanCache> secondary_scans_;
 
-  Scan last_scan_{};
-  bool has_last_scan_{false};
   bool has_scan_received_{false};
   bool scan_timed_out_{false};
   rclcpp::Time last_scan_rx_stamp_{0, 0, RCL_ROS_TIME};
-
-  std::vector<Pose2> pending_hypotheses_;
-  std::vector<Pose2> global_alternates_;
-
-  std::shared_ptr<MapField> field_;
-  std::shared_ptr<OccupancyGrid> grid_;
-  std::shared_ptr<Matcher> matcher_;
-  std::unique_ptr<LocalizerCore> core_;
-  std::unique_ptr<AsyncGlobalWorker> global_worker_;
-  std::shared_ptr<BlackboxRecorder> blackbox_;
-  std::shared_ptr<SemanticZoneMap> zone_map_;
-  ZoneMask active_zone_mask_{};
-  std::string active_zones_str_;
-  ScanFilterConfig effective_filter_cfg_{};
-  LocState last_zone_eval_state_{LocState::UNINIT};
-  bool last_zone_manual_global_{false};
 
   // ---------- ROS 实体 ----------
   rclcpp::TimerBase::SharedPtr autostart_timer_;

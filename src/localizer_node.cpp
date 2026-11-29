@@ -20,7 +20,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <filesystem>
 #include <cstddef>
 #include <utility>
 
@@ -40,12 +39,6 @@ namespace sloc
 namespace
 {
 
-constexpr double kExternalHypMinScore = 0.85;
-constexpr double kExternalHypWindowLin = 0.30;
-constexpr double kExternalHypWindowAng = 0.20;
-constexpr double kAlternateMinSepM = 0.30;
-constexpr double kDefaultFallbackRangeMax = 12.0;
-constexpr int kStableTrackingClearFrames = 3;
 constexpr double kMaxOriginYawRad = 1e-3;
 constexpr double kDegPerRad = 180.0 / kPi;
 
@@ -105,38 +98,43 @@ bool LocalizerNode::isValidMatcherName(const std::string & name)
          name == "field_gn" || name == "icp_p2p" || name == "ndt";
 }
 
-CoreConfig LocalizerNode::buildFineConfig(const CoreConfig & base)
+PipelineConfig LocalizerNode::buildPipelineConfigLocked() const
 {
-  CoreConfig fine = base;
-  fine.match_opt.window_lin = 0.10;
-  fine.match_opt.window_ang = 0.05;
-  fine.match_opt.huber_delta = 0.05;
-  fine.match_opt.trim_dist = 0.20;
-  fine.match_opt.max_iterations = 30;
-  fine.min_inlier_ratio = 0.75;
-  return fine;
+  PipelineConfig pcfg;
+  pcfg.core = core_cfg_;
+  pcfg.filter.self_crop_radius = scan_self_crop_radius_;
+  pcfg.filter.outlier_radius = scan_outlier_radius_;
+  pcfg.matcher_name = matcher_name_;
+  pcfg.likelihood_sigma = likelihood_sigma_;
+  pcfg.ndt_voxel = ndt_voxel_;
+  pcfg.map_max_pool_levels = map_max_pool_levels_;
+  pcfg.map_max_memory_mb =
+    static_cast<std::size_t>(std::max(0, map_max_memory_mb_));
+  pcfg.map_release_before_load = map_release_before_load_;
+  pcfg.use_global_search = use_global_search_;
+  pcfg.global_async = global_async_;
+  pcfg.global_worker.beams_subsample = 3;
+  pcfg.global_worker.ang_step = 0.0;
+  pcfg.global_worker.n_hypotheses = 8;
+  pcfg.global_worker.max_time_ms = global_max_time_ms_;
+  pcfg.global_worker.nice_value = global_worker_nice_;
+  pcfg.global_worker.cpu_affinity = global_worker_cpu_affinity_;
+  pcfg.global_retry_cooldown_s = global_retry_cooldown_s_;
+  pcfg.global_retry_move_m = global_retry_move_m_;
+  pcfg.odom_timeout_s = odom_timeout_;
+  pcfg.blackbox.enabled = blackbox_enabled_;
+  pcfg.blackbox.output_dir = blackbox_output_dir_;
+  pcfg.pose_persist_path = pose_persist_path_;
+  pcfg.pose_persist_interval_s = pose_persist_interval_s_;
+  pcfg.semantic_zones_path = semantic_zones_path_;
+  pcfg.semantic_zones_strict_hash = semantic_zones_strict_hash_;
+  return pcfg;
 }
 
-void LocalizerNode::syncEffectiveConfigLocked()
+std::shared_ptr<LocalizerPipeline> LocalizerNode::getPipeline() const
 {
-  if (!core_) {return;}
-  CoreConfig eff = core_cfg_;
-  ScanFilterConfig eff_filter;
-  eff_filter.self_crop_radius = scan_self_crop_radius_;
-  eff_filter.outlier_radius = scan_outlier_radius_;
-  if (zone_map_ && active_zone_mask_.any()) {
-    const auto cov = core_->last_cov();
-    const double pos_sigma = std::sqrt(
-      std::max(0.0, std::max(cov(0, 0), cov(1, 1))));
-    zone_map_->apply_policy(
-      active_zone_mask_, core_->state(), core_->is_manual_global(),
-      pos_sigma, eff, eff_filter);
-  }
-  if (fine_on_) {
-    eff = buildFineConfig(eff);
-  }
-  effective_filter_cfg_ = eff_filter;
-  core_->set_options(eff);
+  std::lock_guard<std::mutex> slk(sensor_mtx_);
+  return pipeline_;
 }
 
 Pose2 LocalizerNode::odomToPose(const nav_msgs::msg::Odometry & m) const
@@ -198,50 +196,20 @@ void LocalizerNode::resetResources()
   tf_listener_.reset();
   tf_buffer_.reset();
 
-  std::unique_ptr<AsyncGlobalWorker> old_worker;
-  std::shared_ptr<BlackboxRecorder> old_blackbox;
+  std::shared_ptr<LocalizerPipeline> old_pipeline;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
-    old_worker = std::move(global_worker_);
-    old_blackbox = std::move(blackbox_);
-    core_.reset();
-    field_.reset();
-    grid_.reset();
-    matcher_.reset();
-    map_received_ = false;
-    last_map_load_ok_ = true;
-    last_map_load_error_.clear();
-    fine_on_ = false;
-    stable_tracking_count_ = 0;
-    global_retry_gate_.reset();
-    first_odom_fed_ = false;
     {
       std::lock_guard<std::mutex> slk(sensor_mtx_);
-      imu_yaw_ = 0.0;
-      last_imu_wz_ = 0.0;
-      pending_imu_dt_ = 0.0;
-      has_pending_imu_ = false;
-      imu_started_ = false;
+      old_pipeline = std::move(pipeline_);
       has_imu_tilt_ = false;
       imu_roll_ = 0.0;
       imu_pitch_ = 0.0;
-      last_imu_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
-      odom_sync_.clear();
       secondary_scans_.clear();
-      has_odom_sample_ = false;
-      last_odom_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
     }
-    last_pose_persist_s_ = -1e18;
-    last_scan_.points.clear();
-    has_last_scan_ = false;
     has_scan_received_ = false;
     scan_timed_out_ = false;
     last_scan_rx_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
-    zone_map_.reset();
-    active_zone_mask_.clear();
-    active_zones_str_.clear();
-    pending_hypotheses_.clear();
-    global_alternates_.clear();
   }
 }
 
@@ -271,65 +239,19 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
 
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
-    core_ = std::make_unique<LocalizerCore>(core_cfg_);
-    core_->set_global_multi_fn(
-      [this](const Scan & s) {
-        return use_global_search_ ? runGlobalMultiSearchLocked(s) : GlobalResult{};
-      });
-    if (use_global_search_ && global_async_) {
-      GlobalWorkerConfig wcfg;
-      wcfg.beams_subsample = 3;
-      wcfg.ang_step = 0.0;
-      wcfg.n_hypotheses = 8;
-      wcfg.max_time_ms = global_max_time_ms_;
-      wcfg.nice_value = global_worker_nice_;
-      wcfg.cpu_affinity = global_worker_cpu_affinity_;
-      global_worker_ = std::make_unique<AsyncGlobalWorker>(wcfg);
-    } else {
-      global_worker_.reset();
-    }
-    if (blackbox_enabled_) {
-      BlackboxConfig bbcfg;
-      bbcfg.enabled = true;
-      bbcfg.output_dir = blackbox_output_dir_;
-      blackbox_ = std::make_shared<BlackboxRecorder>(bbcfg);
-    } else {
-      blackbox_.reset();
-    }
-    zone_map_.reset();
-    active_zone_mask_.clear();
-    active_zones_str_.clear();
-    fine_on_ = false;
-    map_received_ = false;
-    last_map_load_ok_ = true;
-    last_map_load_error_.clear();
-    stable_tracking_count_ = 0;
-    global_retry_gate_.reset();
-    first_odom_fed_ = false;
+    auto next_pipe = std::make_shared<LocalizerPipeline>(
+      buildPipelineConfigLocked());
     {
       std::lock_guard<std::mutex> slk(sensor_mtx_);
-      imu_yaw_ = 0.0;
-      last_imu_wz_ = 0.0;
-      pending_imu_dt_ = 0.0;
-      has_pending_imu_ = false;
-      imu_started_ = false;
+      pipeline_ = std::move(next_pipe);
       has_imu_tilt_ = false;
       imu_roll_ = 0.0;
       imu_pitch_ = 0.0;
-      last_imu_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
-      odom_sync_.clear();
       secondary_scans_.clear();
-      has_odom_sample_ = false;
-      last_odom_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
     }
-    last_pose_persist_s_ = -1e18;
-    last_scan_.points.clear();
-    has_last_scan_ = false;
     has_scan_received_ = false;
     scan_timed_out_ = false;
     last_scan_rx_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
-    pending_hypotheses_.clear();
-    global_alternates_.clear();
   }
 
   pose_pub_ = create_publisher<
@@ -549,203 +471,54 @@ bool LocalizerNode::applyMap(
   std::shared_ptr<OccupancyGrid> grid, bool keep_pose,
   const std::string & map_yaml_hint)
 {
+  auto pipe = getPipeline();
+  if (!pipe) {return false;}
   if (!grid || grid->width <= 0 || grid->height <= 0 ||
     !isFinitePositive(grid->resolution))
   {
     RCLCPP_ERROR(get_logger(), "applyMap: invalid grid dimensions/resolution");
     return false;
   }
-  const std::size_t expected_cells =
-    static_cast<std::size_t>(grid->width) *
-    static_cast<std::size_t>(grid->height);
-  if (grid->cells.size() != expected_cells) {
-    RCLCPP_ERROR(
-      get_logger(), "applyMap: cells size %zu != %zu",
-      grid->cells.size(), expected_cells);
-    return false;
-  }
-
-  // 读取构建参数副本，在锁外构建 MapField 与 Matcher，避免阻塞高频传感器回调
-  double sigma = 0.20;
-  std::string matcher_name;
-  double ndt_voxel = 0.5;
-  std::string zones_path_cfg;
-  bool zones_strict_hash = false;
-  {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    sigma = likelihood_sigma_;
-    zones_path_cfg = semantic_zones_path_;
-    zones_strict_hash = semantic_zones_strict_hash_;
-    matcher_name = matcher_name_;
-    ndt_voxel = ndt_voxel_;
-  }
-
-  int pool_levels = 8;
-  int max_mem_mb = 0;
-  {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    pool_levels = use_global_search_ ? map_max_pool_levels_ : 1;
-    max_mem_mb = map_max_memory_mb_;
-    if (map_release_before_load_ && map_received_) {
-      if (global_worker_) {global_worker_->invalidate();}
-      field_.reset();
-      grid_.reset();
-      matcher_.reset();
-      map_received_ = false;
-      if (core_) {
-        core_->set_map(nullptr);
-        core_->set_matcher(nullptr);
-      }
-    }
-  }
-
-  auto field = std::make_shared<MapField>();
-  if (!field->build(
-      grid, sigma, 65, 25, pool_levels, true,
-      static_cast<std::size_t>(std::max(0, max_mem_mb))))
-  {
-    {
-      std::lock_guard<std::mutex> lk(state_mtx_);
-      last_map_load_ok_ = false;
-      last_map_load_error_ = "MapField::build failed (invalid map or memory limit exceeded)";
-    }
-    RCLCPP_ERROR(get_logger(), "applyMap: MapField::build failed");
-    return false;
-  }
-  auto matcher = make_matcher(matcher_name, grid.get(), ndt_voxel);
-  if (!matcher) {
-    RCLCPP_ERROR(
-      get_logger(), "applyMap: failed to build matcher '%s'",
-      matcher_name.c_str());
-    return false;
-  }
-
-  // 锁外加载并校验语义区域配置文件（支持显式路径或同目录 <map_stem>.zones.json 自动发现）
-  std::shared_ptr<SemanticZoneMap> loaded_zones;
-  std::string eff_zones_path = zones_path_cfg;
-  if (eff_zones_path.empty() && !map_yaml_hint.empty()) {
-    std::filesystem::path candidate(map_yaml_hint);
-    candidate.replace_extension(".zones.json");
-    std::error_code ec;
-    if (std::filesystem::exists(candidate, ec)) {
-      eff_zones_path = candidate.string();
-    }
-  }
-  if (!eff_zones_path.empty()) {
-    auto zm = std::make_shared<SemanticZoneMap>();
-    std::string zerr;
-    if (load_semantic_zones_file(eff_zones_path, *zm, &zerr)) {
-      const auto hm = zm->validate_against(*field, zones_strict_hash);
-      if (hm == ZoneHashMatch::kExactHash || hm == ZoneHashMatch::kUnchecked) {
-        loaded_zones = std::move(zm);
-        RCLCPP_INFO(
-          get_logger(), "loaded %zu semantic zones from %s",
-          loaded_zones->size(), eff_zones_path.c_str());
-      } else if (hm == ZoneHashMatch::kMetaOnly) {
-        loaded_zones = std::move(zm);
-        RCLCPP_WARN(
-          get_logger(),
-          "semantic zones map_hash mismatch (grid meta compatible); loaded %zu zones from %s",
-          loaded_zones->size(), eff_zones_path.c_str());
-      } else {
-        RCLCPP_WARN(
-          get_logger(),
-          "ignoring semantic zones %s: map hash/metadata mismatch with active map",
-          eff_zones_path.c_str());
-      }
-    } else {
-      RCLCPP_WARN(
-        get_logger(), "failed to load semantic zones %s: %s",
-        eff_zones_path.c_str(), zerr.c_str());
-    }
-  }
-
   const int map_w = grid->width;
   const int map_h = grid->height;
   const double map_res = grid->resolution;
   const double map_ox = grid->origin_x;
   const double map_oy = grid->origin_y;
-  bool first = false;
-  {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    if (!core_) {
-      return false;
-    }
-    first = !map_received_;
-    grid_ = std::move(grid);
-    field_ = std::move(field);
-    matcher_ = std::move(matcher);
-    pending_hypotheses_.clear();
-    global_alternates_.clear();
-    stable_tracking_count_ = 0;
-    if (global_worker_) {
-      global_worker_->invalidate();
-    }
-    global_retry_gate_.reset();
-    core_->set_map(field_);
-    core_->set_matcher(matcher_);
-    zone_map_ = std::move(loaded_zones);
-    active_zone_mask_.clear();
-    active_zones_str_.clear();
-    last_zone_eval_state_ = core_->state();
-    last_zone_manual_global_ = core_->is_manual_global();
-    syncEffectiveConfigLocked();
-    if (blackbox_) {
-      blackbox_->set_map_hash(field_->map_hash());
-      blackbox_->set_active_zones("");
-    }
-    map_received_ = true;
-    last_map_load_ok_ = true;
-    last_map_load_error_.clear();
+  const bool first = !pipe->has_map();
 
-    if (first && !pose_persist_path_.empty() &&
-      core_->state() == LocState::UNINIT)
-    {
-      PersistedPose saved;
-      if (load_persisted_pose(pose_persist_path_, field_->map_hash(), saved)) {
-        pending_hypotheses_.push_back(saved.pose);
-        RCLCPP_INFO(
-          get_logger(),
-          "loaded persisted pose anchor (%.2f, %.2f, %.1f deg) for map %s",
-          saved.pose.x, saved.pose.y, saved.pose.theta * kDegPerRad,
-          field_->map_hash().c_str());
-      }
-    }
-
-    if (!first && !keep_pose) {
-      core_->request_global();
-    }
+  if (!pipe->load_map(std::move(grid), keep_pose, "", map_yaml_hint)) {
+    RCLCPP_ERROR(get_logger(), "applyMap: LocalizerPipeline::load_map failed");
+    return false;
   }
-
+  const char * switch_tag = "";
+  if (!first) {
+    switch_tag = keep_pose ?
+      " [switched, keep_pose]" : " [switched, global_relocalize]";
+  }
   RCLCPP_INFO(
     get_logger(),
     "map applied: %dx%d @ %.3fm origin(%.2f,%.2f)%s",
-    map_w, map_h, map_res, map_ox, map_oy,
-    first ? "" : (keep_pose ? " [switched, keep_pose]" :
-    " [switched, global_relocalize]"));
+    map_w, map_h, map_res, map_ox, map_oy, switch_tag);
   return true;
 }
 
 bool LocalizerNode::loadMapFromYaml(const std::string & yaml_path)
 {
-  auto grid = std::make_shared<OccupancyGrid>();
-  std::string err;
-  if (!load_map_yaml(yaml_path, *grid, err)) {
-    {
-      std::lock_guard<std::mutex> lk(state_mtx_);
-      last_map_load_ok_ = false;
-      last_map_load_error_ = err;
-    }
-    RCLCPP_ERROR(
-      get_logger(), "load_map_yaml(%s): %s", yaml_path.c_str(), err.c_str());
-    return false;
-  }
+  auto pipe = getPipeline();
+  if (!pipe) {return false;}
   bool keep_pose = true;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     keep_pose = map_keep_pose_;
   }
-  return applyMap(std::move(grid), keep_pose, yaml_path);
+  if (!pipe->load_map_yaml(yaml_path, keep_pose)) {
+    const auto diag = pipe->diagnostics_snapshot();
+    RCLCPP_ERROR(
+      get_logger(), "load_map_yaml(%s): %s",
+      yaml_path.c_str(), diag.last_map_load_error.c_str());
+    return false;
+  }
+  return true;
 }
 
 void LocalizerNode::onMap(const nav_msgs::msg::OccupancyGrid::SharedPtr m)
@@ -797,30 +570,16 @@ void LocalizerNode::onMap(const nav_msgs::msg::OccupancyGrid::SharedPtr m)
 void LocalizerNode::onOdom(const nav_msgs::msg::Odometry::SharedPtr m)
 {
   if (!m) {return;}
+  auto pipe = getPipeline();
+  if (!pipe) {return;}
   const Pose2 pose = odomToPose(*m);
-  const double vx = m->twist.twist.linear.x;
-  const double vy = m->twist.twist.linear.y;
-  const double wz = m->twist.twist.angular.z;
   rclcpp::Time stamp(m->header.stamp);
   if (stamp.nanoseconds() == 0) {
     stamp = now();
   }
-
-  double imu_yaw_snap = 0.0;
-  bool imu_started_snap = false;
-  std::shared_ptr<BlackboxRecorder> bb;
-  {
-    std::lock_guard<std::mutex> lk(sensor_mtx_);
-    odom_sync_.push(stamp.seconds(), pose, vx, vy, wz);
-    last_odom_stamp_ = stamp;
-    has_odom_sample_ = true;
-    imu_yaw_snap = imu_yaw_;
-    imu_started_snap = imu_started_;
-    bb = blackbox_;
-  }
-  if (bb) {
-    bb->record_odom(stamp.seconds(), pose, imu_yaw_snap, imu_started_snap);
-  }
+  pipe->push_odom(
+    stamp.seconds(), pose,
+    m->twist.twist.linear.x, m->twist.twist.linear.y, m->twist.twist.angular.z);
 }
 
 void LocalizerNode::onImu(const sensor_msgs::msg::Imu::SharedPtr m)
@@ -828,48 +587,26 @@ void LocalizerNode::onImu(const sensor_msgs::msg::Imu::SharedPtr m)
   if (!m) {return;}
   const double wz = m->angular_velocity.z;
   if (!std::isfinite(wz)) {return;}
+  auto pipe = getPipeline();
+  if (!pipe) {return;}
   rclcpp::Time stamp(m->header.stamp);
   if (stamp.nanoseconds() == 0) {
     stamp = now();
   }
-
   const double max_dt = max_imu_dt_.load();
   double bad_dt = 0.0;
-  bool invalid_dt = false;
   double roll_sample = 0.0;
   double pitch_sample = 0.0;
-  const bool valid_tilt = quat_to_roll_pitch(
-    m->orientation.w, m->orientation.x, m->orientation.y, m->orientation.z,
-    roll_sample, pitch_sample);
+  if (quat_to_roll_pitch(
+      m->orientation.w, m->orientation.x, m->orientation.y, m->orientation.z,
+      roll_sample, pitch_sample))
   {
     std::lock_guard<std::mutex> lk(sensor_mtx_);
-    if (valid_tilt) {
-      imu_roll_ = roll_sample;
-      imu_pitch_ = pitch_sample;
-      has_imu_tilt_ = true;
-    }
-    if (!imu_started_) {
-      imu_started_ = true;
-      last_imu_stamp_ = stamp;
-      last_imu_wz_ = wz;
-      return;
-    }
-    const double dt = (stamp - last_imu_stamp_).seconds();
-    if (dt <= 0.0 || dt > max_dt) {
-      bad_dt = dt;
-      invalid_dt = true;
-      last_imu_stamp_ = stamp;
-      last_imu_wz_ = wz;
-    } else {
-      const double prev_wz = last_imu_wz_;
-      last_imu_stamp_ = stamp;
-      last_imu_wz_ = wz;
-      imu_yaw_ += 0.5 * (prev_wz + wz) * dt;
-      pending_imu_dt_ += dt;
-      has_pending_imu_ = true;
-    }
+    imu_roll_ = roll_sample;
+    imu_pitch_ = pitch_sample;
+    has_imu_tilt_ = true;
   }
-  if (invalid_dt) {
+  if (!pipe->push_imu_gyro(stamp.seconds(), wz, max_dt, &bad_dt)) {
     RCLCPP_WARN_THROTTLE(
       get_logger(), *get_clock(), 2000,
       "dropping IMU sample with invalid dt=%.4f s (max=%.3f s)",
@@ -888,13 +625,18 @@ void LocalizerNode::onHypotheses(
   const geometry_msgs::msg::PoseArray::SharedPtr m)
 {
   if (!m) {return;}
-  std::lock_guard<std::mutex> lk(state_mtx_);
-  if (!core_) {return;}
-  if (!m->header.frame_id.empty() && m->header.frame_id != map_frame_) {
+  auto pipe = getPipeline();
+  if (!pipe) {return;}
+  std::string map_frame;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    map_frame = map_frame_;
+  }
+  if (!m->header.frame_id.empty() && m->header.frame_id != map_frame) {
     RCLCPP_WARN(
       get_logger(),
       "ignoring global_hypotheses in frame '%s' (expected '%s')",
-      m->header.frame_id.c_str(), map_frame_.c_str());
+      m->header.frame_id.c_str(), map_frame.c_str());
     return;
   }
   std::vector<Pose2> ext_poses;
@@ -908,18 +650,7 @@ void LocalizerNode::onHypotheses(
   if (ext_poses.empty()) {
     return;
   }
-  stable_tracking_count_ = 0;
-  // 若处于跟踪或降级态，直接注入 Core 多假设队列参与实时异常恢复；若处于未初始化/全局态，
-  // 交由全局多峰搜索入口做宽窗验证与对称消歧（绝不静默丢弃）。
-  if (core_->state() == LocState::TRACKING || core_->state() == LocState::DEGRADED) {
-    core_->add_hypotheses(ext_poses);
-    pending_hypotheses_.clear();
-  } else {
-    pending_hypotheses_ = ext_poses;
-    if (core_->state() == LocState::UNINIT && map_received_) {
-      core_->request_global(true);
-    }
-  }
+  pipe->add_hypotheses(ext_poses);
   RCLCPP_INFO(
     get_logger(), "external hypotheses received: %zu",
     ext_poses.size());
@@ -932,20 +663,22 @@ bool LocalizerNode::lookupOdomAt(
   std::string odom_frame;
   std::string base_frame;
   double timeout = 0.05;
+  double timeout_s = 1.0;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     odom_frame = odom_frame_;
     base_frame = base_frame_;
     timeout = tf_lookup_timeout_;
+    timeout_s = odom_timeout_;
   }
 
   // 1) 优先查 TF2 odom_frame -> base_frame
   if (tf_buffer_) {
     try {
-      const tf2::TimePoint query =
-        stamp.nanoseconds() == 0 ?
-        tf2::TimePointZero :
-        tf2::TimePoint(std::chrono::nanoseconds(stamp.nanoseconds()));
+      tf2::TimePoint query = tf2::TimePointZero;
+      if (stamp.nanoseconds() != 0) {
+        query = tf2::TimePoint(std::chrono::nanoseconds(stamp.nanoseconds()));
+      }
       const auto tf = tf_buffer_->lookupTransform(
         odom_frame, base_frame, query, tf2::durationFromSec(timeout));
       out = Pose2(
@@ -954,53 +687,24 @@ bool LocalizerNode::lookupOdomAt(
         quatToYaw(tf.transform.rotation));
       return true;
     } catch (const tf2::TransformException &) {
-      // 回退至 /odom 环形缓冲插值
+      // 回退至 LocalizerPipeline 里程计环形缓冲插值
     }
   }
 
-  // 2) 回退至带时间戳的 /odom 环形缓冲插值（委托 OdomSyncBuffer）
-  double timeout_s = 1.0;
-  {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    timeout_s = odom_timeout_;
-  }
+  auto pipe = getPipeline();
+  if (!pipe) {return false;}
   const double query_s = stamp.nanoseconds() > 0 ? stamp.seconds() : 0.0;
   double stale_age_s = 0.0;
-  {
-    std::lock_guard<std::mutex> slk(sensor_mtx_);
-    if (!odom_sync_.lookup(query_s, out, timeout_s, stale, stale_age_s)) {
-      return false;
-    }
+  if (!pipe->lookup_odom(query_s, out, timeout_s, stale, stale_age_s)) {
+    return false;
   }
   if (stale) {
     RCLCPP_WARN_THROTTLE(
       get_logger(), *get_clock(), 2000,
       "odom is stale by %.3f s (timeout=%.2f s)",
-      stale_age_s, odom_timeout_);
+      stale_age_s, timeout_s);
   }
   return true;
-}
-
-void LocalizerNode::estimateTwistAtLocked(
-  const rclcpp::Time & stamp, double & vx, double & vy, double & wz) const
-{
-  const double max_dt = max_imu_dt_.load();
-  double imu_wz = 0.0;
-  bool use_imu_wz = false;
-  {
-    std::lock_guard<std::mutex> slk(sensor_mtx_);
-    const double query_s = stamp.nanoseconds() > 0 ? stamp.seconds() : odom_sync_.latest_stamp();
-    odom_sync_.estimate_twist(query_s, vx, vy, wz);
-    if (core_cfg_.use_imu_yaw && imu_started_ &&
-      (stamp - last_imu_stamp_).seconds() < max_dt)
-    {
-      imu_wz = last_imu_wz_;
-      use_imu_wz = true;
-    }
-  }
-  if (use_imu_wz) {
-    wz = imu_wz - (core_ ? core_->gyro_bias() : 0.0);
-  }
 }
 
 bool LocalizerNode::parseLaserScan(
@@ -1119,8 +823,11 @@ bool LocalizerNode::parseLaserScan(
   double vy = 0.0;
   double wz = 0.0;
   if (beam_dt > 0.0) {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    estimateTwistAtLocked(out_stamp, vx, vy, wz);
+    auto pipe = getPipeline();
+    if (pipe) {
+      const double q_s = out_stamp.nanoseconds() > 0 ? out_stamp.seconds() : 0.0;
+      pipe->estimate_twist(q_s, max_imu_dt_.load(), vx, vy, wz);
+    }
   }
 
   const double lc = std::cos(lth);
@@ -1195,13 +902,14 @@ void LocalizerNode::onSecondaryScan(
 void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
 {
   if (!active_.load() || !m) {return;}
+  auto pipe = getPipeline();
+  if (!pipe || !pipe->has_map()) {return;}
 
   int min_pts = 10;
   bool multi_lidar = false;
   double sync_win_s = 0.15;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
-    if (!map_received_ || !core_) {return;}
     min_pts = min_scan_points_;
     multi_lidar = (scan_topics_.size() >= 2u);
     sync_win_s = multi_scan_sync_window_s_;
@@ -1209,7 +917,7 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
 
   Scan scan;
   rclcpp::Time scan_stamp(0, 0, get_clock()->get_clock_type());
-  (void)parseLaserScan(*m, multi_lidar, scan, scan_stamp);
+  static_cast<void>(parseLaserScan(*m, multi_lidar, scan, scan_stamp));
 
   if (multi_lidar) {
     const double primary_s =
@@ -1233,132 +941,43 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
     return;
   }
 
-  // 3) 按激光时间戳查询 odom -> base_link（优先 TF2，回退 /odom 插值）
   Pose2 odom_at_scan{};
   bool odom_stale = false;
   const bool have_odom = lookupOdomAt(scan_stamp, odom_at_scan, odom_stale);
 
-  OutputSnapshot snap;
-  bool should_persist = false;
-  std::string persist_path;
-  std::string persist_map_hash;
-  Pose2 persist_pose{};
-  double persist_stamp_s = 0.0;
+  const rclcpp::Time rx_now = now();
+  const rclcpp::Time eff_scan_stamp =
+    scan_stamp.nanoseconds() == 0 ? rx_now : scan_stamp;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
-    if (!active_.load() || !map_received_ || !core_) {return;}
-    if (have_odom) {
-      core_->on_odom(odom_at_scan);
-      first_odom_fed_ = true;
-    }
-    {
-      std::lock_guard<std::mutex> slk(sensor_mtx_);
-      if (has_pending_imu_) {
-        core_->on_imu_yaw(imu_yaw_, pending_imu_dt_);
-        pending_imu_dt_ = 0.0;
-        has_pending_imu_ = false;
-      }
-    }
-    const rclcpp::Time rx_now = now();
-    const rclcpp::Time eff_scan_stamp =
-      scan_stamp.nanoseconds() == 0 ? rx_now : scan_stamp;
-    active_scan_stamp_s_ = eff_scan_stamp.seconds();
     has_scan_received_ = true;
     scan_timed_out_ = false;
     last_scan_rx_stamp_ = rx_now;
-    if (zone_map_) {
-      const Pose2 pose_pred =
-        have_odom ? (core_->map_to_odom() * odom_at_scan) : core_->pose();
-      const LocState cur_state = core_->state();
-      const bool cur_manual_global = core_->is_manual_global();
-      const auto cov = core_->last_cov();
-      const double pos_sigma = std::sqrt(
-        std::max(0.0, std::max(cov(0, 0), cov(1, 1))));
-      const ZoneMask new_mask =
-        zone_map_->evaluate_robot_zones(pose_pred, active_zone_mask_);
-      if (new_mask != active_zone_mask_ || cur_state != last_zone_eval_state_ ||
-        cur_manual_global != last_zone_manual_global_)
-      {
-        const bool mask_changed = (new_mask != active_zone_mask_);
-        active_zone_mask_ = new_mask;
-        last_zone_eval_state_ = cur_state;
-        last_zone_manual_global_ = cur_manual_global;
-        if (mask_changed) {
-          active_zones_str_ = zone_map_->format_active_names(active_zone_mask_);
-          if (blackbox_) {
-            blackbox_->set_active_zones(active_zones_str_);
-          }
-        }
-        syncEffectiveConfigLocked();
-      }
-      if (effective_filter_cfg_.range_max > 0.0 ||
-        effective_filter_cfg_.outlier_radius != scan_outlier_radius_)
-      {
-        scan = filter_scan(scan, effective_filter_cfg_);
-      }
-      if (zone_map_->has_scan_mask_zones()) {
-        scan = zone_map_->apply_scan_mask(scan, pose_pred, cur_state, pos_sigma);
-      }
-    }
-
-    last_scan_ = scan;
-    has_last_scan_ = true;
-
-    const auto t_scan0 = std::chrono::steady_clock::now();
-    const CoreOutput out = core_->on_scan(scan);
-    const double scan_ms = std::chrono::duration<double, std::milli>(
-      std::chrono::steady_clock::now() - t_scan0).count();
-    if (out.state == LocState::TRACKING && out.accepted) {
-      global_retry_gate_.reset();
-    }
-    if (blackbox_) {
-      blackbox_->record_scan(active_scan_stamp_s_, scan, out);
-    }
-    if (out.state == LocState::TRACKING && out.accepted &&
-      out.reject_streak == 0)
-    {
-      ++stable_tracking_count_;
-      if (stable_tracking_count_ >= kStableTrackingClearFrames &&
-        (!pending_hypotheses_.empty() || !global_alternates_.empty()))
-      {
-        pending_hypotheses_.clear();
-        global_alternates_.clear();
-      }
-      if (!pose_persist_path_.empty() && field_ && out.score >= 0.65 &&
-        (active_scan_stamp_s_ < last_pose_persist_s_ ||
-        (active_scan_stamp_s_ - last_pose_persist_s_) >= pose_persist_interval_s_))
-      {
-        should_persist = true;
-        persist_path = pose_persist_path_;
-        persist_map_hash = field_->map_hash();
-        persist_pose = out.pose;
-        persist_stamp_s = active_scan_stamp_s_;
-        last_pose_persist_s_ = active_scan_stamp_s_;
-      }
-    } else {
-      stable_tracking_count_ = 0;
-    }
-    snap = buildSnapshotLocked(out, odom_stale, scan_ms);
   }
 
-  if (should_persist) {
-    (void)save_persisted_pose(
-      persist_path, persist_map_hash, persist_pose, persist_stamp_s);
-  }
-  publishOutputs(snap, scan_stamp.nanoseconds() == 0 ? now() : scan_stamp);
+  double scan_ms = 0.0;
+  const CoreOutput out = pipe->process_scan_with_odom(
+    eff_scan_stamp.seconds(), scan, have_odom, odom_at_scan, true, &scan_ms);
+  const OutputSnapshot snap = buildSnapshot(*pipe, out, odom_stale, scan_ms);
+  publishOutputs(snap, eff_scan_stamp);
 }
 
 void LocalizerNode::onInitialPose(
   const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr m)
 {
   if (!m) {return;}
-  std::lock_guard<std::mutex> lk(state_mtx_);
-  if (!core_) {return;}
-  if (!m->header.frame_id.empty() && m->header.frame_id != map_frame_) {
+  auto pipe = getPipeline();
+  if (!pipe) {return;}
+  std::string map_frame;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    map_frame = map_frame_;
+  }
+  if (!m->header.frame_id.empty() && m->header.frame_id != map_frame) {
     RCLCPP_WARN(
       get_logger(),
       "ignoring initialpose in frame '%s' (expected '%s')",
-      m->header.frame_id.c_str(), map_frame_.c_str());
+      m->header.frame_id.c_str(), map_frame.c_str());
     return;
   }
 
@@ -1374,172 +993,42 @@ void LocalizerNode::onInitialPose(
     }
   }
 
-  core_->set_initial_pose(pose, cov);
-  if (global_worker_) {
-    global_worker_->invalidate();
-  }
-  global_retry_gate_.reset();
-  pending_hypotheses_.clear();
-  global_alternates_.clear();
-  stable_tracking_count_ = 0;
+  pipe->set_initial_pose(pose, cov);
   RCLCPP_INFO(
     get_logger(), "initial pose set: (%.2f, %.2f, %.1f deg)",
     pose.x, pose.y, pose.theta * kDegPerRad);
-}
-
-GlobalResult LocalizerNode::runGlobalMultiSearchLocked(const Scan & scan)
-{
-  GlobalResult out;
-  if (!field_ || !matcher_) {return out;}
-
-  // 1) 外部假设优先：保留全部通过门槛的外部候选，单峰直接秒锁、对称多峰自动进入 Core 消歧
-  if (!pending_hypotheses_.empty()) {
-    MatchOptions vo = core_cfg_.match_opt;
-    vo.window_lin = kExternalHypWindowLin;
-    vo.window_ang = kExternalHypWindowAng;
-    struct ExtCand { double score; Pose2 pose; };
-    std::vector<ExtCand> verified;
-    double best_s = -1.0;
-    for (const auto & h : pending_hypotheses_) {
-      const auto r = matcher_->match(*field_, h, scan, vo);
-      if (r.valid && std::isfinite(r.score)) {
-        const double vis = (core_cfg_.use_visibility_check && scan.points.size() >= 16) ?
-          beam_visibility_consistency(*field_, r.pose, scan, true) : 1.0;
-        const double eff_s = r.score * vis;
-        best_s = std::max(best_s, eff_s);
-        if (eff_s >= core_cfg_.hyp_min_score) {
-          verified.push_back({eff_s, r.pose});
-        }
-      }
-    }
-    pending_hypotheses_.clear();
-    std::sort(verified.begin(), verified.end(),
-      [](const ExtCand & a, const ExtCand & b) {return a.score > b.score;});
-    if (!verified.empty() && verified[0].score >= kExternalHypMinScore) {
-      out.valid = true;
-      out.pose = verified[0].pose;
-      out.score = verified[0].score;
-      global_alternates_.clear();
-      for (std::size_t i = 1; i < verified.size(); ++i) {
-        out.alternates.push_back(verified[i].pose);
-        if (std::hypot(
-            verified[i].pose.x - out.pose.x,
-            verified[i].pose.y - out.pose.y) > kAlternateMinSepM)
-        {
-          global_alternates_.push_back(verified[i].pose);
-        }
-      }
-      RCLCPP_INFO(
-        get_logger(),
-        "external hypothesis VERIFIED: (%.2f, %.2f, %.1f deg) score=%.3f (+%zu alternates)",
-        out.pose.x, out.pose.y, out.pose.theta * kDegPerRad, out.score,
-        out.alternates.size());
-      return out;
-    }
-    RCLCPP_WARN(
-      get_logger(),
-      "external hypotheses rejected (best score %.3f < %.2f), fallback to B&B",
-      best_s, kExternalHypMinScore);
-  }
-
-  // 2) 优先走非阻塞异步全局重定位线程（避免持 state_mtx_ 阻塞主回调）
-  GlobalResult g;
-  if (global_async_ && global_worker_) {
-    const double cur_stamp_s =
-      active_scan_stamp_s_ > 0.0 ? active_scan_stamp_s_ : now().seconds();
-    GlobalWorkerResult wres;
-    if (global_worker_->poll_result(wres) && wres.result.valid) {
-      g = std::move(wres.result);
-      // 补偿异步搜索耗时期间的机器人运动增量，避免运动中返回陈旧位姿
-      Pose2 odom_delta{};
-      bool has_delta = false;
-      {
-        std::lock_guard<std::mutex> slk(sensor_mtx_);
-        has_delta = odom_sync_.compute_delta(wres.stamp_s, cur_stamp_s, odom_delta);
-      }
-      if (has_delta) {
-        OdomSyncBuffer::extrapolate_global_result(g, odom_delta);
-      }
-    } else {
-      Pose2 cur_odom{};
-      bool has_cur = false;
-      {
-        std::lock_guard<std::mutex> slk(sensor_mtx_);
-        has_cur = odom_sync_.latest_pose(cur_odom);
-      }
-      if (global_retry_gate_.should_submit(
-          cur_stamp_s, has_cur, cur_odom, global_worker_->is_busy(),
-          global_retry_cooldown_s_, global_retry_move_m_))
-      {
-        global_worker_->submit(cur_stamp_s, field_, scan);
-        global_retry_gate_.mark_submitted(cur_stamp_s, has_cur, cur_odom);
-      }
-      return out;
-    }
-  } else {
-    // 同步回退：透传墙钟预算 max_time_ms 锁死长尾耗时
-    const double ang_step = compute_adaptive_ang_step(*field_, scan);
-    g = global_correlative(
-      *field_, scan, 3, ang_step, 8, global_max_time_ms_);
-  }
-  if (!g.valid) {return out;}
-
-  global_alternates_.clear();
-  for (const auto & a : g.alternates) {
-    const double d = std::hypot(a.x - g.pose.x, a.y - g.pose.y);
-    if (d > kAlternateMinSepM) {
-      global_alternates_.push_back(a);
-    }
-  }
-  RCLCPP_INFO(
-    get_logger(),
-    "global search: (%.2f, %.2f, %.1f deg) score=%.3f (%zu alternates forwarded to core)",
-    g.pose.x, g.pose.y, g.pose.theta * kDegPerRad, g.score,
-    g.alternates.size());
-  return g;
 }
 
 void LocalizerNode::onGlobalRelocalize(
   const std_srvs::srv::Trigger::Request::SharedPtr,
   std_srvs::srv::Trigger::Response::SharedPtr res)
 {
-  std::lock_guard<std::mutex> lk(state_mtx_);
-  if (!core_) {
+  auto pipe = getPipeline();
+  if (!pipe) {
     res->success = false;
     res->message = "not configured";
     return;
   }
-  const bool ok = core_->request_global();
-  if (ok) {
-    stable_tracking_count_ = 0;
-    if (global_worker_) {
-      global_worker_->invalidate();
-    }
-    global_retry_gate_.reset();
-    if (blackbox_) {
-      const double trigger_s =
-        active_scan_stamp_s_ > 0.0 ? active_scan_stamp_s_ : now().seconds();
-      blackbox_->trigger(trigger_s, BlackboxTrigger::kExternalRequest);
-    }
-  }
+  const bool ok = pipe->request_global(true, now().seconds());
   res->success = ok;
-  res->message = ok ?
-    "global relocalization requested" :
-    "global relocalization rejected (not ready or already active)";
+  if (ok) {
+    res->message = "global relocalization requested";
+  } else {
+    res->message = "global relocalization rejected (not ready or already active)";
+  }
 }
 
 void LocalizerNode::onSetFineMode(
   const std_srvs::srv::SetBool::Request::SharedPtr req,
   std_srvs::srv::SetBool::Response::SharedPtr res)
 {
-  std::lock_guard<std::mutex> lk(state_mtx_);
-  if (!core_) {
+  auto pipe = getPipeline();
+  if (!pipe) {
     res->success = false;
     res->message = "not configured";
     return;
   }
-  fine_on_ = req->data;
-  syncEffectiveConfigLocked();
+  pipe->set_fine_mode(req->data);
   res->success = true;
   res->message = req->data ?
     "fine mode (docking) enabled" : "fine mode disabled";
@@ -1551,47 +1040,40 @@ void LocalizerNode::onNoMotionUpdate(
   std_srvs::srv::Empty::Response::SharedPtr)
 {
   if (!active_.load()) {return;}
+  auto pipe = getPipeline();
+  if (!pipe || !pipe->has_map()) {return;}
 
   const rclcpp::Time update_stamp = now();
-  OutputSnapshot snap;
-  {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    if (!active_.load() || !map_received_ || !core_ || !has_last_scan_) {
-      return;
-    }
-    active_scan_stamp_s_ = update_stamp.seconds();
-    const auto t_scan0 = std::chrono::steady_clock::now();
-    const CoreOutput out = core_->on_scan(last_scan_);
-    const double scan_ms = std::chrono::duration<double, std::milli>(
-      std::chrono::steady_clock::now() - t_scan0).count();
-    if (blackbox_) {
-      blackbox_->record_scan(active_scan_stamp_s_, last_scan_, out);
-    }
-    snap = buildSnapshotLocked(out, false, scan_ms);
+  CoreOutput out;
+  double scan_ms = 0.0;
+  if (!pipe->nomotion_update(update_stamp.seconds(), out, &scan_ms)) {
+    return;
   }
+  const OutputSnapshot snap = buildSnapshot(*pipe, out, false, scan_ms);
   publishOutputs(snap, update_stamp);
 }
 
 void LocalizerNode::onTfKeepaliveTimer()
 {
   if (!active_.load()) {return;}
+  auto pipe = getPipeline();
+  if (!pipe || !pipe->has_map() || pipe->state() == LocState::UNINIT) {
+    return;
+  }
 
-  Pose2 mo{};
   double tol = 0.1;
   std::string map_frame;
   std::string odom_frame;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
-    if (!active_.load() || !tf_broadcast_ || !map_received_ || !core_ ||
-      core_->state() == LocState::UNINIT || scan_timed_out_)
-    {
+    if (!active_.load() || !tf_broadcast_ || scan_timed_out_) {
       return;
     }
-    mo = core_->map_to_odom();
     tol = transform_tolerance_;
     map_frame = map_frame_;
     odom_frame = odom_frame_;
   }
+  const Pose2 mo = pipe->map_to_odom();
 
   if (!tf_broadcaster_) {return;}
   geometry_msgs::msg::TransformStamped tf;
@@ -1659,55 +1141,37 @@ void LocalizerNode::onWatchdogTimer()
   status_pub_->publish(da);
 }
 
-LocalizerNode::OutputSnapshot LocalizerNode::buildSnapshotLocked(
+LocalizerNode::OutputSnapshot LocalizerNode::buildSnapshot(
+  const LocalizerPipeline & pipe,
   const CoreOutput & out, bool odom_stale, double scan_ms) const
 {
+  const PipelineDiagnostics diag = pipe.diagnostics_snapshot(&out);
   OutputSnapshot snap;
   snap.out = out;
   snap.scan_ms = scan_ms;
-  if (core_) {
-    snap.gyro_bias = core_->gyro_bias();
-  }
-  if (global_worker_) {
-    snap.worker_busy = global_worker_->is_busy();
-    snap.worker_completed = global_worker_->completed_count();
-    snap.worker_dropped = global_worker_->dropped_count();
-  }
-  if (blackbox_) {
-    snap.blackbox_dumps = blackbox_->dump_count();
-  }
-  if (field_) {
-    snap.map_hash = field_->map_hash();
-  }
-  snap.active_zones = active_zones_str_;
-  snap.publish_tf = tf_broadcast_ && core_ &&
-    core_->state() != LocState::UNINIT;
-  if (snap.publish_tf) {
-    snap.map_to_odom = core_->map_to_odom();
-  }
-  snap.fine_on = fine_on_;
+  snap.gyro_bias = diag.gyro_bias;
+  snap.worker_busy = diag.worker_busy;
+  snap.worker_completed = diag.worker_completed;
+  snap.worker_dropped = diag.worker_dropped;
+  snap.blackbox_dumps = diag.blackbox_dumps;
+  snap.map_hash = diag.map_hash;
+  snap.active_zones = diag.active_zones;
+  snap.fine_on = diag.fine_on;
   snap.odom_stale = odom_stale;
-  snap.tf_broadcast = tf_broadcast_;
-  snap.transform_tolerance = transform_tolerance_;
-  snap.last_map_load_ok = last_map_load_ok_;
-  snap.last_map_load_error = last_map_load_error_;
-  snap.map_frame = map_frame_;
-  snap.odom_frame = odom_frame_;
-  snap.base_frame = base_frame_;
-
-  if (out.state != LocState::UNINIT) {
-    snap.hypotheses.push_back(out.pose);
+  snap.last_map_load_ok = diag.last_map_load_ok;
+  snap.last_map_load_error = diag.last_map_load_error;
+  snap.hypotheses = diag.hypotheses;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    snap.tf_broadcast = tf_broadcast_;
+    snap.transform_tolerance = transform_tolerance_;
+    snap.map_frame = map_frame_;
+    snap.odom_frame = odom_frame_;
+    snap.base_frame = base_frame_;
   }
-  for (const auto & h : pending_hypotheses_) {
-    snap.hypotheses.push_back(h);
-  }
-  for (const auto & h : global_alternates_) {
-    snap.hypotheses.push_back(h);
-  }
-  if (core_) {
-    const auto core_hyps = core_->hypothesis_poses();
-    snap.hypotheses.insert(
-      snap.hypotheses.end(), core_hyps.begin(), core_hyps.end());
+  snap.publish_tf = snap.tf_broadcast && diag.state != LocState::UNINIT;
+  if (snap.publish_tf) {
+    snap.map_to_odom = diag.map_to_odom;
   }
   return snap;
 }

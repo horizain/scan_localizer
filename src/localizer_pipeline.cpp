@@ -15,6 +15,7 @@
 #include "scan_localizer/localizer_pipeline.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <utility>
@@ -27,28 +28,30 @@ namespace sloc
 namespace
 {
 
-std::shared_ptr<Matcher> make_pipeline_matcher(
-  const std::string & name, const OccupancyGrid & grid, double ndt_voxel)
+constexpr double kExternalHypWindowLin = 0.30;
+constexpr double kExternalHypWindowAng = 0.20;
+constexpr double kExternalHypMinScore = 0.85;
+constexpr double kAlternateMinSepM = 0.30;
+constexpr int kStableTrackingClearFrames = 3;
+
+bool is_finite_positive(double v)
 {
-  if (name == "field_gn") {
-    return std::make_shared<FieldGnMatcher>();
-  }
-  if (name == "correlative") {
-    return std::make_shared<CorrelativeMatcher>();
-  }
-  if (name == "icp_p2p") {
-    return std::make_shared<IcpP2pMatcher>();
-  }
-  if (name == "ndt") {
-    auto m = std::make_shared<NdtMatcher>();
-    if (m->build(grid, ndt_voxel)) {return m;}
-  }
-  return std::make_shared<ComposedMatcher>(
-    std::make_shared<CorrelativeMatcher>(),
-    std::make_shared<FieldGnMatcher>());
+  return std::isfinite(v) && v > 0.0;
 }
 
 }  // namespace
+
+CoreConfig LocalizerPipeline::build_fine_config(const CoreConfig & base)
+{
+  CoreConfig fine = base;
+  fine.match_opt.window_lin = 0.10;
+  fine.match_opt.window_ang = 0.05;
+  fine.match_opt.huber_delta = 0.05;
+  fine.match_opt.trim_dist = 0.20;
+  fine.match_opt.max_iterations = 30;
+  fine.min_inlier_ratio = 0.75;
+  return fine;
+}
 
 LocalizerPipeline::LocalizerPipeline(PipelineConfig cfg)
 : cfg_(std::move(cfg))
@@ -80,24 +83,87 @@ bool LocalizerPipeline::load_map(
   const OccupancyGrid & grid, bool keep_pose,
   const std::string & zones_json_path)
 {
-  const int pool_levels = cfg_.use_global_search ?
-    std::clamp(cfg_.map_max_pool_levels, 1, 16) : 1;
-  auto field = std::make_shared<MapField>();
-  if (!field->build(
-      grid, cfg_.likelihood_sigma, 65, 25, pool_levels, true,
-      cfg_.map_max_memory_mb))
+  auto copy = std::make_shared<OccupancyGrid>(grid);
+  return load_map(std::move(copy), keep_pose, zones_json_path, "");
+}
+
+bool LocalizerPipeline::load_map(
+  std::shared_ptr<OccupancyGrid> grid, bool keep_pose,
+  const std::string & zones_json_path,
+  const std::string & map_yaml_hint)
+{
+  if (!grid || grid->width <= 0 || grid->height <= 0 ||
+    !is_finite_positive(grid->resolution))
   {
     return false;
   }
-  auto matcher = make_pipeline_matcher(cfg_.matcher_name, grid, cfg_.ndt_voxel);
+  const std::size_t expected_cells =
+    static_cast<std::size_t>(grid->width) *
+    static_cast<std::size_t>(grid->height);
+  if (grid->cells.size() != expected_cells) {
+    return false;
+  }
+
+  double sigma = 0.20;
+  std::string matcher_name;
+  double ndt_voxel = 0.5;
+  std::string zones_cfg;
+  bool zones_strict_hash = false;
+  int pool_levels = 1;
+  std::size_t max_mem_mb = 0;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    sigma = cfg_.likelihood_sigma;
+    matcher_name = cfg_.matcher_name;
+    ndt_voxel = cfg_.ndt_voxel;
+    zones_cfg = cfg_.semantic_zones_path;
+    zones_strict_hash = cfg_.semantic_zones_strict_hash;
+    pool_levels = cfg_.use_global_search ?
+      std::clamp(cfg_.map_max_pool_levels, 1, 16) : 1;
+    max_mem_mb = cfg_.map_max_memory_mb;
+    if (cfg_.map_release_before_load && field_ != nullptr) {
+      if (global_worker_) {global_worker_->invalidate();}
+      field_.reset();
+      grid_.reset();
+      matcher_.reset();
+      core_->set_map(nullptr);
+      core_->set_matcher(nullptr);
+    }
+  }
+
+  auto field = std::make_shared<MapField>();
+  if (!field->build(
+      grid, sigma, 65, 25, pool_levels, true, max_mem_mb))
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    last_map_load_ok_ = false;
+    last_map_load_error_ =
+      "MapField::build failed (invalid map or memory limit exceeded)";
+    return false;
+  }
+  auto matcher = make_matcher(matcher_name, grid.get(), ndt_voxel);
+  if (!matcher) {
+    return false;
+  }
+
+  std::string eff_zones_path =
+    zones_json_path.empty() ? zones_cfg : zones_json_path;
+  if (eff_zones_path.empty() && !map_yaml_hint.empty()) {
+    namespace fs = std::filesystem;
+    fs::path zp(map_yaml_hint);
+    zp.replace_extension(".zones.json");
+    std::error_code ec;
+    if (fs::exists(zp, ec) && !ec) {
+      eff_zones_path = zp.string();
+    }
+  }
 
   std::shared_ptr<SemanticZoneMap> loaded_zones;
-  if (!zones_json_path.empty()) {
+  if (!eff_zones_path.empty()) {
     auto zm = std::make_shared<SemanticZoneMap>();
     std::string zerr;
-    if (load_semantic_zones_file(zones_json_path, *zm, &zerr)) {
-      const auto hm = zm->validate_against(
-        *field, cfg_.semantic_zones_strict_hash);
+    if (load_semantic_zones_file(eff_zones_path, *zm, &zerr)) {
+      const auto hm = zm->validate_against(*field, zones_strict_hash);
       if (hm == ZoneHashMatch::kExactHash || hm == ZoneHashMatch::kUnchecked ||
         hm == ZoneHashMatch::kMetaOnly)
       {
@@ -108,8 +174,12 @@ bool LocalizerPipeline::load_map(
 
   std::lock_guard<std::mutex> lk(state_mtx_);
   const bool first = (field_ == nullptr);
+  grid_ = std::move(grid);
   field_ = std::move(field);
   matcher_ = std::move(matcher);
+  pending_hypotheses_.clear();
+  global_alternates_.clear();
+  stable_tracking_count_ = 0;
   if (global_worker_) {global_worker_->invalidate();}
   retry_gate_.reset();
   core_->set_map(field_);
@@ -124,12 +194,15 @@ bool LocalizerPipeline::load_map(
     blackbox_->set_map_hash(field_->map_hash());
     blackbox_->set_active_zones("");
   }
+  last_map_load_ok_ = true;
+  last_map_load_error_.clear();
+
   if (first && !cfg_.pose_persist_path.empty() &&
     core_->state() == LocState::UNINIT)
   {
     PersistedPose saved;
     if (load_persisted_pose(cfg_.pose_persist_path, field_->map_hash(), saved)) {
-      core_->add_hypotheses({saved.pose});
+      pending_hypotheses_.push_back(saved.pose);
     }
   }
   if (!first && !keep_pose) {
@@ -142,38 +215,114 @@ bool LocalizerPipeline::load_map_yaml(
   const std::string & yaml_path, bool keep_pose,
   const std::string & zones_json_path)
 {
-  OccupancyGrid grid;
+  auto grid = std::make_shared<OccupancyGrid>();
   std::string err;
-  if (!sloc::load_map_yaml(yaml_path, grid, err)) {
+  if (!sloc::load_map_yaml(yaml_path, *grid, err)) {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    last_map_load_ok_ = false;
+    last_map_load_error_ = err;
     return false;
   }
-  std::string eff_zones = zones_json_path;
-  if (eff_zones.empty()) {
-    namespace fs = std::filesystem;
-    fs::path zp(yaml_path);
-    zp.replace_extension(".zones.json");
-    std::error_code ec;
-    if (fs::exists(zp, ec) && !ec) {
-      eff_zones = zp.string();
+  return load_map(std::move(grid), keep_pose, zones_json_path, yaml_path);
+}
+
+void LocalizerPipeline::set_initial_pose(const Pose2 & pose, const Cov3 & cov)
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  if (global_worker_) {global_worker_->invalidate();}
+  retry_gate_.reset();
+  pending_hypotheses_.clear();
+  global_alternates_.clear();
+  stable_tracking_count_ = 0;
+  core_->set_initial_pose(pose, cov);
+}
+
+void LocalizerPipeline::add_hypotheses(const std::vector<Pose2> & poses)
+{
+  if (poses.empty()) {return;}
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  stable_tracking_count_ = 0;
+  if (core_->state() == LocState::TRACKING ||
+    core_->state() == LocState::DEGRADED)
+  {
+    core_->add_hypotheses(poses);
+    pending_hypotheses_.clear();
+  } else {
+    pending_hypotheses_ = poses;
+    if (core_->state() == LocState::UNINIT && field_ != nullptr) {
+      core_->request_global(true);
     }
   }
-  return load_map(grid, keep_pose, eff_zones);
 }
 
-void LocalizerPipeline::set_initial_pose(const Pose2 & pose)
+bool LocalizerPipeline::request_global(bool manual, double trigger_stamp_s)
 {
   std::lock_guard<std::mutex> lk(state_mtx_);
-  if (global_worker_) {global_worker_->invalidate();}
-  retry_gate_.reset();
-  core_->set_initial_pose(pose);
+  const bool ok = core_->request_global(manual);
+  if (ok) {
+    stable_tracking_count_ = 0;
+    if (global_worker_) {global_worker_->invalidate();}
+    retry_gate_.reset();
+    if (blackbox_) {
+      double stamp_s = trigger_stamp_s;
+      if (active_scan_stamp_s_ > 0.0) {
+        stamp_s = active_scan_stamp_s_;
+      }
+      blackbox_->trigger(stamp_s, BlackboxTrigger::kExternalRequest);
+    }
+  }
+  return ok;
 }
 
-bool LocalizerPipeline::request_global(bool manual)
+void LocalizerPipeline::set_fine_mode(bool on)
 {
   std::lock_guard<std::mutex> lk(state_mtx_);
-  if (global_worker_) {global_worker_->invalidate();}
-  retry_gate_.reset();
-  return core_->request_global(manual);
+  fine_on_ = on;
+  sync_effective_config_locked();
+}
+
+bool LocalizerPipeline::set_matcher(const std::string & name)
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  if (grid_) {
+    auto m = make_matcher(name, grid_.get(), cfg_.ndt_voxel);
+    if (!m) {return false;}
+    matcher_ = std::move(m);
+    core_->set_matcher(matcher_);
+  }
+  cfg_.matcher_name = name;
+  return true;
+}
+
+void LocalizerPipeline::update_runtime_config(
+  const CoreConfig & core_cfg,
+  const ScanFilterConfig & filter_cfg,
+  bool use_global_search,
+  double global_retry_cooldown_s,
+  double global_retry_move_m,
+  double odom_timeout_s,
+  double pose_persist_interval_s,
+  bool semantic_zones_strict_hash)
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  cfg_.core = core_cfg;
+  cfg_.filter = filter_cfg;
+  cfg_.use_global_search = use_global_search;
+  cfg_.global_retry_cooldown_s = std::max(0.0, global_retry_cooldown_s);
+  cfg_.global_retry_move_m = std::max(0.0, global_retry_move_m);
+  cfg_.odom_timeout_s = odom_timeout_s;
+  cfg_.pose_persist_interval_s = pose_persist_interval_s;
+  cfg_.semantic_zones_strict_hash = semantic_zones_strict_hash;
+  sync_effective_config_locked();
+}
+
+void LocalizerPipeline::update_global_worker(const GlobalWorkerConfig & wcfg)
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  cfg_.global_worker = wcfg;
+  if (global_worker_) {
+    global_worker_->update_config(wcfg);
+  }
 }
 
 void LocalizerPipeline::push_odom(
@@ -195,21 +344,25 @@ void LocalizerPipeline::push_odom(
   }
 }
 
-void LocalizerPipeline::push_imu_gyro(double stamp_s, double wz, double max_dt_s)
+bool LocalizerPipeline::push_imu_gyro(
+  double stamp_s, double wz, double max_dt_s, double * rejected_dt_out)
 {
-  if (!std::isfinite(stamp_s) || !std::isfinite(wz)) {return;}
+  if (!std::isfinite(stamp_s) || !std::isfinite(wz)) {return true;}
   std::lock_guard<std::mutex> slk(sensor_mtx_);
   if (!imu_started_) {
     imu_started_ = true;
     last_imu_stamp_s_ = stamp_s;
     last_imu_wz_ = wz;
-    return;
+    return true;
   }
   const double dt = stamp_s - last_imu_stamp_s_;
   if (dt <= 0.0 || (max_dt_s > 0.0 && dt > max_dt_s)) {
     last_imu_stamp_s_ = stamp_s;
     last_imu_wz_ = wz;
-    return;
+    if (rejected_dt_out != nullptr) {
+      *rejected_dt_out = dt;
+    }
+    return false;
   }
   const double prev_wz = last_imu_wz_;
   last_imu_stamp_s_ = stamp_s;
@@ -217,6 +370,34 @@ void LocalizerPipeline::push_imu_gyro(double stamp_s, double wz, double max_dt_s
   imu_yaw_ += 0.5 * (prev_wz + wz) * dt;
   pending_imu_dt_ += dt;
   has_pending_imu_ = true;
+  return true;
+}
+
+bool LocalizerPipeline::lookup_odom(
+  double stamp_s, Pose2 & out, double timeout_s,
+  bool & stale, double & stale_age_s) const
+{
+  std::lock_guard<std::mutex> slk(sensor_mtx_);
+  return odom_sync_.lookup(stamp_s, out, timeout_s, stale, stale_age_s);
+}
+
+void LocalizerPipeline::estimate_twist(
+  double stamp_s, double max_imu_dt_s,
+  double & vx, double & vy, double & wz) const
+{
+  bool use_imu = false;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    use_imu = cfg_.core.use_imu_yaw;
+  }
+  std::lock_guard<std::mutex> slk(sensor_mtx_);
+  const double query_s = stamp_s > 0.0 ? stamp_s : odom_sync_.latest_stamp();
+  odom_sync_.estimate_twist(query_s, vx, vy, wz);
+  if (use_imu && imu_started_ &&
+    (query_s - last_imu_stamp_s_) < max_imu_dt_s)
+  {
+    wz = last_imu_wz_;
+  }
 }
 
 CoreOutput LocalizerPipeline::process_scan(
@@ -244,9 +425,19 @@ CoreOutput LocalizerPipeline::process_scan(
     have_odom = odom_sync_.lookup(
       stamp_s, odom_at_scan, cfg_.odom_timeout_s, odom_stale, stale_age_s);
   }
+  return process_scan_with_odom(
+    stamp_s, active_scan, have_odom, odom_at_scan, false, nullptr);
+}
 
+CoreOutput LocalizerPipeline::process_scan_with_odom(
+  double stamp_s, const Scan & scan,
+  bool have_odom, const Pose2 & odom_at_scan,
+  bool prefiltered_base_scan, double * scan_ms_out)
+{
+  Scan active_scan = scan;
   CoreOutput out;
   bool should_persist = false;
+  std::string persist_path;
   std::string persist_hash;
   Pose2 persist_pose{};
   {
@@ -265,8 +456,10 @@ CoreOutput LocalizerPipeline::process_scan(
       }
     }
     if (zone_map_) {
-      const Pose2 pose_pred = have_odom ?
-        (core_->map_to_odom() * odom_at_scan) : core_->pose();
+      Pose2 pose_pred = core_->pose();
+      if (have_odom) {
+        pose_pred = core_->map_to_odom() * odom_at_scan;
+      }
       const LocState cur_state = core_->state();
       const bool cur_manual = core_->is_manual_global();
       const auto cov = core_->last_cov();
@@ -278,23 +471,42 @@ CoreOutput LocalizerPipeline::process_scan(
         cur_state != last_zone_eval_state_ ||
         cur_manual != last_zone_manual_global_)
       {
+        const bool mask_changed = (new_mask != active_zone_mask_);
         active_zone_mask_ = new_mask;
         last_zone_eval_state_ = cur_state;
         last_zone_manual_global_ = cur_manual;
-        active_zones_str_ = zone_map_->format_active_names(active_zone_mask_);
-        if (blackbox_) {blackbox_->set_active_zones(active_zones_str_);}
+        if (mask_changed) {
+          active_zones_str_ = zone_map_->format_active_names(active_zone_mask_);
+          if (blackbox_) {blackbox_->set_active_zones(active_zones_str_);}
+        }
         sync_effective_config_locked();
+      }
+      if (prefiltered_base_scan) {
+        if (effective_filter_cfg_.range_max > 0.0 ||
+          effective_filter_cfg_.outlier_radius != cfg_.filter.outlier_radius)
+        {
+          active_scan = filter_scan(active_scan, effective_filter_cfg_);
+        }
       }
       if (zone_map_->has_scan_mask_zones()) {
         active_scan = zone_map_->apply_scan_mask(
           active_scan, pose_pred, cur_state, pos_sigma);
       }
     }
-    if (effective_filter_cfg_.active()) {
+    if (!prefiltered_base_scan && effective_filter_cfg_.active()) {
       active_scan = filter_scan(active_scan, effective_filter_cfg_);
     }
 
+    last_scan_ = active_scan;
+    has_last_scan_ = true;
+
+    const auto t_scan0 = std::chrono::steady_clock::now();
     out = core_->on_scan(active_scan);
+    const double scan_ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - t_scan0).count();
+    if (scan_ms_out != nullptr) {
+      *scan_ms_out = scan_ms;
+    }
     if (out.state == LocState::TRACKING && out.accepted) {
       retry_gate_.reset();
     }
@@ -302,28 +514,106 @@ CoreOutput LocalizerPipeline::process_scan(
       blackbox_->record_scan(stamp_s, active_scan, out);
     }
     if (out.state == LocState::TRACKING && out.accepted &&
-      out.reject_streak == 0 && !cfg_.pose_persist_path.empty() &&
-      out.score >= 0.65 &&
-      (stamp_s < last_pose_persist_s_ ||
-      (stamp_s - last_pose_persist_s_) >= cfg_.pose_persist_interval_s))
+      out.reject_streak == 0)
     {
-      should_persist = true;
-      persist_hash = field_->map_hash();
-      persist_pose = out.pose;
-      last_pose_persist_s_ = stamp_s;
+      ++stable_tracking_count_;
+      if (stable_tracking_count_ >= kStableTrackingClearFrames &&
+        (!pending_hypotheses_.empty() || !global_alternates_.empty()))
+      {
+        pending_hypotheses_.clear();
+        global_alternates_.clear();
+      }
+      if (!cfg_.pose_persist_path.empty() && out.score >= 0.65 &&
+        (stamp_s < last_pose_persist_s_ ||
+        (stamp_s - last_pose_persist_s_) >= cfg_.pose_persist_interval_s))
+      {
+        should_persist = true;
+        persist_path = cfg_.pose_persist_path;
+        persist_hash = field_->map_hash();
+        persist_pose = out.pose;
+        last_pose_persist_s_ = stamp_s;
+      }
+    } else {
+      stable_tracking_count_ = 0;
     }
   }
   if (should_persist) {
-    save_persisted_pose(cfg_.pose_persist_path, persist_hash, persist_pose, stamp_s);
+    save_persisted_pose(persist_path, persist_hash, persist_pose, stamp_s);
   }
   return out;
+}
+
+bool LocalizerPipeline::nomotion_update(
+  double stamp_s, CoreOutput & out, double * scan_ms_out)
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  if (!field_ || !has_last_scan_) {return false;}
+  active_scan_stamp_s_ = stamp_s;
+  const auto t_scan0 = std::chrono::steady_clock::now();
+  out = core_->on_scan(last_scan_);
+  const double scan_ms = std::chrono::duration<double, std::milli>(
+    std::chrono::steady_clock::now() - t_scan0).count();
+  if (scan_ms_out != nullptr) {
+    *scan_ms_out = scan_ms;
+  }
+  if (blackbox_) {
+    blackbox_->record_scan(stamp_s, last_scan_, out);
+  }
+  return true;
 }
 
 GlobalResult LocalizerPipeline::run_global_locked(
   const Scan & scan, double cur_stamp_s)
 {
+  GlobalResult out;
+  if (!field_ || !matcher_) {return out;}
+
+  if (!pending_hypotheses_.empty()) {
+    MatchOptions vo = cfg_.core.match_opt;
+    vo.window_lin = kExternalHypWindowLin;
+    vo.window_ang = kExternalHypWindowAng;
+    struct ExtCand
+    {
+      double score;
+      Pose2 pose;
+    };
+    std::vector<ExtCand> verified;
+    for (const auto & h : pending_hypotheses_) {
+      const auto r = matcher_->match(*field_, h, scan, vo);
+      if (r.valid && std::isfinite(r.score)) {
+        double vis = 1.0;
+        if (cfg_.core.use_visibility_check && scan.points.size() >= 16u) {
+          vis = beam_visibility_consistency(*field_, r.pose, scan, true);
+        }
+        const double eff_s = r.score * vis;
+        if (eff_s >= cfg_.core.hyp_min_score) {
+          verified.push_back({eff_s, r.pose});
+        }
+      }
+    }
+    pending_hypotheses_.clear();
+    std::sort(
+      verified.begin(), verified.end(),
+      [](const ExtCand & a, const ExtCand & b) {return a.score > b.score;});
+    if (!verified.empty() && verified[0].score >= kExternalHypMinScore) {
+      out.valid = true;
+      out.pose = verified[0].pose;
+      out.score = verified[0].score;
+      global_alternates_.clear();
+      for (std::size_t i = 1; i < verified.size(); ++i) {
+        out.alternates.push_back(verified[i].pose);
+        if (std::hypot(
+            verified[i].pose.x - out.pose.x,
+            verified[i].pose.y - out.pose.y) > kAlternateMinSepM)
+        {
+          global_alternates_.push_back(verified[i].pose);
+        }
+      }
+      return out;
+    }
+  }
+
   GlobalResult g;
-  if (!field_) {return g;}
   if (cfg_.global_async && global_worker_) {
     GlobalWorkerResult wres;
     if (global_worker_->poll_result(wres) && wres.result.valid) {
@@ -337,26 +627,37 @@ GlobalResult LocalizerPipeline::run_global_locked(
       if (has_delta) {
         OdomSyncBuffer::extrapolate_global_result(g, odom_delta);
       }
-      return g;
+    } else {
+      Pose2 cur_odom{};
+      bool has_cur = false;
+      {
+        std::lock_guard<std::mutex> slk(sensor_mtx_);
+        has_cur = odom_sync_.latest_pose(cur_odom);
+      }
+      if (retry_gate_.should_submit(
+          cur_stamp_s, has_cur, cur_odom, global_worker_->is_busy(),
+          cfg_.global_retry_cooldown_s, cfg_.global_retry_move_m))
+      {
+        global_worker_->submit(cur_stamp_s, field_, scan);
+        retry_gate_.mark_submitted(cur_stamp_s, has_cur, cur_odom);
+      }
+      return out;
     }
-    Pose2 cur_odom{};
-    bool has_cur = false;
-    {
-      std::lock_guard<std::mutex> slk(sensor_mtx_);
-      has_cur = odom_sync_.latest_pose(cur_odom);
-    }
-    if (retry_gate_.should_submit(
-        cur_stamp_s, has_cur, cur_odom, global_worker_->is_busy(),
-        cfg_.global_retry_cooldown_s, cfg_.global_retry_move_m))
-    {
-      global_worker_->submit(cur_stamp_s, field_, scan);
-      retry_gate_.mark_submitted(cur_stamp_s, has_cur, cur_odom);
-    }
-    return g;
+  } else {
+    const double ang_step = compute_adaptive_ang_step(*field_, scan);
+    g = global_correlative(
+      *field_, scan, 3, ang_step, 8, cfg_.global_worker.max_time_ms);
   }
-  const double ang_step = compute_adaptive_ang_step(*field_, scan);
-  return global_correlative(
-    *field_, scan, 3, ang_step, 8, cfg_.global_worker.max_time_ms);
+  if (!g.valid) {return out;}
+
+  global_alternates_.clear();
+  for (const auto & a : g.alternates) {
+    const double d = std::hypot(a.x - g.pose.x, a.y - g.pose.y);
+    if (d > kAlternateMinSepM) {
+      global_alternates_.push_back(a);
+    }
+  }
+  return g;
 }
 
 void LocalizerPipeline::sync_effective_config_locked()
@@ -371,6 +672,9 @@ void LocalizerPipeline::sync_effective_config_locked()
       active_zone_mask_, core_->state(), core_->is_manual_global(),
       pos_sigma, eff_core, eff_filter);
   }
+  if (fine_on_) {
+    eff_core = build_fine_config(eff_core);
+  }
   effective_filter_cfg_ = eff_filter;
   core_->set_options(eff_core);
 }
@@ -379,6 +683,12 @@ bool LocalizerPipeline::has_map() const
 {
   std::lock_guard<std::mutex> lk(state_mtx_);
   return field_ != nullptr;
+}
+
+bool LocalizerPipeline::fine_mode() const
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  return fine_on_;
 }
 
 LocState LocalizerPipeline::state() const
@@ -409,6 +719,47 @@ std::string LocalizerPipeline::active_zones() const
 {
   std::lock_guard<std::mutex> lk(state_mtx_);
   return active_zones_str_;
+}
+
+PipelineDiagnostics LocalizerPipeline::diagnostics_snapshot(
+  const CoreOutput * out) const
+{
+  PipelineDiagnostics diag;
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  diag.state = core_->state();
+  if (diag.state != LocState::UNINIT) {
+    diag.map_to_odom = core_->map_to_odom();
+  }
+  diag.fine_on = fine_on_;
+  diag.gyro_bias = core_->gyro_bias();
+  if (global_worker_) {
+    diag.worker_busy = global_worker_->is_busy();
+    diag.worker_completed = global_worker_->completed_count();
+    diag.worker_dropped = global_worker_->dropped_count();
+  }
+  if (blackbox_) {
+    diag.blackbox_dumps = blackbox_->dump_count();
+  }
+  if (field_) {
+    diag.map_hash = field_->map_hash();
+  }
+  diag.active_zones = active_zones_str_;
+  diag.last_map_load_ok = last_map_load_ok_;
+  diag.last_map_load_error = last_map_load_error_;
+
+  if (out != nullptr && out->state != LocState::UNINIT) {
+    diag.hypotheses.push_back(out->pose);
+  }
+  for (const auto & h : pending_hypotheses_) {
+    diag.hypotheses.push_back(h);
+  }
+  for (const auto & h : global_alternates_) {
+    diag.hypotheses.push_back(h);
+  }
+  const auto core_hyps = core_->hypothesis_poses();
+  diag.hypotheses.insert(
+    diag.hypotheses.end(), core_hyps.begin(), core_hyps.end());
+  return diag;
 }
 
 }  // namespace sloc
