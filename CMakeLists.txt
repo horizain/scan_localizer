@@ -184,6 +184,7 @@ if(SLOC_BUILD_ROS)
   )
   install(PROGRAMS tools/inspect_blackbox.py tools/analyze_map_zones.py
     tools/run_acceptance_drill.py
+    tools/calibrate_extrinsics_and_odom.py
     DESTINATION lib/${PROJECT_NAME}
   )
   install(DIRECTORY include/
@@ -221,6 +222,7 @@ else()
   )
   install(PROGRAMS tools/inspect_blackbox.py tools/analyze_map_zones.py
     tools/run_acceptance_drill.py
+    tools/calibrate_extrinsics_and_odom.py
     DESTINATION bin
   )
   install(DIRECTORY include/
