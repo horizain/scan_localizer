@@ -1,10 +1,18 @@
-# RK3399 / RPi4 (Cortex-A72 2GB~4GB) 嵌入式算力与内存差量层
+# RK3399 / RPi4 / RK3588 等 ARM 大小核嵌入式算力与内存差量层
 # 与 localizer.yaml + localizer_prod.yaml 叠加使用 (profile:=rk3399)
+#
+# ARM 大小核互补隔离建议（防重定位期 CPU 爆表抢占主定位与控制大核）：
+#   - 后台全局搜索线程由下方 global_worker_cpu_affinity 固定至小核 (如 RK3399 A53: [0, 1])；
+#   - 主定位节点进程建议通过 systemd (CPUAffinity=4 5) 或 taskset -c 4,5 固定至大核 (A72)，
+#     与小核重定位线程彻底物理隔离，保证主跟踪链路 P99 延迟稳定。
 /**:
   ros__parameters:
     scan_subsample: 2                 # 每 2 束取 1，单帧耗时减半且精度损失 <1mm
-    global_worker_nice: 10            # 后台全局搜索降权
+    global_worker_nice: 15            # 后台全局搜索强降权，避免与激光驱动/控制抢占调度
     global_worker_cpu_affinity: [0, 1]  # 绑定小核，避免抢占主定位跟踪大核
+    global_max_time_ms: 150.0         # 收紧单次全局重定位墙钟预算，压降长尾 CPU 峰值
+    global_retry_cooldown_s: 1.5      # 最小重试间隔，防止失锁时死循环打满小核
+    global_retry_move_m: 0.15         # 静止或微动时不重复触发全局重定位
     map_max_pool_levels: 7            # 3.2m 根块 @5cm，进一步压降大图金字塔内存
     map_max_memory_mb: 384            # 2GB 板卡保守内存上限
     map_release_before_load: true     # 热切图前先释放旧场，规避 2x 内存峰值
