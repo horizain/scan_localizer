@@ -24,6 +24,7 @@
 
 #include "scan_localizer/map_io.hpp"
 #include "scan_localizer/sim_world.hpp"
+#include "scan_localizer/version.hpp"
 
 namespace
 {
@@ -78,6 +79,10 @@ bool verify_roundtrip(
 
 int main(int argc, char ** argv)
 {
+  if (argc > 1 && (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v")) {
+    std::printf("scan_localizer %s\n", sloc::version_string());
+    return 0;
+  }
   const std::string dir = argc > 1 ? argv[1] : "/tmp/maps";
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);

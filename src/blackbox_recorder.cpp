@@ -24,6 +24,7 @@
 #include <utility>
 
 #include "scan_localizer/logging.hpp"
+#include "scan_localizer/version.hpp"
 
 namespace sloc
 {
@@ -561,6 +562,7 @@ bool BlackboxRecorder::write_bundle_to_disk(const BlackboxBundle & job)
     if (jfs.is_open()) {
       jfs << std::fixed << std::setprecision(4);
       jfs << "{\n"
+          << "  \"version\": \"" << version_string() << "\",\n"
           << "  \"trigger_stamp_s\": " << json_safe(job.trigger_stamp_s) << ",\n"
           << "  \"reason\": \"" << blackbox_trigger_name(job.reason) << "\",\n"
           << "  \"num_scans\": " << job.scans.size() << ",\n"

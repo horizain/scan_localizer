@@ -328,6 +328,7 @@ TEST(BlackboxRecorderTest, DestructorFlushesInFlightCaptureAndSanitizesJsonNan)
     (std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
   EXPECT_EQ(jtxt.find("nan"), std::string::npos);
   EXPECT_EQ(jtxt.find("inf"), std::string::npos);
+  EXPECT_NE(jtxt.find(std::string("\"version\": \"") + sloc::version_string()), std::string::npos);
 }
 
 TEST(BlackboxRecorderTest, TimeRollbackResetsInFlightCaptureAndCooldown)

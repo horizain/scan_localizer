@@ -39,6 +39,7 @@
 #include "scan_localizer/matchers.hpp"
 #include "scan_localizer/particle_filter.hpp"
 #include "scan_localizer/sim_world.hpp"
+#include "scan_localizer/version.hpp"
 
 using sloc::CoreConfig;
 using sloc::Cov3;
@@ -469,8 +470,13 @@ void run_e10_imu(
 
 int main(int argc, char ** argv)
 {
+  if (argc > 1 && (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v")) {
+    std::cout << "scan_localizer " << sloc::version_string() << "\n";
+    return 0;
+  }
   const int quick = argc > 1 && std::string(argv[1]) == "--quick" ? 5 : 1;
-  std::cout << "scan_localizer benchmark (quick x" << quick << ")\n";
+  std::cout << "scan_localizer " << sloc::version_string()
+            << " benchmark (quick x" << quick << ")\n";
 
   std::mt19937 rng(42);
 
