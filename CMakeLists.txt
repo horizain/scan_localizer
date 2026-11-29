@@ -183,6 +183,7 @@ if(SLOC_BUILD_ROS)
     DESTINATION lib/${PROJECT_NAME}
   )
   install(PROGRAMS tools/inspect_blackbox.py tools/analyze_map_zones.py
+    tools/run_acceptance_drill.py
     DESTINATION lib/${PROJECT_NAME}
   )
   install(DIRECTORY include/
@@ -219,6 +220,7 @@ else()
     DESTINATION lib/cmake/${PROJECT_NAME}
   )
   install(PROGRAMS tools/inspect_blackbox.py tools/analyze_map_zones.py
+    tools/run_acceptance_drill.py
     DESTINATION bin
   )
   install(DIRECTORY include/
