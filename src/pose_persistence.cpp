@@ -14,6 +14,12 @@
 
 #include "scan_localizer/pose_persistence.hpp"
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+#include <cerrno>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -72,6 +78,49 @@ bool extract_json_double(
   }
 }
 
+bool write_text_durable(const std::filesystem::path & tmp, const std::string & content)
+{
+#if defined(__unix__) || defined(__APPLE__)
+  const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) {return false;}
+  const char * ptr = content.data();
+  std::size_t remaining = content.size();
+  while (remaining > 0) {
+    const ssize_t written = ::write(fd, ptr, remaining);
+    if (written < 0) {
+      if (errno == EINTR) {continue;}
+      ::close(fd);
+      return false;
+    }
+    ptr += written;
+    remaining -= static_cast<std::size_t>(written);
+  }
+  const int sync_rc = ::fsync(fd);
+  const int close_rc = ::close(fd);
+  return sync_rc == 0 && close_rc == 0;
+#else
+  std::ofstream ofs(tmp, std::ios::trunc);
+  if (!ofs.is_open()) {return false;}
+  ofs << content;
+  ofs.flush();
+  return ofs.good();
+#endif
+}
+
+void fsync_directory_best_effort(const std::filesystem::path & dir)
+{
+#if defined(__unix__) || defined(__APPLE__)
+  const std::filesystem::path target = dir.empty() ? std::filesystem::path(".") : dir;
+  const int dfd = ::open(target.c_str(), O_RDONLY | O_DIRECTORY);
+  if (dfd >= 0) {
+    (void)::fsync(dfd);
+    (void)::close(dfd);
+  }
+#else
+  (void)dir;
+#endif
+}
+
 }  // namespace
 
 bool save_persisted_pose(
@@ -100,29 +149,23 @@ bool save_persisted_pose(
     }
   }
 
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(6);
+  oss << "{\n"
+      << "  \"version\": \"" << version_string() << "\",\n"
+      << "  \"map_hash\": \"" << map_hash << "\",\n"
+      << "  \"stamp_s\": " << stamp_s << ",\n"
+      << "  \"x\": " << pose.x << ",\n"
+      << "  \"y\": " << pose.y << ",\n"
+      << "  \"theta\": " << wrap_angle(pose.theta) << "\n"
+      << "}\n";
+
   const fs::path tmp = dst.string() + ".tmp";
-  bool write_ok = false;
-  {
-    std::ofstream ofs(tmp, std::ios::trunc);
-    if (ofs.is_open()) {
-      ofs << std::fixed << std::setprecision(6);
-      ofs << "{\n"
-          << "  \"version\": \"" << version_string() << "\",\n"
-          << "  \"map_hash\": \"" << map_hash << "\",\n"
-          << "  \"stamp_s\": " << stamp_s << ",\n"
-          << "  \"x\": " << pose.x << ",\n"
-          << "  \"y\": " << pose.y << ",\n"
-          << "  \"theta\": " << wrap_angle(pose.theta) << "\n"
-          << "}\n";
-      ofs.flush();
-      write_ok = ofs.good();
-    }
-  }
-  if (!write_ok) {
+  if (!write_text_durable(tmp, oss.str())) {
     fs::remove(tmp, ec);
     log_message(
       LogLevel::kWarn, "PosePersistence",
-      "failed to write temporary pose file: " + tmp.string());
+      "failed to durably write temporary pose file: " + tmp.string());
     return false;
   }
   fs::rename(tmp, dst, ec);
@@ -133,6 +176,7 @@ bool save_persisted_pose(
       "failed to atomically rename pose file: " + path);
     return false;
   }
+  fsync_directory_best_effort(parent);
   return true;
 }
 

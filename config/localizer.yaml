@@ -75,6 +75,7 @@
     imu_rot_var_per_rad: 2.0e-5       # 陀螺旋转方差系数 (rad²/rad)
     max_imu_dt: 0.5                   # IMU 相邻帧最大允许时间间隔 (s)，超界或 <=0 丢弃
     odom_timeout: 1.0                 # /odom 超时判定阈值 (s)
+    scan_timeout: 0.0                 # /scan 断流看门狗超时 (s，0 关闭；量产建议 2.0)
 
     # --- 全局重定位（冷启动 / 绑架恢复） ---
     use_global_search: true

@@ -53,6 +53,13 @@ TEST(PosePersistenceTest, AtomicRoundTripAndMapHashGuard)
 
   const sloc::Pose2 saved(3.25, -1.75, 1.10);
   ASSERT_TRUE(sloc::save_persisted_pose(file.string(), "0123456789abcdef", saved, 123.5));
+  EXPECT_FALSE(fs::exists(file.string() + ".tmp"));
+
+  // Overwrite atomically and verify updated values + clean temp removal
+  const sloc::Pose2 updated(4.50, -0.25, -0.75);
+  ASSERT_TRUE(sloc::save_persisted_pose(file.string(), "0123456789abcdef", updated, 150.0));
+  EXPECT_FALSE(fs::exists(file.string() + ".tmp"));
+  ASSERT_TRUE(sloc::save_persisted_pose(file.string(), "0123456789abcdef", saved, 123.5));
 
   // Matching map_hash loads accurately
   sloc::PersistedPose loaded;

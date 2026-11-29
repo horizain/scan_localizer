@@ -134,6 +134,7 @@ void LocalizerNode::declareParameters()
   declare_parameter<double>("scan_outlier_radius", scan_outlier_radius_);
   declare_parameter<double>("max_imu_dt", max_imu_dt_);
   declare_parameter<double>("odom_timeout", odom_timeout_);
+  declare_parameter<double>("scan_timeout", scan_timeout_);
 
   // 传感器外参回退（无 TF 时使用）
   declare_parameter<double>("laser_x", laser_x_);
@@ -260,6 +261,7 @@ bool LocalizerNode::readAndValidateParameters()
     get_parameter("scan_outlier_radius").as_double();
   const double max_imu_dt = get_parameter("max_imu_dt").as_double();
   const double odom_timeout = get_parameter("odom_timeout").as_double();
+  const double scan_timeout = get_parameter("scan_timeout").as_double();
   const double laser_x = get_parameter("laser_x").as_double();
   const double laser_y = get_parameter("laser_y").as_double();
   const double laser_theta = get_parameter("laser_theta").as_double();
@@ -314,6 +316,7 @@ bool LocalizerNode::readAndValidateParameters()
     !isFiniteNonNegative(pose_persist_interval_s) ||
     !isFiniteNonNegative(global_max_time_ms) ||
     !isFinitePositive(max_imu_dt) || !isFinitePositive(odom_timeout) ||
+    !isFiniteNonNegative(scan_timeout) ||
     !std::isfinite(laser_x) || !std::isfinite(laser_y) ||
     !std::isfinite(laser_theta))
   {
@@ -395,6 +398,7 @@ bool LocalizerNode::readAndValidateParameters()
   scan_outlier_radius_ = scan_outlier_radius;
   max_imu_dt_ = max_imu_dt;
   odom_timeout_ = odom_timeout;
+  scan_timeout_ = scan_timeout;
   laser_x_ = laser_x;
   laser_y_ = laser_y;
   laser_theta_ = laser_theta;
@@ -431,6 +435,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   bool next_zones_strict_hash = semantic_zones_strict_hash_;
   double next_max_imu_dt = max_imu_dt_;
   double next_odom_timeout = odom_timeout_;
+  double next_scan_timeout = scan_timeout_;
   double next_laser_x = laser_x_;
   double next_laser_y = laser_y_;
   double next_laser_theta = laser_theta_;
@@ -756,6 +761,12 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
         return reject("odom_timeout must be > 0");
       }
       next_odom_timeout = v;
+    } else if (name == "scan_timeout") {
+      const double v = p.as_double();
+      if (!isFiniteNonNegative(v)) {
+        return reject("scan_timeout must be >= 0");
+      }
+      next_scan_timeout = v;
     } else if (name == "laser_x") {
       const double v = p.as_double();
       if (!std::isfinite(v)) {
@@ -825,6 +836,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   semantic_zones_strict_hash_ = next_zones_strict_hash;
   max_imu_dt_ = next_max_imu_dt;
   odom_timeout_ = next_odom_timeout;
+  scan_timeout_ = next_scan_timeout;
   laser_x_ = next_laser_x;
   laser_y_ = next_laser_y;
   laser_theta_ = next_laser_theta;

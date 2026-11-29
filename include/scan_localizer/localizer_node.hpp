@@ -153,6 +153,7 @@ private:
     const std_srvs::srv::Empty::Request::SharedPtr req,
     std_srvs::srv::Empty::Response::SharedPtr res);
   void onTfKeepaliveTimer();
+  void onWatchdogTimer();
 
   // 执行一次多峰全局搜索（在持有 state_mtx_ 的上下文中调用，候选交由 Core 统一裁决）
   GlobalResult runGlobalMultiSearchLocked(const Scan & scan);
@@ -215,6 +216,7 @@ private:
   double scan_outlier_radius_{0.0};
   double max_imu_dt_{0.5};
   double odom_timeout_{1.0};
+  double scan_timeout_{0.0};
   double laser_x_{0.0};
   double laser_y_{0.0};
   double laser_theta_{0.0};
@@ -246,6 +248,9 @@ private:
 
   Scan last_scan_{};
   bool has_last_scan_{false};
+  bool has_scan_received_{false};
+  bool scan_timed_out_{false};
+  rclcpp::Time last_scan_rx_stamp_{0, 0, RCL_ROS_TIME};
 
   std::vector<Pose2> pending_hypotheses_;
   std::vector<Pose2> global_alternates_;
@@ -266,6 +271,7 @@ private:
   // ---------- ROS 实体 ----------
   rclcpp::TimerBase::SharedPtr autostart_timer_;
   rclcpp::TimerBase::SharedPtr tf_keepalive_timer_;
+  rclcpp::TimerBase::SharedPtr watchdog_timer_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr
     param_cb_handle_;
 

@@ -159,6 +159,10 @@ void LocalizerNode::resetResources()
     tf_keepalive_timer_->cancel();
     tf_keepalive_timer_.reset();
   }
+  if (watchdog_timer_) {
+    watchdog_timer_->cancel();
+    watchdog_timer_.reset();
+  }
   if (param_cb_handle_) {
     remove_on_set_parameters_callback(param_cb_handle_.get());
     param_cb_handle_.reset();
@@ -209,6 +213,12 @@ void LocalizerNode::resetResources()
     last_pose_persist_s_ = -1e18;
     last_scan_.points.clear();
     has_last_scan_ = false;
+    has_scan_received_ = false;
+    scan_timed_out_ = false;
+    last_scan_rx_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
+    zone_map_.reset();
+    active_zone_mask_.clear();
+    active_zones_str_.clear();
     pending_hypotheses_.clear();
     global_alternates_.clear();
   }
@@ -264,10 +274,10 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
       blackbox_ = std::make_unique<BlackboxRecorder>(bbcfg);
     } else {
       blackbox_.reset();
-      zone_map_.reset();
-      active_zone_mask_.clear();
-      active_zones_str_.clear();
     }
+    zone_map_.reset();
+    active_zone_mask_.clear();
+    active_zones_str_.clear();
     fine_on_ = false;
     map_received_ = false;
     stable_tracking_count_ = 0;
@@ -283,6 +293,9 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
     last_pose_persist_s_ = -1e18;
     last_scan_.points.clear();
     has_last_scan_ = false;
+    has_scan_received_ = false;
+    scan_timed_out_ = false;
+    last_scan_rx_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
     pending_hypotheses_.clear();
     global_alternates_.clear();
   }
@@ -380,6 +393,10 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
     tf_keepalive_timer_ = create_wall_timer(
       period, [this]() {onTfKeepaliveTimer();}, work_cb_group_);
   }
+
+  // 独立 1 Hz 雷达断流看门狗（不依赖 tf_publish_rate，使用节点 ROS 时钟兼容 use_sim_time）
+  watchdog_timer_ = create_wall_timer(
+    std::chrono::seconds(1), [this]() {onWatchdogTimer();}, work_cb_group_);
 
   // 动态参数校验与热更新回调
   param_cb_handle_ = add_on_set_parameters_callback(
@@ -997,9 +1014,13 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
       core_->on_odom(odom_at_scan);
       first_odom_fed_ = true;
     }
+    const rclcpp::Time rx_now = now();
     const rclcpp::Time eff_scan_stamp =
-      scan_stamp.nanoseconds() == 0 ? now() : scan_stamp;
+      scan_stamp.nanoseconds() == 0 ? rx_now : scan_stamp;
     active_scan_stamp_s_ = eff_scan_stamp.seconds();
+    has_scan_received_ = true;
+    scan_timed_out_ = false;
+    last_scan_rx_stamp_ = rx_now;
     if (zone_map_) {
       const Pose2 pose_pred =
         have_odom ? (core_->map_to_odom() * odom_at_scan) : core_->pose();
@@ -1308,7 +1329,7 @@ void LocalizerNode::onTfKeepaliveTimer()
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     if (!active_.load() || !tf_broadcast_ || !map_received_ || !core_ ||
-      core_->state() == LocState::UNINIT)
+      core_->state() == LocState::UNINIT || scan_timed_out_)
     {
       return;
     }
@@ -1328,6 +1349,60 @@ void LocalizerNode::onTfKeepaliveTimer()
   tf.transform.rotation.z = std::sin(0.5 * mo.theta);
   tf.transform.rotation.w = std::cos(0.5 * mo.theta);
   tf_broadcaster_->sendTransform(tf);
+}
+
+void LocalizerNode::onWatchdogTimer()
+{
+  if (!active_.load()) {return;}
+
+  const rclcpp::Time t_now = now();
+  double scan_age_s = 0.0;
+  double timeout_s = 0.0;
+  std::string base_frame;
+  bool timed_out = false;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    timeout_s = scan_timeout_;
+    if (timeout_s <= 0.0 || !has_scan_received_) {
+      scan_timed_out_ = false;
+      return;
+    }
+    scan_age_s = (t_now - last_scan_rx_stamp_).seconds();
+    if (scan_age_s > timeout_s) {
+      scan_timed_out_ = true;
+      timed_out = true;
+      base_frame = base_frame_;
+    } else {
+      scan_timed_out_ = false;
+    }
+  }
+
+  if (!timed_out || !status_pub_ || !status_pub_->is_activated()) {
+    return;
+  }
+
+  RCLCPP_WARN_THROTTLE(
+    get_logger(), *get_clock(), 2000,
+    "scan stream timeout: %.2f s since last scan (> %.2f s)",
+    scan_age_s, timeout_s);
+
+  using diagnostic_msgs::msg::DiagnosticStatus;
+  diagnostic_msgs::msg::DiagnosticArray da;
+  da.header.stamp = t_now;
+  DiagnosticStatus st;
+  st.name = "scan_localizer";
+  st.hardware_id = base_frame;
+  st.level = DiagnosticStatus::ERROR;
+  st.message = "SCAN_TIMEOUT";
+  diagnostic_msgs::msg::KeyValue kv;
+  kv.key = "scan_age_s";
+  kv.value = std::to_string(scan_age_s);
+  st.values.push_back(kv);
+  kv.key = "scan_timeout_s";
+  kv.value = std::to_string(timeout_s);
+  st.values.push_back(kv);
+  da.status.push_back(std::move(st));
+  status_pub_->publish(da);
 }
 
 LocalizerNode::OutputSnapshot LocalizerNode::buildSnapshotLocked(
