@@ -158,6 +158,58 @@ inline Scan deskew_scan(
   return out;
 }
 
+// 从四元数提取 roll / pitch（弧度，置零 yaw；四元数非法返回 false）
+inline bool quat_to_roll_pitch(
+  double w, double x, double y, double z,
+  double & roll_out, double & pitch_out)
+{
+  if (!std::isfinite(w) || !std::isfinite(x) ||
+    !std::isfinite(y) || !std::isfinite(z))
+  {
+    return false;
+  }
+  const double n2 = w * w + x * x + y * y + z * z;
+  if (n2 < 1e-6) {return false;}
+  const double inv = 1.0 / std::sqrt(n2);
+  w *= inv;
+  x *= inv;
+  y *= inv;
+  z *= inv;
+  const double sinr_cosp = 2.0 * (w * x + y * z);
+  const double cosr_cosp = 1.0 - 2.0 * (x * x + y * y);
+  roll_out = std::atan2(sinr_cosp, cosr_cosp);
+  const double sinp = std::clamp(2.0 * (w * y - z * x), -1.0, 1.0);
+  pitch_out = std::asin(sinp);
+  return std::isfinite(roll_out) && std::isfinite(pitch_out);
+}
+
+// 坡道/起伏 2.5D 倾角投影补偿：先绕 X(roll) 再绕 Y(pitch) 旋平到水平面，
+// 并按高度窗口 [min_z, max_z] 剔除打到斜坡地面或天花板的误击点。
+inline bool project_3d_point_tilt_compensated(
+  const Eigen::Vector3d & p_base,
+  double roll, double pitch,
+  double min_z, double max_z,
+  Vec2 & out_xy)
+{
+  const double cr = std::cos(roll);
+  const double sr = std::sin(roll);
+  const double cp = std::cos(pitch);
+  const double sp = std::sin(pitch);
+  // p1 = Rx(roll) * p_base
+  const double x1 = p_base.x();
+  const double y1 = cr * p_base.y() - sr * p_base.z();
+  const double z1 = sr * p_base.y() + cr * p_base.z();
+  // p_h = Ry(pitch) * p1
+  const double xh = cp * x1 + sp * z1;
+  const double yh = y1;
+  const double zh = -sp * x1 + cp * z1;
+  if (min_z < max_z && (zh < min_z || zh > max_z)) {
+    return false;
+  }
+  out_xy = Vec2(xh, yh);
+  return true;
+}
+
 // 3x3 位姿协方差（x, y, θ），Eigen 默认列主序
 using Cov3 = Eigen::Matrix3d;
 

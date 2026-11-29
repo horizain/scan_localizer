@@ -226,3 +226,29 @@ TEST(Se2Test, DeskewScanCompensatesSpinAndTranslationDistortion)
 }
 
 }  // namespace
+
+TEST(SE2, ImuTiltProjectionCompensatesPitchAndFiltersGround)
+{
+  // 10 deg nose-down pitch quaternion around Y axis
+  const double pitch_deg = 10.0;
+  const double pitch_rad = pitch_deg * M_PI / 180.0;
+  const double qw = std::cos(0.5 * pitch_rad);
+  const double qy = std::sin(0.5 * pitch_rad);
+  double r = 0.0;
+  double p = 0.0;
+  ASSERT_TRUE(sloc::quat_to_roll_pitch(qw, 0.0, qy, 0.0, r, p));
+  EXPECT_NEAR(r, 0.0, 1e-6);
+  EXPECT_NEAR(p, pitch_rad, 1e-6);
+
+  // Horizontal wall ray at 5.0m in sensor frame tilted 10 deg down -> z_h = -5*sin(10deg) ~ -0.87m
+  sloc::Vec2 xy;
+  EXPECT_FALSE(sloc::project_3d_point_tilt_compensated(
+    Eigen::Vector3d(5.0, 0.0, 0.0), 0.0, pitch_rad, -0.15, 2.0, xy));
+
+  // Level ray with small 3 deg pitch at 2.0m -> z_h = -0.105m (passes window), x_h = 2*cos(3deg)
+  const double p3 = 3.0 * M_PI / 180.0;
+  ASSERT_TRUE(sloc::project_3d_point_tilt_compensated(
+    Eigen::Vector3d(2.0, 0.0, 0.0), 0.0, p3, -0.15, 2.0, xy));
+  EXPECT_NEAR(xy.x(), 2.0 * std::cos(p3), 1e-6);
+  EXPECT_NEAR(xy.y(), 0.0, 1e-6);
+}
