@@ -204,8 +204,8 @@ def write_site_override_yaml(path, result, sn=''):
         f"# Auto-generated factory calibration override (SN={sn or 'unknown'})\n"
         f"# odom_linear_scale={result['odom_linear_scale']:.5f}, "
         f"odom_angular_scale={result['odom_angular_scale']:.5f}\n"
-        "/**:\n"
-        "  ros__parameters:\n"
+        '/**:\n'
+        '  ros__parameters:\n'
         f"    laser_x: {result['laser_x']:.5f}\n"
         f"    laser_y: {result['laser_y']:.5f}\n"
         f"    laser_theta: {result['laser_theta']:.6f}\n"
