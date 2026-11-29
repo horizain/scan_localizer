@@ -23,6 +23,7 @@
 #include "scan_localizer/async_global_worker.hpp"
 #include "scan_localizer/blackbox_recorder.hpp"
 #include "scan_localizer/localizer_core.hpp"
+#include "scan_localizer/localizer_pipeline.hpp"
 #include "scan_localizer/logging.hpp"
 #include "scan_localizer/map_field.hpp"
 #include "scan_localizer/map_io.hpp"

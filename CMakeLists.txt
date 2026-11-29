@@ -69,6 +69,7 @@ add_library(scan_localizer_core STATIC
   src/beam_physics.cpp
   src/particle_filter.cpp
   src/localizer_core.cpp
+  src/localizer_pipeline.cpp
   src/hypothesis_tracker.cpp
   src/blackbox_recorder.cpp
   src/async_global_worker.cpp
@@ -277,6 +278,9 @@ if(BUILD_TESTING)
     scan_localizer_core scan_localizer_sim_lib)
   sloc_add_gtest(test_semantic_zone
     test/test_semantic_zone.cpp
+    scan_localizer_core scan_localizer_sim_lib)
+  sloc_add_gtest(test_localizer_pipeline
+    test/test_localizer_pipeline.cpp
     scan_localizer_core scan_localizer_sim_lib)
 
   if(SLOC_BUILD_ROS)
