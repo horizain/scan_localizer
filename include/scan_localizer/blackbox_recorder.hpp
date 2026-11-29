@@ -123,6 +123,9 @@ public:
   // 供外部桥接层（如收到外部 TRIGGER_GLOBAL）主动触发
   void trigger(double stamp_s, BlackboxTrigger reason);
 
+  // 设置当前地图内容指纹（写入 .json 摘要便于现场溯源，不影响 .slocbb 二进制格式）
+  void set_map_hash(std::string hash);
+
   // 等待后台落盘队列清空；force_finalize=true 时强制提交当前未满后窗的录制
   void flush_and_wait(bool force_finalize = false);
 
@@ -151,6 +154,7 @@ private:
   double trigger_stamp_s_{0.0};
   double last_dump_stamp_s_{-1e18};
   LocState prev_state_{LocState::UNINIT};
+  std::string map_hash_;
 
   // 后台异步写盘线程
   std::mutex job_mtx_;

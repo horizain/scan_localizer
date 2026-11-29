@@ -71,6 +71,8 @@ add_library(scan_localizer_core STATIC
   src/blackbox_recorder.cpp
   src/async_global_worker.cpp
   src/logging.cpp
+  src/pose_persistence.cpp
+  src/scan_filter.cpp
   src/version.cpp
 )
 add_dependencies(scan_localizer_core scan_localizer_gen_version)
@@ -257,6 +259,9 @@ if(BUILD_TESTING)
   sloc_add_gtest(test_generalization_matrix test/test_generalization_matrix.cpp
     scan_localizer_core scan_localizer_sim_lib)
   sloc_add_gtest(test_async_global_worker test/test_async_global_worker.cpp
+    scan_localizer_core scan_localizer_sim_lib)
+  sloc_add_gtest(test_pose_persistence_and_scan_filter
+    test/test_pose_persistence_and_scan_filter.cpp
     scan_localizer_core scan_localizer_sim_lib)
 
   if(SLOC_BUILD_ROS)

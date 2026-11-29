@@ -21,8 +21,11 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -163,6 +166,7 @@ bool MapField::build(
   prior_grid_.clear();
   prior_w_ = 0;
   prior_h_ = 0;
+  map_hash_.clear();
 
   if (!grid || grid->width <= 0 || grid->height <= 0) {
     log_message(LogLevel::kError, "MapField", "build failed: invalid grid dimensions");
@@ -325,6 +329,26 @@ bool MapField::build(
           free_ps_[ps_prev + static_cast<std::size_t>(x + 1)] + row_sum;
       }
     }
+  }
+
+  {
+    auto fnv_mix = [](std::uint64_t h, const void * data, std::size_t len) {
+        const auto * bytes = static_cast<const std::uint8_t *>(data);
+        for (std::size_t i = 0; i < len; ++i) {
+          h ^= static_cast<std::uint64_t>(bytes[i]);
+          h *= 1099511628211ULL;
+        }
+        return h;
+      };
+    std::uint64_t h = 14695981039346656037ULL;
+    const std::int32_t dims[2] = {grid_->width, grid_->height};
+    const double meta[3] = {grid_->resolution, grid_->origin_x, grid_->origin_y};
+    h = fnv_mix(h, dims, sizeof(dims));
+    h = fnv_mix(h, meta, sizeof(meta));
+    h = fnv_mix(h, grid_->cells.data(), grid_->cells.size());
+    std::ostringstream oss;
+    oss << std::hex << std::setw(16) << std::setfill('0') << h;
+    map_hash_ = oss.str();
   }
 
   valid_ = true;

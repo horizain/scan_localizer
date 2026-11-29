@@ -1,0 +1,109 @@
+// Copyright 2026 ruijianding
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+#include "scan_localizer/core_api.hpp"
+#include "scan_localizer/sim_world.hpp"
+
+namespace
+{
+
+namespace fs = std::filesystem;
+
+TEST(MapHashTest, DeterministicAndSensitiveToCellEdits)
+{
+  auto g1 = sloc::sim::make_warehouse(0.05);
+  auto g2 = g1;
+  sloc::MapField f1;
+  sloc::MapField f2;
+  ASSERT_TRUE(f1.build(g1, 0.20));
+  ASSERT_TRUE(f2.build(g2, 0.20));
+  EXPECT_EQ(f1.map_hash().size(), 16u);
+  EXPECT_EQ(f1.map_hash(), f2.map_hash());
+
+  // Flipping a single map cell must change map_hash
+  g2.cells[g2.cells.size() / 2] = (g2.cells[g2.cells.size() / 2] == 0) ? 100 : 0;
+  ASSERT_TRUE(f2.build(g2, 0.20));
+  EXPECT_NE(f1.map_hash(), f2.map_hash());
+}
+
+TEST(PosePersistenceTest, AtomicRoundTripAndMapHashGuard)
+{
+  const fs::path dir = fs::temp_directory_path() / "sloc_pose_persist_test";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  const fs::path file = dir / "last_pose.json";
+
+  const sloc::Pose2 saved(3.25, -1.75, 1.10);
+  ASSERT_TRUE(sloc::save_persisted_pose(file.string(), "0123456789abcdef", saved, 123.5));
+
+  // Matching map_hash loads accurately
+  sloc::PersistedPose loaded;
+  ASSERT_TRUE(sloc::load_persisted_pose(file.string(), "0123456789abcdef", loaded));
+  EXPECT_EQ(loaded.map_hash, "0123456789abcdef");
+  EXPECT_NEAR(loaded.pose.x, saved.x, 1e-5);
+  EXPECT_NEAR(loaded.pose.y, saved.y, 1e-5);
+  EXPECT_NEAR(loaded.pose.theta, saved.theta, 1e-5);
+  EXPECT_NEAR(loaded.stamp_s, 123.5, 1e-5);
+
+  // Mismatched map_hash (e.g. switched floor/map) must reject cleanly
+  EXPECT_FALSE(sloc::load_persisted_pose(file.string(), "fedcba9876543210", loaded));
+
+  // Corrupt JSON must reject cleanly
+  {
+    std::ofstream bad(file, std::ios::trunc);
+    bad << "{ broken json";
+  }
+  EXPECT_FALSE(sloc::load_persisted_pose(file.string(), "0123456789abcdef", loaded));
+  fs::remove_all(dir, ec);
+}
+
+TEST(ScanFilterTest, CropsSelfOcclusionAndRemovesIsolatedOutliers)
+{
+  sloc::Scan raw;
+  // 2 self-occlusion points inside robot body
+  raw.points.emplace_back(0.05, 0.02);
+  raw.points.emplace_back(-0.10, -0.05);
+  // 6 valid continuous wall points spaced 0.05m apart
+  for (int i = 0; i < 6; ++i) {
+    raw.points.emplace_back(2.0, -0.15 + 0.05 * i);
+  }
+  // 1 isolated flying outlier far from neighbors
+  raw.points.emplace_back(5.5, 4.2);
+
+  sloc::ScanFilterConfig cfg;
+  cfg.self_crop_radius = 0.25;
+  cfg.outlier_radius = 0.15;
+  cfg.outlier_min_neighbors = 1;
+  cfg.outlier_window = 3;
+
+  const sloc::Scan filtered = sloc::filter_scan(raw, cfg);
+  ASSERT_EQ(filtered.points.size(), 6u);
+  for (const auto & pt : filtered.points) {
+    EXPECT_NEAR(pt.x(), 2.0, 1e-9);
+  }
+
+  // Disabled config acts as exact pass-through
+  sloc::ScanFilterConfig off;
+  const sloc::Scan passthrough = sloc::filter_scan(raw, off);
+  EXPECT_EQ(passthrough.points.size(), raw.points.size());
+}
+
+}  // namespace

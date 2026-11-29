@@ -67,6 +67,8 @@
 #include "scan_localizer/localizer_core.hpp"
 #include "scan_localizer/matchers.hpp"
 #include "scan_localizer/odom_sync_buffer.hpp"
+#include "scan_localizer/pose_persistence.hpp"
+#include "scan_localizer/scan_filter.hpp"
 
 namespace sloc
 {
@@ -102,6 +104,7 @@ private:
     std::uint64_t worker_completed{0};
     std::uint64_t worker_dropped{0};
     std::size_t blackbox_dumps{0};
+    std::string map_hash;
   };
 
   // 工具方法
@@ -191,6 +194,9 @@ private:
   double global_retry_move_m_{0.15};
   bool blackbox_enabled_{false};
   std::string blackbox_output_dir_{"/tmp/scan_localizer_blackbox"};
+  std::string pose_persist_path_{};
+  double pose_persist_interval_s_{15.0};
+  double last_pose_persist_s_{-1e18};
   double transform_tolerance_{0.1};
   bool tf_broadcast_{true};
   double tf_publish_rate_{10.0};
@@ -198,6 +204,8 @@ private:
   int scan_subsample_{1};
   int min_scan_points_{10};
   double range_max_{0.0};    // 0 = 用消息自带 range_max
+  double scan_self_crop_radius_{0.0};
+  double scan_outlier_radius_{0.0};
   double max_imu_dt_{0.5};
   double odom_timeout_{1.0};
   double laser_x_{0.0};

@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "scan_localizer/se2.hpp"
@@ -226,6 +227,8 @@ public:
   LocalMapPrior queryPrior(double wx, double wy) const;
 
   double sigma_m() const {return sigma_m_;}
+  // 地图内容 64 位 FNV-1a 十六进制短指纹（用于换图防错配、断电记忆与黑盒溯源）
+  const std::string & map_hash() const {return map_hash_;}
   double sigma_m_{0.20};
   double unknown_score_{0.10};
 
@@ -254,6 +257,7 @@ private:
   int prior_w_{0};
   int prior_h_{0};
   std::vector<PriorCell> prior_grid_;
+  std::string map_hash_;
 };
 
 // 构建辅助：从世界系线段栅格化出占据单元（仿真/工具用）

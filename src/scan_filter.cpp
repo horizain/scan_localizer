@@ -1,0 +1,88 @@
+// Copyright 2026 ruijianding
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "scan_localizer/scan_filter.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <vector>
+
+namespace sloc
+{
+
+Scan filter_scan(const Scan & in, const ScanFilterConfig & cfg)
+{
+  if (!cfg.active() || in.points.empty()) {
+    return in;
+  }
+
+  const bool use_rad_crop = std::isfinite(cfg.self_crop_radius) && cfg.self_crop_radius > 0.0;
+  const double crop_r2 = use_rad_crop ? (cfg.self_crop_radius * cfg.self_crop_radius) : 0.0;
+  const bool use_box_crop = cfg.enable_box_crop &&
+    std::isfinite(cfg.crop_min_x) && std::isfinite(cfg.crop_max_x) &&
+    std::isfinite(cfg.crop_min_y) && std::isfinite(cfg.crop_max_y) &&
+    cfg.crop_min_x <= cfg.crop_max_x && cfg.crop_min_y <= cfg.crop_max_y;
+
+  // 1) 车体自遮挡裁剪（圆形 + 可选矩形 footprint）
+  std::vector<Vec2> stage1;
+  stage1.reserve(in.points.size());
+  for (const auto & pt : in.points) {
+    if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {continue;}
+    if (use_rad_crop && pt.squaredNorm() < crop_r2) {continue;}
+    if (use_box_crop &&
+      pt.x() >= cfg.crop_min_x && pt.x() <= cfg.crop_max_x &&
+      pt.y() >= cfg.crop_min_y && pt.y() <= cfg.crop_max_y)
+    {
+      continue;
+    }
+    stage1.push_back(pt);
+  }
+
+  const bool use_outlier = std::isfinite(cfg.outlier_radius) && cfg.outlier_radius > 0.0 &&
+    cfg.outlier_min_neighbors > 0;
+  if (!use_outlier || stage1.size() <= 2u) {
+    Scan out;
+    out.points = std::move(stage1);
+    return out;
+  }
+
+  // 2) 有序激光邻域孤立飞点滤波（O(N * window)）
+  const double out_r2 = cfg.outlier_radius * cfg.outlier_radius;
+  const int win = std::clamp(cfg.outlier_window, 1, 16);
+  const int min_nb = cfg.outlier_min_neighbors;
+  const int n = static_cast<int>(stage1.size());
+
+  Scan out;
+  out.points.reserve(stage1.size());
+  for (int i = 0; i < n; ++i) {
+    const Vec2 & p = stage1[static_cast<std::size_t>(i)];
+    int nb = 0;
+    const int lo = std::max(0, i - win);
+    const int hi = std::min(n - 1, i + win);
+    for (int j = lo; j <= hi; ++j) {
+      if (j == i) {continue;}
+      if ((stage1[static_cast<std::size_t>(j)] - p).squaredNorm() <= out_r2) {
+        ++nb;
+        if (nb >= min_nb) {break;}
+      }
+    }
+    if (nb >= min_nb) {
+      out.points.push_back(p);
+    }
+  }
+  return out;
+}
+
+}  // namespace sloc

@@ -183,6 +183,7 @@ void LocalizerNode::resetResources()
     has_odom_sample_ = false;
     first_odom_fed_ = false;
     last_odom_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
+    last_pose_persist_s_ = -1e18;
     last_scan_.points.clear();
     has_last_scan_ = false;
     pending_hypotheses_.clear();
@@ -253,6 +254,7 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
     has_odom_sample_ = false;
     first_odom_fed_ = false;
     last_odom_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
+    last_pose_persist_s_ = -1e18;
     last_scan_.points.clear();
     has_last_scan_ = false;
     pending_hypotheses_.clear();
@@ -482,7 +484,24 @@ bool LocalizerNode::applyMap(
     global_retry_gate_.reset();
     core_->set_map(field_);
     core_->set_matcher(matcher_);
+    if (blackbox_) {
+      blackbox_->set_map_hash(field_->map_hash());
+    }
     map_received_ = true;
+
+    if (first && !pose_persist_path_.empty() &&
+      core_->state() == LocState::UNINIT)
+    {
+      PersistedPose saved;
+      if (load_persisted_pose(pose_persist_path_, field_->map_hash(), saved)) {
+        pending_hypotheses_.push_back(saved.pose);
+        RCLCPP_INFO(
+          get_logger(),
+          "loaded persisted pose anchor (%.2f, %.2f, %.1f deg) for map %s",
+          saved.pose.x, saved.pose.y, saved.pose.theta * kDegPerRad,
+          field_->map_hash().c_str());
+      }
+    }
 
     if (!first && !keep_pose) {
       core_->request_global();
@@ -746,6 +765,7 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
   double lx = 0.0;
   double ly = 0.0;
   double lth = 0.0;
+  ScanFilterConfig filter_cfg;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     if (!map_received_ || !core_) {return;}
@@ -757,6 +777,8 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
     lx = laser_x_;
     ly = laser_y_;
     lth = laser_theta_;
+    filter_cfg.self_crop_radius = scan_self_crop_radius_;
+    filter_cfg.outlier_radius = scan_outlier_radius_;
   }
 
   const rclcpp::Time scan_stamp(m->header.stamp);
@@ -868,6 +890,9 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
     }
   }
 
+  if (filter_cfg.active()) {
+    scan = filter_scan(scan, filter_cfg);
+  }
   if (static_cast<int>(scan.points.size()) < min_pts) {
     RCLCPP_WARN_THROTTLE(
       get_logger(), *get_clock(), 2000,
@@ -882,6 +907,11 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
   const bool have_odom = lookupOdomAt(scan_stamp, odom_at_scan, odom_stale);
 
   OutputSnapshot snap;
+  bool should_persist = false;
+  std::string persist_path;
+  std::string persist_map_hash;
+  Pose2 persist_pose{};
+  double persist_stamp_s = 0.0;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     if (!active_.load() || !map_received_ || !core_) {return;}
@@ -903,9 +933,7 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
       global_retry_gate_.reset();
     }
     if (blackbox_) {
-      const rclcpp::Time eff_stamp =
-        scan_stamp.nanoseconds() == 0 ? now() : scan_stamp;
-      blackbox_->record_scan(eff_stamp.seconds(), scan, out);
+      blackbox_->record_scan(active_scan_stamp_s_, scan, out);
     }
     if (out.state == LocState::TRACKING && out.accepted &&
       out.reject_streak == 0)
@@ -917,12 +945,27 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
         pending_hypotheses_.clear();
         global_alternates_.clear();
       }
+      if (!pose_persist_path_.empty() && field_ && out.score >= 0.65 &&
+        (active_scan_stamp_s_ < last_pose_persist_s_ ||
+        (active_scan_stamp_s_ - last_pose_persist_s_) >= pose_persist_interval_s_))
+      {
+        should_persist = true;
+        persist_path = pose_persist_path_;
+        persist_map_hash = field_->map_hash();
+        persist_pose = out.pose;
+        persist_stamp_s = active_scan_stamp_s_;
+        last_pose_persist_s_ = active_scan_stamp_s_;
+      }
     } else {
       stable_tracking_count_ = 0;
     }
     snap = buildSnapshotLocked(out, odom_stale, scan_ms);
   }
 
+  if (should_persist) {
+    (void)save_persisted_pose(
+      persist_path, persist_map_hash, persist_pose, persist_stamp_s);
+  }
   publishOutputs(snap, scan_stamp.nanoseconds() == 0 ? now() : scan_stamp);
 }
 
@@ -1191,6 +1234,9 @@ LocalizerNode::OutputSnapshot LocalizerNode::buildSnapshotLocked(
   if (blackbox_) {
     snap.blackbox_dumps = blackbox_->dump_count();
   }
+  if (field_) {
+    snap.map_hash = field_->map_hash();
+  }
   snap.publish_tf = tf_broadcast_ && core_ &&
     core_->state() != LocState::UNINIT;
   if (snap.publish_tf) {
@@ -1368,6 +1414,9 @@ void LocalizerNode::publishOutputs(
     st.values.push_back(kv);
     kv.key = "version";
     kv.value = sloc::version_string();
+    st.values.push_back(kv);
+    kv.key = "map_hash";
+    kv.value = snap.map_hash;
     st.values.push_back(kv);
     da.status.push_back(st);
     status_pub_->publish(da);

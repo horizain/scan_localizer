@@ -63,7 +63,8 @@ bool isReadOnlyAfterConfigure(const std::string & name)
          name == "tf_publish_rate" ||
          name == "global_async" ||
          name == "blackbox_enabled" ||
-         name == "blackbox_output_dir";
+         name == "blackbox_output_dir" ||
+         name == "pose_persist_path";
 }
 }  // namespace
 
@@ -115,6 +116,8 @@ void LocalizerNode::declareParameters()
   declare_parameter<double>("odom_jump_max_rot", core_cfg_.odom_jump_max_rot);
   declare_parameter<bool>("blackbox_enabled", blackbox_enabled_);
   declare_parameter<std::string>("blackbox_output_dir", blackbox_output_dir_);
+  declare_parameter<std::string>("pose_persist_path", pose_persist_path_);
+  declare_parameter<double>("pose_persist_interval_s", pose_persist_interval_s_);
 
   // TF 与扫描预处理
   declare_parameter<double>("transform_tolerance", transform_tolerance_);
@@ -124,6 +127,8 @@ void LocalizerNode::declareParameters()
   declare_parameter<int>("scan_subsample", scan_subsample_);
   declare_parameter<int>("min_scan_points", min_scan_points_);
   declare_parameter<double>("range_max_override", range_max_);
+  declare_parameter<double>("scan_self_crop_radius", scan_self_crop_radius_);
+  declare_parameter<double>("scan_outlier_radius", scan_outlier_radius_);
   declare_parameter<double>("max_imu_dt", max_imu_dt_);
   declare_parameter<double>("odom_timeout", odom_timeout_);
 
@@ -223,6 +228,10 @@ bool LocalizerNode::readAndValidateParameters()
   const bool blackbox_enabled = get_parameter("blackbox_enabled").as_bool();
   const std::string blackbox_output_dir =
     get_parameter("blackbox_output_dir").as_string();
+  const std::string pose_persist_path =
+    get_parameter("pose_persist_path").as_string();
+  const double pose_persist_interval_s =
+    get_parameter("pose_persist_interval_s").as_double();
   const double transform_tolerance =
     get_parameter("transform_tolerance").as_double();
   const bool tf_broadcast = get_parameter("tf_broadcast").as_bool();
@@ -234,6 +243,10 @@ bool LocalizerNode::readAndValidateParameters()
   const int min_scan_points =
     static_cast<int>(get_parameter("min_scan_points").as_int());
   const double range_max = get_parameter("range_max_override").as_double();
+  const double scan_self_crop_radius =
+    get_parameter("scan_self_crop_radius").as_double();
+  const double scan_outlier_radius =
+    get_parameter("scan_outlier_radius").as_double();
   const double max_imu_dt = get_parameter("max_imu_dt").as_double();
   const double odom_timeout = get_parameter("odom_timeout").as_double();
   const double laser_x = get_parameter("laser_x").as_double();
@@ -279,6 +292,9 @@ bool LocalizerNode::readAndValidateParameters()
     !isFiniteNonNegative(tf_lookup_timeout) ||
     scan_subsample < 1 || min_scan_points < 3 ||
     !isFiniteNonNegative(range_max) ||
+    !isFiniteNonNegative(scan_self_crop_radius) ||
+    !isFiniteNonNegative(scan_outlier_radius) ||
+    !isFiniteNonNegative(pose_persist_interval_s) ||
     !isFiniteNonNegative(global_max_time_ms) ||
     !isFinitePositive(max_imu_dt) || !isFinitePositive(odom_timeout) ||
     !std::isfinite(laser_x) || !std::isfinite(laser_y) ||
@@ -341,6 +357,8 @@ bool LocalizerNode::readAndValidateParameters()
   global_retry_move_m_ = std::max(0.0, global_retry_move_m);
   blackbox_enabled_ = blackbox_enabled;
   blackbox_output_dir_ = blackbox_output_dir;
+  pose_persist_path_ = pose_persist_path;
+  pose_persist_interval_s_ = pose_persist_interval_s;
   transform_tolerance_ = transform_tolerance;
   tf_broadcast_ = tf_broadcast;
   tf_publish_rate_ = tf_publish_rate;
@@ -348,6 +366,8 @@ bool LocalizerNode::readAndValidateParameters()
   scan_subsample_ = scan_subsample;
   min_scan_points_ = min_scan_points;
   range_max_ = range_max;
+  scan_self_crop_radius_ = scan_self_crop_radius;
+  scan_outlier_radius_ = scan_outlier_radius;
   max_imu_dt_ = max_imu_dt;
   odom_timeout_ = odom_timeout;
   laser_x_ = laser_x;
@@ -380,6 +400,9 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   int next_scan_subsample = scan_subsample_;
   int next_min_scan_points = min_scan_points_;
   double next_range_max = range_max_;
+  double next_scan_self_crop = scan_self_crop_radius_;
+  double next_scan_outlier = scan_outlier_radius_;
+  double next_pose_persist_interval = pose_persist_interval_s_;
   double next_max_imu_dt = max_imu_dt_;
   double next_odom_timeout = odom_timeout_;
   double next_laser_x = laser_x_;
@@ -647,6 +670,24 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
         return reject("range_max_override must be >= 0");
       }
       next_range_max = v;
+    } else if (name == "scan_self_crop_radius") {
+      const double v = p.as_double();
+      if (!isFiniteNonNegative(v)) {
+        return reject("scan_self_crop_radius must be >= 0");
+      }
+      next_scan_self_crop = v;
+    } else if (name == "scan_outlier_radius") {
+      const double v = p.as_double();
+      if (!isFiniteNonNegative(v)) {
+        return reject("scan_outlier_radius must be >= 0");
+      }
+      next_scan_outlier = v;
+    } else if (name == "pose_persist_interval_s") {
+      const double v = p.as_double();
+      if (!isFiniteNonNegative(v)) {
+        return reject("pose_persist_interval_s must be >= 0");
+      }
+      next_pose_persist_interval = v;
     } else if (name == "max_imu_dt") {
       const double v = p.as_double();
       if (!isFinitePositive(v)) {
@@ -712,6 +753,9 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   scan_subsample_ = next_scan_subsample;
   min_scan_points_ = next_min_scan_points;
   range_max_ = next_range_max;
+  scan_self_crop_radius_ = next_scan_self_crop;
+  scan_outlier_radius_ = next_scan_outlier;
+  pose_persist_interval_s_ = next_pose_persist_interval;
   max_imu_dt_ = next_max_imu_dt;
   odom_timeout_ = next_odom_timeout;
   laser_x_ = next_laser_x;

@@ -482,6 +482,12 @@ bool BlackboxRecorder::is_capturing_post() const
   return capturing_post_;
 }
 
+void BlackboxRecorder::set_map_hash(std::string hash)
+{
+  std::lock_guard<std::mutex> lk(job_mtx_);
+  map_hash_ = std::move(hash);
+}
+
 void BlackboxRecorder::flush_and_wait(bool force_finalize)
 {
   if (!cfg_.enabled) {
@@ -561,8 +567,14 @@ bool BlackboxRecorder::write_bundle_to_disk(const BlackboxBundle & job)
     std::ofstream jfs(json_tmp, std::ios::trunc);
     if (jfs.is_open()) {
       jfs << std::fixed << std::setprecision(4);
+      std::string cur_map_hash;
+      {
+        std::lock_guard<std::mutex> lk(job_mtx_);
+        cur_map_hash = map_hash_;
+      }
       jfs << "{\n"
           << "  \"version\": \"" << version_string() << "\",\n"
+          << "  \"map_hash\": \"" << cur_map_hash << "\",\n"
           << "  \"trigger_stamp_s\": " << json_safe(job.trigger_stamp_s) << ",\n"
           << "  \"reason\": \"" << blackbox_trigger_name(job.reason) << "\",\n"
           << "  \"num_scans\": " << job.scans.size() << ",\n"

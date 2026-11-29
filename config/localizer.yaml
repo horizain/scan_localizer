@@ -39,6 +39,8 @@
     scan_subsample: 2                 # 每 N 束取 1（嵌入式降 CPU；精度损失 <1mm）
     min_scan_points: 10               # 有效激光点数下限（低于此值丢帧并节流告警）
     range_max_override: 0.0           # >0 时覆盖 LaserScan.range_max (m)
+    scan_self_crop_radius: 0.0        # >0 时裁剪距 base_link 小于该半径的自遮挡点 (m)
+    scan_outlier_radius: 0.0          # >0 时启用孤立飞点邻域滤波半径 (m)
     laser_x: 0.0                      # 无 TF 外参时的 2D 回退安装偏移 x (m)
     laser_y: 0.0                      # 无 TF 外参时的 2D 回退安装偏移 y (m)
     laser_theta: 0.0                  # 无 TF 外参时的 2D 回退安装偏航角 (rad)
@@ -91,6 +93,10 @@
     # --- 现场黑匣子记录（默认关闭） ---
     blackbox_enabled: false
     blackbox_output_dir: "/tmp/scan_localizer_blackbox"
+
+    # --- 断电记忆 / 冷启动锚点持久化（空路径表示关闭） ---
+    pose_persist_path: ""
+    pose_persist_interval_s: 15.0
 
     # --- TF 发布与查询 ---
     tf_broadcast: true                # 是否广播 map -> odom TF
