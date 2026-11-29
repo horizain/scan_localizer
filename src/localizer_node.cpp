@@ -421,8 +421,8 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
       }
       const bool ok = loadMapFromYaml(req->map_url);
       res->result = ok ?
-        nav2_msgs::srv::LoadMap::Response::RESULT_SUCCESS :
-        nav2_msgs::srv::LoadMap::Response::RESULT_INVALID_MAP_DATA;
+      nav2_msgs::srv::LoadMap::Response::RESULT_SUCCESS :
+      nav2_msgs::srv::LoadMap::Response::RESULT_INVALID_MAP_DATA;
     },
     rclcpp::ServicesQoS(), work_cb_group_);
 #endif
