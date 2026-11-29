@@ -37,10 +37,15 @@ Scan filter_scan(const Scan & in, const ScanFilterConfig & cfg)
     std::isfinite(cfg.crop_min_y) && std::isfinite(cfg.crop_max_y) &&
     cfg.crop_min_x <= cfg.crop_max_x && cfg.crop_min_y <= cfg.crop_max_y;
 
+  const bool has_origins = (in.origins.size() == in.points.size());
+
   // 1) 车体自遮挡裁剪（圆形 + 可选矩形 footprint）
   std::vector<Vec2> stage1;
+  std::vector<Vec2> stage1_orig;
   stage1.reserve(in.points.size());
-  for (const auto & pt : in.points) {
+  if (has_origins) {stage1_orig.reserve(in.origins.size());}
+  for (std::size_t i = 0; i < in.points.size(); ++i) {
+    const auto & pt = in.points[i];
     if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {continue;}
     const double r2 = pt.squaredNorm();
     if (use_rad_crop && r2 < crop_r2) {continue;}
@@ -52,6 +57,7 @@ Scan filter_scan(const Scan & in, const ScanFilterConfig & cfg)
       continue;
     }
     stage1.push_back(pt);
+    if (has_origins) {stage1_orig.push_back(in.origins[i]);}
   }
 
   const bool use_outlier = std::isfinite(cfg.outlier_radius) && cfg.outlier_radius > 0.0 &&
@@ -59,6 +65,7 @@ Scan filter_scan(const Scan & in, const ScanFilterConfig & cfg)
   if (!use_outlier || stage1.size() <= 2u) {
     Scan out;
     out.points = std::move(stage1);
+    if (has_origins) {out.origins = std::move(stage1_orig);}
     return out;
   }
 
@@ -70,8 +77,10 @@ Scan filter_scan(const Scan & in, const ScanFilterConfig & cfg)
 
   Scan out;
   out.points.reserve(stage1.size());
+  if (has_origins) {out.origins.reserve(stage1_orig.size());}
   for (int i = 0; i < n; ++i) {
-    const Vec2 & p = stage1[static_cast<std::size_t>(i)];
+    const auto ui = static_cast<std::size_t>(i);
+    const Vec2 & p = stage1[ui];
     int nb = 0;
     const int lo = std::max(0, i - win);
     const int hi = std::min(n - 1, i + win);
@@ -84,6 +93,7 @@ Scan filter_scan(const Scan & in, const ScanFilterConfig & cfg)
     }
     if (nb >= min_nb) {
       out.points.push_back(p);
+      if (has_origins) {out.origins.push_back(stage1_orig[ui]);}
     }
   }
   return out;

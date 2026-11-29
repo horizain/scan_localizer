@@ -10,6 +10,8 @@
     # --- 话题与服务名（相对名，自动适配命名空间隔离） ---
     map_topic: "map"
     scan_topic: "scan"
+    scan_topics: []                   # 非空且 >=2 时启用原生多雷达（首项为主触发雷达）
+    multi_scan_sync_window_s: 0.15    # 副雷达缓存与主雷达合并的最大时间差 (s)
     odom_topic: "odom"
     imu_topic: "imu"                  # SensorDataQoS（best-effort）
     initialpose_topic: "initialpose"

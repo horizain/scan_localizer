@@ -149,6 +149,11 @@ private:
   void onMapPath(const std_msgs::msg::String::SharedPtr msg);
   void onHypotheses(const geometry_msgs::msg::PoseArray::SharedPtr msg);
   void onScan(const sensor_msgs::msg::LaserScan::SharedPtr msg);
+  void onSecondaryScan(
+    std::size_t idx, const sensor_msgs::msg::LaserScan::SharedPtr msg);
+  bool parseLaserScan(
+    const sensor_msgs::msg::LaserScan & msg,
+    bool populate_origins, Scan & out_scan, rclcpp::Time & out_stamp);
   void onInitialPose(
     const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg);
   void onGlobalRelocalize(
@@ -184,6 +189,8 @@ private:
   // ---------- 参数 ----------
   std::string map_topic_{"map"};
   std::string scan_topic_{"scan"};
+  std::vector<std::string> scan_topics_{};
+  double multi_scan_sync_window_s_{0.15};
   std::string odom_topic_{"odom"};
   std::string imu_topic_{"imu"};
   std::string initialpose_topic_{"initialpose"};
@@ -266,6 +273,14 @@ private:
   rclcpp::Time last_odom_stamp_{0, 0, RCL_ROS_TIME};
   double active_scan_stamp_s_{0.0};
 
+  struct SecondaryScanCache
+  {
+    Scan scan;
+    double stamp_s{0.0};
+    bool valid{false};
+  };
+  std::vector<SecondaryScanCache> secondary_scans_;
+
   Scan last_scan_{};
   bool has_last_scan_{false};
   bool has_scan_received_{false};
@@ -308,6 +323,8 @@ private:
 
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr map_sub_;
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
+  std::vector<rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr>
+  secondary_scan_subs_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr map_path_sub_;

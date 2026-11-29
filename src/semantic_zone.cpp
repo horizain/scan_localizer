@@ -619,9 +619,12 @@ Scan SemanticZoneMap::apply_scan_mask(
   const double c = std::cos(pose_pred.theta);
   const double s = std::sin(pose_pred.theta);
 
+  const bool has_origins = (in.origins.size() == in.points.size());
   Scan out;
   out.points.reserve(in.points.size());
-  for (const auto & pt : in.points) {
+  if (has_origins) {out.origins.reserve(in.origins.size());}
+  for (std::size_t i = 0; i < in.points.size(); ++i) {
+    const auto & pt = in.points[i];
     if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {continue;}
     const Vec2 pw(
       pose_pred.x + c * pt.x() - s * pt.y(),
@@ -641,6 +644,7 @@ Scan SemanticZoneMap::apply_scan_mask(
     }
     if (!masked) {
       out.points.push_back(pt);
+      if (has_origins) {out.origins.push_back(in.origins[i]);}
     }
   }
 

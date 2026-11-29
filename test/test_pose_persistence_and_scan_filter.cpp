@@ -17,6 +17,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <string>
 
 #include "scan_localizer/core_api.hpp"
@@ -111,6 +112,49 @@ TEST(ScanFilterTest, CropsSelfOcclusionAndRemovesIsolatedOutliers)
   sloc::ScanFilterConfig off;
   const sloc::Scan passthrough = sloc::filter_scan(raw, off);
   EXPECT_EQ(passthrough.points.size(), raw.points.size());
+}
+
+TEST(MultiLidarOriginTest, FilterAndBeamPhysicsHonorPerBeamOrigins)
+{
+  const auto grid = sloc::sim::make_warehouse(0.05);
+  sloc::MapField field;
+  ASSERT_TRUE(field.build(grid, 0.20));
+
+  const sloc::Pose2 robot_pose(6.0, 5.0, 0.2);
+  const sloc::Vec2 o1(0.45, 0.30);
+  const sloc::Vec2 o2(-0.45, -0.30);
+  const double c = std::cos(robot_pose.theta);
+  const double s = std::sin(robot_pose.theta);
+
+  auto sim_from_origin = [&](const sloc::Vec2 & orig_b, sloc::Scan & dst) {
+      const sloc::Pose2 sensor_w(
+        robot_pose.x + c * orig_b.x() - s * orig_b.y(),
+        robot_pose.y + s * orig_b.x() + c * orig_b.y(),
+        robot_pose.theta);
+      std::mt19937 rng(42);
+      sloc::sim::ScanSimConfig scfg;
+      scfg.beams = 90;
+      scfg.noise_std = 0.0;
+      const auto local = sloc::sim::make_scan(grid, sensor_w, scfg, rng);
+      for (const auto & pt : local.points) {
+        dst.points.emplace_back(pt.x() + orig_b.x(), pt.y() + orig_b.y());
+        dst.origins.push_back(orig_b);
+      }
+    };
+
+  sloc::Scan merged;
+  sim_from_origin(o1, merged);
+  sim_from_origin(o2, merged);
+  ASSERT_EQ(merged.points.size(), merged.origins.size());
+  ASSERT_GT(merged.points.size(), 50u);
+
+  sloc::ScanFilterConfig fcfg;
+  fcfg.self_crop_radius = 0.15;
+  const sloc::Scan filtered = sloc::filter_scan(merged, fcfg);
+  EXPECT_EQ(filtered.points.size(), filtered.origins.size());
+
+  const auto stats = sloc::evaluate_beam_physics(field, robot_pose, filtered, 0.20, true);
+  EXPECT_GT(stats.wall_visibility, 0.85);
 }
 
 }  // namespace

@@ -74,6 +74,10 @@ void LocalizerNode::declareParameters()
   // 话题与服务（默认相对名，支持命名空间隔离）
   declare_parameter<std::string>("map_topic", map_topic_);
   declare_parameter<std::string>("scan_topic", scan_topic_);
+  declare_parameter<std::vector<std::string>>(
+    "scan_topics", std::vector<std::string>{});
+  declare_parameter<double>(
+    "multi_scan_sync_window_s", multi_scan_sync_window_s_);
   declare_parameter<std::string>("odom_topic", odom_topic_);
   declare_parameter<std::string>("imu_topic", imu_topic_);
   declare_parameter<std::string>("initialpose_topic", initialpose_topic_);
@@ -190,6 +194,9 @@ bool LocalizerNode::readAndValidateParameters()
 {
   const std::string map_topic = get_parameter("map_topic").as_string();
   const std::string scan_topic = get_parameter("scan_topic").as_string();
+  const auto scan_topics = get_parameter("scan_topics").as_string_array();
+  const double multi_scan_sync_window_s =
+    get_parameter("multi_scan_sync_window_s").as_double();
   const std::string odom_topic = get_parameter("odom_topic").as_string();
   const std::string imu_topic = get_parameter("imu_topic").as_string();
   const std::string initialpose_topic =
@@ -332,6 +339,7 @@ bool LocalizerNode::readAndValidateParameters()
     !isFiniteNonNegative(global_max_time_ms) ||
     !isFinitePositive(max_imu_dt) || !isFinitePositive(odom_timeout) ||
     !isFiniteNonNegative(scan_timeout) ||
+    !isFinitePositive(multi_scan_sync_window_s) ||
     map_max_pool_levels < 1 || map_max_pool_levels > 16 ||
     map_max_memory_mb < 0 ||
     !std::isfinite(laser_x) || !std::isfinite(laser_y) ||
@@ -373,6 +381,8 @@ bool LocalizerNode::readAndValidateParameters()
   std::lock_guard<std::mutex> lk(state_mtx_);
   map_topic_ = map_topic;
   scan_topic_ = scan_topic;
+  scan_topics_ = scan_topics;
+  multi_scan_sync_window_s_ = multi_scan_sync_window_s;
   odom_topic_ = odom_topic;
   imu_topic_ = imu_topic;
   initialpose_topic_ = initialpose_topic;

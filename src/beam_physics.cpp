@@ -86,19 +86,30 @@ BeamPhysicsStats evaluate_beam_physics(
   int used = 0;
   int inlier_cnt = 0;
 
+  const bool has_origins = (scan.origins.size() == n);
   for (std::size_t i = 0; i < n; i += stride) {
     const auto & pt = scan.points[i];
     if (!pt_is_finite(pt)) {continue;}
-    const double r = std::hypot(pt.x(), pt.y());
+    double ox_b = 0.0;
+    double oy_b = 0.0;
+    if (has_origins && pt_is_finite(scan.origins[i])) {
+      ox_b = scan.origins[i].x();
+      oy_b = scan.origins[i].y();
+    }
+    const double dx_b = pt.x() - ox_b;
+    const double dy_b = pt.y() - oy_b;
+    const double r = std::hypot(dx_b, dy_b);
     if (r <= 1e-4) {continue;}
 
-    const double lx = c * pt.x() - s * pt.y();
-    const double ly = s * pt.x() + c * pt.y();
+    const double rx0 = pose.x + c * ox_b - s * oy_b;
+    const double ry0 = pose.y + s * ox_b + c * oy_b;
+    const double lx = c * dx_b - s * dy_b;
+    const double ly = s * dx_b + c * dy_b;
     const double ux = lx / r;
     const double uy = ly / r;
 
-    const double ex = pose.x + lx;
-    const double ey = pose.y + ly;
+    const double ex = rx0 + lx;
+    const double ey = ry0 + ly;
     const Eigen::Vector2i end_idx = grid.worldToGridIndex(ex, ey);
     bool end_unknown = !grid.inside(end_idx.x(), end_idx.y());
     if (!end_unknown) {
@@ -121,7 +132,7 @@ BeamPhysicsStats evaluate_beam_physics(
       double t = clear_m;
       const double t_limit = r - clear_m;
       while (t <= t_limit) {
-        const Eigen::Vector2i idx = grid.worldToGridIndex(pose.x + t * ux, pose.y + t * uy);
+        const Eigen::Vector2i idx = grid.worldToGridIndex(rx0 + t * ux, ry0 + t * uy);
         if (!grid.inside(idx.x(), idx.y())) {
           const double step = std::max(2.0 * res, sigma);
           unk_len += step;

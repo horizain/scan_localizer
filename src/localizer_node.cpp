@@ -170,6 +170,7 @@ void LocalizerNode::resetResources()
 
   map_sub_.reset();
   scan_sub_.reset();
+  secondary_scan_subs_.clear();
   odom_sub_.reset();
   imu_sub_.reset();
   map_path_sub_.reset();
@@ -223,6 +224,7 @@ void LocalizerNode::resetResources()
       imu_started_ = false;
       last_imu_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
       odom_sync_.clear();
+      secondary_scans_.clear();
       has_odom_sample_ = false;
       last_odom_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
     }
@@ -310,6 +312,7 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
       imu_started_ = false;
       last_imu_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
       odom_sync_.clear();
+      secondary_scans_.clear();
       has_odom_sample_ = false;
       last_odom_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
     }
@@ -347,11 +350,31 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
     [this](const nav_msgs::msg::OccupancyGrid::SharedPtr m) {onMap(m);},
     work_sub_opts);
 
-  // scan：SensorDataQoS
+  // scan：单雷达用 scan_topic_；多雷达（scan_topics_.size() >= 2）首话题为主触发源
+  const std::string primary_scan_topic =
+    scan_topics_.empty() ? scan_topic_ : scan_topics_[0];
   scan_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
-    scan_topic_, rclcpp::SensorDataQoS(),
+    primary_scan_topic, rclcpp::SensorDataQoS(),
     [this](const sensor_msgs::msg::LaserScan::SharedPtr m) {onScan(m);},
     work_sub_opts);
+  secondary_scan_subs_.clear();
+  if (scan_topics_.size() >= 2u) {
+    const std::size_t n_sec = scan_topics_.size() - 1u;
+    {
+      std::lock_guard<std::mutex> slk(sensor_mtx_);
+      secondary_scans_.assign(n_sec, SecondaryScanCache{});
+    }
+    secondary_scan_subs_.reserve(n_sec);
+    for (std::size_t idx = 0; idx < n_sec; ++idx) {
+      secondary_scan_subs_.push_back(
+        create_subscription<sensor_msgs::msg::LaserScan>(
+          scan_topics_[idx + 1u], rclcpp::SensorDataQoS(),
+          [this, idx](const sensor_msgs::msg::LaserScan::SharedPtr m) {
+            onSecondaryScan(idx, m);
+          },
+          sensor_sub_opts));
+    }
+  }
 
   // odom / imu：独立高频传感器回调组
   odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
@@ -964,6 +987,155 @@ void LocalizerNode::estimateTwistAtLocked(
   }
 }
 
+bool LocalizerNode::parseLaserScan(
+  const sensor_msgs::msg::LaserScan & msg,
+  bool populate_origins, Scan & out_scan, rclcpp::Time & out_stamp)
+{
+  std::string base_frame;
+  int subsample = 1;
+  double range_max_override = 0.0;
+  double tf_timeout = 0.05;
+  double lx = 0.0;
+  double ly = 0.0;
+  double lth = 0.0;
+  ScanFilterConfig filter_cfg;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    base_frame = base_frame_;
+    subsample = scan_subsample_;
+    range_max_override = range_max_;
+    tf_timeout = tf_lookup_timeout_;
+    lx = laser_x_;
+    ly = laser_y_;
+    lth = laser_theta_;
+    filter_cfg.self_crop_radius = scan_self_crop_radius_;
+    filter_cfg.outlier_radius = scan_outlier_radius_;
+  }
+
+  out_stamp = rclcpp::Time(msg.header.stamp);
+  bool use_3d_tf = false;
+  Eigen::Matrix3d R_bl = Eigen::Matrix3d::Identity();
+  Eigen::Vector3d t_bl = Eigen::Vector3d::Zero();
+  if (tf_buffer_ && !msg.header.frame_id.empty() &&
+    msg.header.frame_id != base_frame)
+  {
+    try {
+      const auto tf = tf_buffer_->lookupTransform(
+        base_frame, msg.header.frame_id, tf2::TimePointZero,
+        tf2::durationFromSec(tf_timeout));
+      const auto & q = tf.transform.rotation;
+      Eigen::Quaterniond eq(q.w, q.x, q.y, q.z);
+      if (eq.norm() > 1e-6) {
+        eq.normalize();
+        R_bl = eq.toRotationMatrix();
+        t_bl = Eigen::Vector3d(
+          tf.transform.translation.x,
+          tf.transform.translation.y,
+          tf.transform.translation.z);
+        use_3d_tf = true;
+      }
+    } catch (const tf2::TransformException &) {
+      use_3d_tf = false;
+    }
+  }
+
+  const Vec2 origin_b = use_3d_tf ? Vec2(t_bl.x(), t_bl.y()) : Vec2(lx, ly);
+  double rmax = 1e6;
+  if (range_max_override > 0.0) {
+    rmax = range_max_override;
+  } else if (std::isfinite(msg.range_max) && msg.range_max > 0.0) {
+    rmax = static_cast<double>(msg.range_max);
+  }
+  double rmin = 0.0;
+  if (std::isfinite(msg.range_min) && msg.range_min > 0.0) {
+    rmin = static_cast<double>(msg.range_min);
+  }
+  const int n = static_cast<int>(msg.ranges.size());
+  const int step = std::max(1, subsample);
+  out_scan.points.clear();
+  out_scan.origins.clear();
+  out_scan.points.reserve(static_cast<std::size_t>(n / step + 1));
+  if (populate_origins) {
+    out_scan.origins.reserve(static_cast<std::size_t>(n / step + 1));
+  }
+
+  double beam_dt = 0.0;
+  const bool valid_inc = std::isfinite(msg.time_increment) &&
+    msg.time_increment > 0.0f &&
+    static_cast<double>(n) * static_cast<double>(msg.time_increment) <= 0.5;
+  const bool valid_scan_t = std::isfinite(msg.scan_time) &&
+    msg.scan_time > 0.0f && msg.scan_time <= 0.5 && n > 1;
+  if (valid_inc) {
+    beam_dt = static_cast<double>(msg.time_increment);
+  } else if (valid_scan_t) {
+    beam_dt = static_cast<double>(msg.scan_time) / static_cast<double>(n);
+  }
+
+  double vx = 0.0;
+  double vy = 0.0;
+  double wz = 0.0;
+  if (beam_dt > 0.0) {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    estimateTwistAtLocked(out_stamp, vx, vy, wz);
+  }
+
+  const double lc = std::cos(lth);
+  const double ls = std::sin(lth);
+  for (int i = 0; i < n; i += step) {
+    const double r = static_cast<double>(msg.ranges[static_cast<std::size_t>(i)]);
+    if (!std::isfinite(r) || r <= 0.0 || r < rmin || r >= rmax) {continue;}
+    const double a = static_cast<double>(msg.angle_min) +
+      static_cast<double>(msg.angle_increment) * static_cast<double>(i);
+    if (!std::isfinite(a)) {continue;}
+    const double px = r * std::cos(a);
+    const double py = r * std::sin(a);
+    double bx = 0.0;
+    double by = 0.0;
+    if (use_3d_tf) {
+      const Eigen::Vector3d p_base = R_bl * Eigen::Vector3d(px, py, 0.0) + t_bl;
+      bx = p_base.x();
+      by = p_base.y();
+    } else {
+      bx = lx + lc * px - ls * py;
+      by = ly + ls * px + lc * py;
+    }
+    if (beam_dt > 0.0) {
+      const double dt_i = static_cast<double>(i) * beam_dt;
+      const Vec2 deskewed = deskew_point(Vec2(bx, by), dt_i, vx, vy, wz);
+      out_scan.points.emplace_back(deskewed.x(), deskewed.y());
+      if (populate_origins) {
+        out_scan.origins.push_back(deskew_point(origin_b, dt_i, vx, vy, wz));
+      }
+    } else {
+      out_scan.points.emplace_back(bx, by);
+      if (populate_origins) {
+        out_scan.origins.push_back(origin_b);
+      }
+    }
+  }
+  if (filter_cfg.active()) {
+    out_scan = filter_scan(out_scan, filter_cfg);
+  }
+  return !out_scan.points.empty();
+}
+
+void LocalizerNode::onSecondaryScan(
+  std::size_t idx, const sensor_msgs::msg::LaserScan::SharedPtr m)
+{
+  if (!active_.load() || !m) {return;}
+  Scan parsed;
+  rclcpp::Time stamp(0, 0, get_clock()->get_clock_type());
+  if (!parseLaserScan(*m, true, parsed, stamp)) {return;}
+  const double stamp_s =
+    stamp.nanoseconds() > 0 ? stamp.seconds() : now().seconds();
+  std::lock_guard<std::mutex> slk(sensor_mtx_);
+  if (idx < secondary_scans_.size()) {
+    secondary_scans_[idx].scan = std::move(parsed);
+    secondary_scans_[idx].stamp_s = stamp_s;
+    secondary_scans_[idx].valid = true;
+  }
+}
+
 void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
 {
   if (!active_.load() || !m) {return;}
@@ -1104,6 +1276,22 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
 
   if (filter_cfg.active()) {
     scan = filter_scan(scan, filter_cfg);
+  }
+  if (scan_topics_.size() >= 2u) {
+    const Vec2 primary_origin = use_3d_tf ? Vec2(t_bl.x(), t_bl.y()) : Vec2(lx, ly);
+    scan.origins.assign(scan.points.size(), primary_origin);
+    const double primary_s =
+      scan_stamp.nanoseconds() > 0 ? scan_stamp.seconds() : now().seconds();
+    std::lock_guard<std::mutex> slk(sensor_mtx_);
+    for (const auto & sec : secondary_scans_) {
+      if (!sec.valid || sec.scan.points.empty()) {continue;}
+      if (std::abs(primary_s - sec.stamp_s) <= multi_scan_sync_window_s_) {
+        scan.points.insert(
+          scan.points.end(), sec.scan.points.begin(), sec.scan.points.end());
+        scan.origins.insert(
+          scan.origins.end(), sec.scan.origins.begin(), sec.scan.origins.end());
+      }
+    }
   }
   if (static_cast<int>(scan.points.size()) < min_pts) {
     RCLCPP_WARN_THROTTLE(

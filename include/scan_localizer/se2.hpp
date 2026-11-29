@@ -73,7 +73,10 @@ using Vec2 = Eigen::Vector2d;
 // ---------- 扫描 ----------
 struct Scan
 {
-  std::vector<Vec2> points;    // 传感器系直角坐标点
+  std::vector<Vec2> points;
+  // 可选逐束传感器原点（base_link 系）：空表示单雷达默认原点 (0,0)，零额外开销；
+  // 多雷达场景下与 points 等长，供 beam_physics 按真实雷达位置做射线追踪防穿墙误拒。
+  std::vector<Vec2> origins;    // 传感器系直角坐标点
 };
 
 // 传感器系点云 → 世界系（缓冲复用重载，避免热循环重复分配）
@@ -142,8 +145,15 @@ inline Scan deskew_scan(
   }
   Scan out;
   out.points.reserve(raw.points.size());
+  const bool has_origins = (raw.origins.size() == raw.points.size());
+  if (has_origins) {
+    out.origins.reserve(raw.origins.size());
+  }
   for (std::size_t i = 0; i < raw.points.size(); ++i) {
     out.points.push_back(deskew_point(raw.points[i], rel_times_s[i], vx, vy, wz));
+    if (has_origins) {
+      out.origins.push_back(deskew_point(raw.origins[i], rel_times_s[i], vx, vy, wz));
+    }
   }
   return out;
 }
