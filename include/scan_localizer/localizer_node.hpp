@@ -58,6 +58,12 @@
 #include <std_srvs/srv/empty.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 #include <std_srvs/srv/trigger.hpp>
+#ifdef SLOC_HAS_BOND
+#include <bondcpp/bond.hpp>
+#endif
+#ifdef SLOC_HAS_NAV2_MSGS
+#include <nav2_msgs/srv/load_map.hpp>
+#endif
 #include <tf2_ros/buffer.hpp>
 #include <tf2_ros/transform_broadcaster.hpp>
 #include <tf2_ros/transform_listener.hpp>
@@ -107,6 +113,8 @@ private:
     std::size_t blackbox_dumps{0};
     std::string map_hash;
     std::string active_zones;
+    bool last_map_load_ok{true};
+    std::string last_map_load_error;
   };
 
   // 工具方法
@@ -187,6 +195,8 @@ private:
   std::string global_relocalize_service_{"localizer/global_relocalize"};
   std::string set_fine_mode_service_{"localizer/set_fine_mode"};
   std::string nomotion_update_service_{"localizer/nomotion_update"};
+  std::string load_map_service_{"localizer/load_map"};
+  bool enable_bond_{false};
 
   std::string base_frame_{"base_link"};
   std::string odom_frame_{"odom"};
@@ -231,6 +241,8 @@ private:
   CoreConfig fine_cfg_{};
   bool fine_on_{false};
   bool map_received_{false};
+  bool last_map_load_ok_{true};
+  std::string last_map_load_error_;
   int stable_tracking_count_{0};
 
   // 辅助函数与状态
@@ -303,6 +315,12 @@ private:
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr global_srv_;
   rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr fine_srv_;
   rclcpp::Service<std_srvs::srv::Empty>::SharedPtr nomotion_srv_;
+#ifdef SLOC_HAS_NAV2_MSGS
+  rclcpp::Service<nav2_msgs::srv::LoadMap>::SharedPtr load_map_srv_;
+#endif
+#ifdef SLOC_HAS_BOND
+  std::unique_ptr<bond::Bond> bond_;
+#endif
 };
 
 }  // namespace sloc

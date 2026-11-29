@@ -179,6 +179,15 @@ void LocalizerNode::resetResources()
   global_srv_.reset();
   fine_srv_.reset();
   nomotion_srv_.reset();
+#ifdef SLOC_HAS_NAV2_MSGS
+  load_map_srv_.reset();
+#endif
+#ifdef SLOC_HAS_BOND
+  if (bond_) {
+    bond_->breakBond();
+    bond_.reset();
+  }
+#endif
 
   pose_pub_.reset();
   status_pub_.reset();
@@ -199,6 +208,8 @@ void LocalizerNode::resetResources()
     grid_.reset();
     matcher_.reset();
     map_received_ = false;
+    last_map_load_ok_ = true;
+    last_map_load_error_.clear();
     fine_on_ = false;
     stable_tracking_count_ = 0;
     global_retry_gate_.reset();
@@ -285,6 +296,8 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
     active_zones_str_.clear();
     fine_on_ = false;
     map_received_ = false;
+    last_map_load_ok_ = true;
+    last_map_load_error_.clear();
     stable_tracking_count_ = 0;
     global_retry_gate_.reset();
     first_odom_fed_ = false;
@@ -396,6 +409,24 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
     },
     rclcpp::ServicesQoS(), work_cb_group_);
 
+#ifdef SLOC_HAS_NAV2_MSGS
+  load_map_srv_ = create_service<nav2_msgs::srv::LoadMap>(
+    load_map_service_,
+    [this](
+      const nav2_msgs::srv::LoadMap::Request::SharedPtr req,
+      nav2_msgs::srv::LoadMap::Response::SharedPtr res) {
+      if (!req || req->map_url.empty()) {
+        res->result = nav2_msgs::srv::LoadMap::Response::RESULT_INVALID_MAP_DATA;
+        return;
+      }
+      const bool ok = loadMapFromYaml(req->map_url);
+      res->result = ok ?
+        nav2_msgs::srv::LoadMap::Response::RESULT_SUCCESS :
+        nav2_msgs::srv::LoadMap::Response::RESULT_INVALID_MAP_DATA;
+    },
+    rclcpp::ServicesQoS(), work_cb_group_);
+#endif
+
   // TF 保活定时器
   if (tf_publish_rate_ > 0.0) {
     const auto period = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -439,6 +470,15 @@ LocalizerNode::CallbackReturn LocalizerNode::on_activate(
   if (status_pub_) {status_pub_->on_activate();}
   if (hypotheses_pub_) {hypotheses_pub_->on_activate();}
   active_.store(true);
+#ifdef SLOC_HAS_BOND
+  if (enable_bond_) {
+    bond_ = std::make_unique<bond::Bond>(
+      "bond", get_name(), shared_from_this());
+    bond_->setHeartbeatPeriod(0.10);
+    bond_->setHeartbeatTimeout(4.0);
+    bond_->start();
+  }
+#endif
   RCLCPP_INFO(get_logger(), "activated");
   return CallbackReturn::SUCCESS;
 }
@@ -447,6 +487,12 @@ LocalizerNode::CallbackReturn LocalizerNode::on_deactivate(
   const rclcpp_lifecycle::State &)
 {
   active_.store(false);
+#ifdef SLOC_HAS_BOND
+  if (bond_) {
+    bond_->breakBond();
+    bond_.reset();
+  }
+#endif
   if (pose_pub_) {pose_pub_->on_deactivate();}
   if (status_pub_) {status_pub_->on_deactivate();}
   if (hypotheses_pub_) {hypotheses_pub_->on_deactivate();}
@@ -593,6 +639,8 @@ bool LocalizerNode::applyMap(
       blackbox_->set_active_zones("");
     }
     map_received_ = true;
+    last_map_load_ok_ = true;
+    last_map_load_error_.clear();
 
     if (first && !pose_persist_path_.empty() &&
       core_->state() == LocState::UNINIT)
@@ -627,6 +675,11 @@ bool LocalizerNode::loadMapFromYaml(const std::string & yaml_path)
   auto grid = std::make_shared<OccupancyGrid>();
   std::string err;
   if (!load_map_yaml(yaml_path, *grid, err)) {
+    {
+      std::lock_guard<std::mutex> lk(state_mtx_);
+      last_map_load_ok_ = false;
+      last_map_load_error_ = err;
+    }
     RCLCPP_ERROR(
       get_logger(), "load_map_yaml(%s): %s", yaml_path.c_str(), err.c_str());
     return false;
@@ -1489,6 +1542,8 @@ LocalizerNode::OutputSnapshot LocalizerNode::buildSnapshotLocked(
   snap.odom_stale = odom_stale;
   snap.tf_broadcast = tf_broadcast_;
   snap.transform_tolerance = transform_tolerance_;
+  snap.last_map_load_ok = last_map_load_ok_;
+  snap.last_map_load_error = last_map_load_error_;
   snap.map_frame = map_frame_;
   snap.odom_frame = odom_frame_;
   snap.base_frame = base_frame_;
@@ -1664,6 +1719,14 @@ void LocalizerNode::publishOutputs(
     kv.key = "active_zones";
     kv.value = snap.active_zones;
     st.values.push_back(kv);
+    kv.key = "last_map_load_ok";
+    kv.value = snap.last_map_load_ok ? "1" : "0";
+    st.values.push_back(kv);
+    if (!snap.last_map_load_error.empty()) {
+      kv.key = "last_map_load_error";
+      kv.value = snap.last_map_load_error;
+      st.values.push_back(kv);
+    }
     da.status.push_back(st);
     status_pub_->publish(da);
   }

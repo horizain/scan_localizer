@@ -89,6 +89,9 @@ void LocalizerNode::declareParameters()
     "set_fine_mode_service", set_fine_mode_service_);
   declare_parameter<std::string>(
     "nomotion_update_service", nomotion_update_service_);
+  declare_parameter<std::string>(
+    "load_map_service", load_map_service_);
+  declare_parameter<bool>("enable_bond", enable_bond_);
 
   // 坐标系
   declare_parameter<std::string>("base_frame", base_frame_);
@@ -202,6 +205,9 @@ bool LocalizerNode::readAndValidateParameters()
     get_parameter("set_fine_mode_service").as_string();
   const std::string nomotion_srv =
     get_parameter("nomotion_update_service").as_string();
+  const std::string load_map_srv =
+    get_parameter("load_map_service").as_string();
+  const bool enable_bond = get_parameter("enable_bond").as_bool();
 
   const std::string base_frame = get_parameter("base_frame").as_string();
   const std::string odom_frame = get_parameter("odom_frame").as_string();
@@ -367,6 +373,8 @@ bool LocalizerNode::readAndValidateParameters()
   global_relocalize_service_ = global_srv;
   set_fine_mode_service_ = fine_srv;
   nomotion_update_service_ = nomotion_srv;
+  load_map_service_ = load_map_srv;
+  enable_bond_ = enable_bond;
 
   base_frame_ = base_frame;
   odom_frame_ = odom_frame;

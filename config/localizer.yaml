@@ -3,7 +3,8 @@
 /**:
   ros__parameters:
     # --- 生命周期 ---
-    autostart: false                  # 生产由 Nav2 lifecycle_manager 驱动；演示/单机可在 launch 覆写 true
+    autostart: false
+    enable_bond: false               # 需编译期检测到 bondcpp，对齐 Nav2 lifecycle_manager                  # 生产由 Nav2 lifecycle_manager 驱动；演示/单机可在 launch 覆写 true
 
     # --- 话题与服务名（相对名，自动适配命名空间隔离） ---
     map_topic: "map"
@@ -19,6 +20,7 @@
     global_relocalize_service: "localizer/global_relocalize"
     set_fine_mode_service: "localizer/set_fine_mode"
     nomotion_update_service: "localizer/nomotion_update"
+    load_map_service: "localizer/load_map"  # 需编译期检测到 nav2_msgs
 
     # --- 坐标系 ---
     map_frame: "map"
