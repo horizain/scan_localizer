@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -426,6 +427,49 @@ TEST(MapIoTest, RejectsHugeCorruptPgmDimensionsWithoutOom)
   std::string err;
   EXPECT_FALSE(sloc::load_map_yaml(yaml.string(), grid, err));
   EXPECT_NE(err.find("safety limit"), std::string::npos);
+  fs::remove_all(dir, ec);
+}
+
+TEST(MapIoTest, DeterministicFuzzYamlAndPgmNeverCrashOrOom)
+{
+  const fs::path dir = fs::temp_directory_path() / "sloc_map_io_fuzz_test";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir, ec);
+
+  const fs::path pgm = dir / "fuzz.pgm";
+  const fs::path yaml = dir / "fuzz.yaml";
+  std::mt19937 rng(20261129u);
+  for (int iter = 0; iter < 60; ++iter) {
+    {
+      std::ofstream f(pgm, std::ios::binary | std::ios::trunc);
+      const int mode = iter % 4;
+      if (mode == 0) {
+        f << "P5\n" << (static_cast<int>(rng() % 30000) - 50) << " "
+          << (static_cast<int>(rng() % 30000) - 50) << "\n"
+          << (static_cast<int>(rng() % 400) - 10) << "\n";
+      } else if (mode == 1) {
+        f << "P2\n4 4\n255\n0 255 -1 999 abc\n";
+      } else {
+        const std::size_t len = rng() % 96u;
+        for (std::size_t k = 0; k < len; ++k) {
+          f.put(static_cast<char>(rng() & 0xFFu));
+        }
+      }
+    }
+    {
+      std::ofstream f(yaml, std::ios::trunc);
+      if (iter % 3 == 0) {
+        f << "image: fuzz.pgm\nresolution: 0.05\norigin: [0, 0, 0]\n";
+      } else {
+        f << "image: fuzz.pgm\nresolution: " << (iter % 2 == 0 ? "nan" : "-0.1")
+          << "\norigin: [bad, 0]\nnegate: maybe\n";
+      }
+    }
+    sloc::OccupancyGrid grid;
+    std::string err;
+    (void)sloc::load_map_yaml(yaml.string(), grid, err);
+  }
   fs::remove_all(dir, ec);
 }
 

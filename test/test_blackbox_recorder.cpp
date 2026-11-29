@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -391,6 +392,54 @@ TEST(BlackboxRecorderTest, RejectsInvalidEnumAndNonFiniteTimestampWithLogHook)
   EXPECT_GE(warn_hits, 1);
 
   sloc::set_log_callback(nullptr);
+}
+
+TEST(BlackboxRecorderTest, DeterministicFuzzMutationsNeverCrashOrLeak)
+{
+  ScopedTempDir tmp("fuzz_slocbb");
+  const fs::path base_path = tmp.path / "seed.slocbb";
+  sloc::BlackboxBundle seed;
+  seed.trigger_stamp_s = 42.5;
+  seed.reason = sloc::BlackboxTrigger::kRejectStreak;
+  sloc::PackedOdomRecord od;
+  od.stamp_s = 42.4;
+  od.odom_pose = sloc::Pose2(1.0, 2.0, 0.3);
+  seed.odoms.push_back(od);
+  sloc::PackedScanRecord sc;
+  sc.stamp_s = 42.5;
+  sc.state = sloc::LocState::TRACKING;
+  sc.num_points = 4;
+  seed.scans.push_back(sc);
+  ASSERT_TRUE(sloc::save_blackbox_bundle(base_path.string(), seed));
+
+  std::ifstream ifs(base_path, std::ios::binary);
+  const std::string raw(
+    (std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  ASSERT_FALSE(raw.empty());
+
+  std::mt19937 rng(20261129u);
+  const fs::path mut_path = tmp.path / "mut.slocbb";
+  for (int iter = 0; iter < 80; ++iter) {
+    std::string buf = raw;
+    const int mode = iter % 3;
+    if (mode == 0 && buf.size() > 1) {
+      buf.resize(rng() % buf.size());
+    } else if (mode == 1) {
+      const std::size_t n_flips = 1u + (rng() % 6u);
+      for (std::size_t f = 0; f < n_flips; ++f) {
+        buf[rng() % buf.size()] ^= static_cast<char>(1u << (rng() % 8u));
+      }
+    } else {
+      buf.resize(rng() % 64u);
+      for (char & ch : buf) {ch = static_cast<char>(rng() & 0xFFu);}
+    }
+    {
+      std::ofstream ofs(mut_path, std::ios::binary | std::ios::trunc);
+      ofs.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+    }
+    sloc::BlackboxBundle out;
+    (void)sloc::load_blackbox_bundle(mut_path.string(), out);
+  }
 }
 
 }  // namespace

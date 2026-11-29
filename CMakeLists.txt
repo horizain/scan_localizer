@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(scan_localizer)
+project(scan_localizer VERSION 1.0.0)
 
 if(NOT CMAKE_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD 20)
@@ -152,9 +152,31 @@ if(SLOC_BUILD_ROS)
     DESTINATION share/${PROJECT_NAME}
   )
 else()
+  include(CMakePackageConfigHelpers)
   install(TARGETS scan_localizer_core
+    EXPORT scan_localizerTargets
     ARCHIVE DESTINATION lib
     LIBRARY DESTINATION lib
+  )
+  install(EXPORT scan_localizerTargets
+    FILE scan_localizerTargets.cmake
+    NAMESPACE scan_localizer::
+    DESTINATION lib/cmake/${PROJECT_NAME}
+  )
+  configure_package_config_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/scan_localizerConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/scan_localizerConfig.cmake
+    INSTALL_DESTINATION lib/cmake/${PROJECT_NAME}
+  )
+  write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/scan_localizerConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+  )
+  install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/scan_localizerConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/scan_localizerConfigVersion.cmake
+    DESTINATION lib/cmake/${PROJECT_NAME}
   )
   install(PROGRAMS tools/inspect_blackbox.py
     DESTINATION bin
