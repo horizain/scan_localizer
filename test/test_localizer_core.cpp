@@ -1750,3 +1750,118 @@ TEST(LocalizerCoreTest, EmbeddedVersionStringAndBannerAreWellFormed)
     EXPECT_TRUE(std::string(sloc::dirty_hash_string()).empty());
   }
 }
+
+TEST(LocalizerCoreTest, DegradedRecoveryHysteresisAndSpdCovarianceClamp)
+{
+  const auto & wf = shared_warehouse();
+  auto sm = std::make_shared<ScriptedMatcher>();
+
+  sloc::CoreConfig cfg;
+  cfg.degraded_after = 2;
+  cfg.lost_after = 30;
+  cfg.recover_confirm_frames = 3;
+  cfg.max_pred_trans_var = 0.50;
+  cfg.max_pred_rot_var = 0.25;
+  cfg.odom_trans_var_per_m = 0.20;
+  cfg.odom_rot_var_per_rad = 0.15;
+  cfg.anomaly_window = 0;
+  sloc::LocalizerCore core(cfg);
+  core.set_map(wf.field);
+  core.set_matcher(sm);
+
+  sloc::Pose2 odom(0.0, 0.0, 0.0);
+  const sloc::Pose2 p0(5.0, 5.0, 0.0);
+  core.on_odom(odom);
+  core.set_initial_pose(p0);
+  const sloc::Scan dummy = make_dummy_scan();
+
+  // Drive into DEGRADED with large odom steps so covariance hits upper SPD clamp
+  sm->next_result.valid = false;
+  for (int i = 1; i <= 10; ++i) {
+    odom = odom * sloc::Pose2(0.5, 0.0, 0.3);
+    core.on_odom(odom);
+    const auto out = core.on_scan(dummy);
+    EXPECT_FALSE(out.accepted);
+    EXPECT_LE(out.covariance(0, 0), cfg.max_pred_trans_var + 1e-9);
+    EXPECT_LE(out.covariance(1, 1), cfg.max_pred_trans_var + 1e-9);
+    EXPECT_LE(out.covariance(2, 2), cfg.max_pred_rot_var + 1e-9);
+    Eigen::SelfAdjointEigenSolver<sloc::Cov3> es(out.covariance);
+    EXPECT_EQ(es.info(), Eigen::Success);
+    EXPECT_GT(es.eigenvalues().minCoeff(), 0.0);
+  }
+  EXPECT_EQ(core.state(), sloc::LocState::DEGRADED);
+
+  // Recovery requires 3 consecutive accepted frames; pose updates immediately on frame 1
+  sm->next_result.valid = true;
+  sm->next_result.score = 0.92;
+  sm->next_result.inlier_ratio = 0.92;
+  sm->next_result.covariance = sloc::Cov3::Identity() * 1e-3;
+
+  sm->next_result.pose = core.pose();
+  auto out1 = core.on_scan(dummy);
+  EXPECT_TRUE(out1.accepted);
+  EXPECT_EQ(out1.state, sloc::LocState::DEGRADED);
+
+  sm->next_result.pose = core.pose();
+  auto out2 = core.on_scan(dummy);
+  EXPECT_TRUE(out2.accepted);
+  EXPECT_EQ(out2.state, sloc::LocState::DEGRADED);
+
+  sm->next_result.pose = core.pose();
+  auto out3 = core.on_scan(dummy);
+  EXPECT_TRUE(out3.accepted);
+  EXPECT_EQ(out3.state, sloc::LocState::TRACKING);
+}
+
+TEST(LocalizerCoreTest, GlobalTimeoutEscalatesToLostAndPreservesGyroBias)
+{
+  const auto & wf = shared_warehouse();
+  auto sm = std::make_shared<ScriptedMatcher>();
+
+  sloc::CoreConfig cfg;
+  cfg.use_imu_yaw = true;
+  cfg.gyro_bias_init_var = 0.05;
+  cfg.gyro_bias_rw_var_per_s = 1e-6;
+  cfg.global_timeout_scans = 3;
+  cfg.anomaly_window = 0;
+  sloc::LocalizerCore core(cfg);
+  core.set_map(wf.field);
+  core.set_matcher(sm);
+
+  const sloc::Pose2 p0(5.0, 5.0, 0.0);
+  core.on_odom(sloc::Pose2(0.0, 0.0, 0.0));
+  core.set_initial_pose(p0);
+  const sloc::Scan dummy = make_dummy_scan();
+
+  // Converge non-zero gyro bias during normal tracking
+  sm->next_result.valid = true;
+  sm->next_result.pose = p0;
+  sm->next_result.score = 0.95;
+  sm->next_result.inlier_ratio = 0.95;
+  sm->next_result.covariance = sloc::Cov3::Identity() * 1e-4;
+  for (int i = 0; i < 15; ++i) {
+    core.on_imu_gyro(0.04, 0.1);
+    ASSERT_TRUE(core.on_scan(dummy).accepted);
+  }
+  const double learned_bias = core.gyro_bias();
+  ASSERT_GT(learned_bias, 0.02);
+
+  // Enter GLOBAL with failing global_fn -> escalates to LOST on 3rd unrecovered scan
+  ASSERT_TRUE(core.request_global(true));
+  core.set_global_fn([](const sloc::Scan &, sloc::Pose2 &, double &) {return false;});
+  EXPECT_EQ(core.on_scan(dummy).state, sloc::LocState::GLOBAL);
+  EXPECT_EQ(core.on_scan(dummy).state, sloc::LocState::GLOBAL);
+  EXPECT_EQ(core.on_scan(dummy).state, sloc::LocState::LOST);
+  EXPECT_FALSE(core.is_manual_global());
+
+  // Subsequent global recovery from LOST must preserve learned gyro_bias
+  core.set_global_fn([&](const sloc::Scan &, sloc::Pose2 & out_p, double & sc) {
+      out_p = p0;
+      sc = 0.90;
+      return true;
+    });
+  const auto rec_out = core.on_scan(dummy);
+  EXPECT_TRUE(rec_out.accepted);
+  EXPECT_EQ(rec_out.state, sloc::LocState::TRACKING);
+  EXPECT_NEAR(core.gyro_bias(), learned_bias, 1e-9);
+}

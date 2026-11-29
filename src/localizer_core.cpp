@@ -124,6 +124,7 @@ bool LocalizerCore::request_global(bool manual)
   state_ = LocState::GLOBAL;
   manual_global_ = manual;
   reject_streak_ = 0;
+  global_fail_streak_ = 0;
   stable_tracking_streak_ = 0;
   anomaly_window_.clear();
   return true;
@@ -746,9 +747,14 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
       P4_ = 0.5 * (P4_ + P4_.transpose());
 
       reject_streak_ = 0;
-      state_ = LocState::TRACKING;
+      global_fail_streak_ = 0;
       ++stable_tracking_streak_;
-      if (!hypotheses_.empty() &&
+      if (state_ != LocState::DEGRADED ||
+        stable_tracking_streak_ >= std::max(1, cfg_.recover_confirm_frames))
+      {
+        state_ = LocState::TRACKING;
+      }
+      if (state_ == LocState::TRACKING && !hypotheses_.empty() &&
         stable_tracking_streak_ >= std::max(1, cfg_.hyp_confirm_frames))
       {
         clear_hypotheses();
@@ -766,6 +772,23 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   // ---------- 拒绝分支：纯预测外推 + 状态降级 + 多假设/绑架检测 ----------
   last_pose_ = pred;
   P4_ = P4_pred;
+  {
+    const double cap_t = (cfg_.max_pred_trans_var > 0.0 &&
+      cfg_.max_pred_trans_var >= cfg_.min_pred_trans_var) ? cfg_.max_pred_trans_var : 0.0;
+    const double cap_r = (cfg_.max_pred_rot_var > 0.0 &&
+      cfg_.max_pred_rot_var >= cfg_.min_pred_rot_var) ? cfg_.max_pred_rot_var : 0.0;
+    const bool need_x = cap_t > 0.0 && P4_(0, 0) > cap_t;
+    const bool need_y = cap_t > 0.0 && P4_(1, 1) > cap_t;
+    const bool need_th = cap_r > 0.0 && P4_(2, 2) > cap_r;
+    if (need_x || need_y || need_th) {
+      Eigen::Vector4d d(1.0, 1.0, 1.0, 1.0);
+      if (need_x) {d(0) = std::sqrt(cap_t / P4_(0, 0));}
+      if (need_y) {d(1) = std::sqrt(cap_t / P4_(1, 1));}
+      if (need_th) {d(2) = std::sqrt(cap_r / P4_(2, 2));}
+      P4_ = d.asDiagonal() * P4_ * d.asDiagonal();
+      P4_ = 0.5 * (P4_ + P4_.transpose());
+    }
+  }
   // 局部吸引盆秩 1 经验贝叶斯松弛：仅当高分匹配落在本地跟踪窗邻域内却因短时滞后触发马氏拒绝时，
   // 严格沿当前新息方向叠加有界秩 1 协方差；远距离对称假峰绝不触发任何协方差膨胀（替代旧 P*=2.5）
   if (mr_finite && gate_wall && gate_inlier && gate_score && gate_cov && !gate_mahal) {
@@ -807,6 +830,7 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
     state_ = LocState::GLOBAL;
     manual_global_ = false;
     reject_streak_ = 0;
+    global_fail_streak_ = 0;
     anomaly_window_.clear();
   }
 

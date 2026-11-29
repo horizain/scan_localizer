@@ -151,6 +151,10 @@ void LocalizerNode::declareParameters()
   declare_parameter<double>("max_cov_eig", core_cfg_.max_cov_eig);
   declare_parameter<int>("degraded_after", core_cfg_.degraded_after);
   declare_parameter<int>("lost_after", core_cfg_.lost_after);
+  declare_parameter<int>("recover_confirm_frames", core_cfg_.recover_confirm_frames);
+  declare_parameter<int>("global_timeout_scans", core_cfg_.global_timeout_scans);
+  declare_parameter<double>("max_pred_trans_var", core_cfg_.max_pred_trans_var);
+  declare_parameter<double>("max_pred_rot_var", core_cfg_.max_pred_rot_var);
 
   // 预测噪声与 IMU 融合
   declare_parameter<bool>("use_imu", core_cfg_.use_imu_yaw);
@@ -270,6 +274,12 @@ bool LocalizerNode::readAndValidateParameters()
   cfg.degraded_after =
     static_cast<int>(get_parameter("degraded_after").as_int());
   cfg.lost_after = static_cast<int>(get_parameter("lost_after").as_int());
+  cfg.recover_confirm_frames = static_cast<int>(
+    get_parameter("recover_confirm_frames").as_int());
+  cfg.global_timeout_scans = static_cast<int>(
+    get_parameter("global_timeout_scans").as_int());
+  cfg.max_pred_trans_var = get_parameter("max_pred_trans_var").as_double();
+  cfg.max_pred_rot_var = get_parameter("max_pred_rot_var").as_double();
   cfg.use_imu_yaw = get_parameter("use_imu").as_bool();
   cfg.odom_trans_var_per_m =
     get_parameter("odom_trans_var_per_m").as_double();
@@ -318,6 +328,12 @@ bool LocalizerNode::readAndValidateParameters()
     !isFinitePositive(cfg.mahal_gate) ||
     !isFinitePositive(cfg.max_cov_eig) ||
     cfg.degraded_after < 1 || cfg.lost_after < cfg.degraded_after ||
+    cfg.recover_confirm_frames < 1 ||
+    cfg.global_timeout_scans < 0 ||
+    !isFiniteNonNegative(cfg.max_pred_trans_var) ||
+    !isFiniteNonNegative(cfg.max_pred_rot_var) ||
+    (cfg.max_pred_trans_var > 0.0 && cfg.max_pred_trans_var < cfg.min_pred_trans_var) ||
+    (cfg.max_pred_rot_var > 0.0 && cfg.max_pred_rot_var < cfg.min_pred_rot_var) ||
     !isFinitePositive(cfg.odom_trans_var_per_m) ||
     !isFinitePositive(cfg.odom_rot_var_per_rad) ||
     !isFinitePositive(cfg.odom_rot_var_per_m) ||
@@ -485,6 +501,34 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
         return reject("lost_after must be >= 1");
       }
       next_cfg.lost_after = v;
+      core_changed = true;
+    } else if (name == "recover_confirm_frames") {
+      const int v = static_cast<int>(p.as_int());
+      if (v < 1) {
+        return reject("recover_confirm_frames must be >= 1");
+      }
+      next_cfg.recover_confirm_frames = v;
+      core_changed = true;
+    } else if (name == "global_timeout_scans") {
+      const int v = static_cast<int>(p.as_int());
+      if (v < 0) {
+        return reject("global_timeout_scans must be >= 0");
+      }
+      next_cfg.global_timeout_scans = v;
+      core_changed = true;
+    } else if (name == "max_pred_trans_var") {
+      const double v = p.as_double();
+      if (!isFiniteNonNegative(v)) {
+        return reject("max_pred_trans_var must be >= 0");
+      }
+      next_cfg.max_pred_trans_var = v;
+      core_changed = true;
+    } else if (name == "max_pred_rot_var") {
+      const double v = p.as_double();
+      if (!isFiniteNonNegative(v)) {
+        return reject("max_pred_rot_var must be >= 0");
+      }
+      next_cfg.max_pred_rot_var = v;
       core_changed = true;
     } else if (name == "odom_trans_var_per_m") {
       const double v = p.as_double();
@@ -737,6 +781,16 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
 
   if (next_cfg.lost_after < next_cfg.degraded_after) {
     return reject("lost_after must be >= degraded_after");
+  }
+  if (next_cfg.max_pred_trans_var > 0.0 &&
+    next_cfg.max_pred_trans_var < next_cfg.min_pred_trans_var)
+  {
+    return reject("max_pred_trans_var must be >= min_pred_trans_var");
+  }
+  if (next_cfg.max_pred_rot_var > 0.0 &&
+    next_cfg.max_pred_rot_var < next_cfg.min_pred_rot_var)
+  {
+    return reject("max_pred_rot_var must be >= min_pred_rot_var");
   }
 
   if (matcher_changed && grid_) {

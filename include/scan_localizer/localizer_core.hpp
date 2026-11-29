@@ -60,6 +60,8 @@ struct CoreConfig
   // 预测协方差下限 + 高置信度 kMahal 软门控 + 里程计跳变防护
   double min_pred_trans_var{2.25e-4};    // 预测平移方差下限 (0.015 m)²，防静止坍缩
   double min_pred_rot_var{2.25e-4};      // 预测航向方差下限 (0.015 rad)²
+  double max_pred_trans_var{4.0};        // 连续拒帧外推平移方差上界 (m²)，<=0 关闭
+  double max_pred_rot_var{1.0};          // 连续拒帧外推航向方差上界 (rad²)，<=0 关闭
   double mahal_soft_min_score{0.85};     // 仅触发 kMahal 时允许软化门控的最低几何得分
   double mahal_soft_min_inlier{0.80};    // 仅触发 kMahal 时允许软化门控的最低内点率
   double mahal_soft_max_cond{25.0};      // 仅非退化匹配（λ_max/λ_min <= 上限）才允许软化
@@ -79,6 +81,8 @@ struct CoreConfig
   // 状态机
   int degraded_after{5};           // 连续拒绝 N 帧进 DEGRADED
   int lost_after{60};              // 累计连续拒绝达到 N 帧进 LOST（应 >= degraded_after）
+  int recover_confirm_frames{1};   // DEGRADED 恢复至 TRACKING 需连续通过帧数（量产建议 2~3）
+  int global_timeout_scans{0};     // GLOBAL 无活跃竞争假设且持续未恢复升级 LOST 帧数（<=0 关闭）
   // 修正平滑 / 可选步长限幅
   double slew_alpha{0.7};          // 保留兼容字段（已由各向异性 EKF 取代）
   double max_update_trans{0.0};    // 可选单帧最大平移修正 (m)，<=0 不限幅
@@ -243,6 +247,7 @@ private:
   bool imu_consumed_{true};    // true=上一帧已消费，新帧需重新积累
   int reject_streak_{0};
   int stable_tracking_streak_{0};
+  int global_fail_streak_{0};
   bool first_fix_{false};
   bool manual_global_{false};
 

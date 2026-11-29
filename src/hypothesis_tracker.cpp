@@ -456,6 +456,7 @@ bool LocalizerCore::try_promote_hypotheses(
   state_ = LocState::TRACKING;
   manual_global_ = false;
   reject_streak_ = 0;
+  global_fail_streak_ = 0;
   stable_tracking_streak_ = 0;
   first_fix_ = true;
   clear_hypotheses();
@@ -701,6 +702,7 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
                 local_mr.pose.x, local_mr.pose.y, wrap_angle(local_mr.pose.theta));
               state_ = LocState::TRACKING;
               reject_streak_ = 0;
+              global_fail_streak_ = 0;
               stable_tracking_streak_ = 0;
               anomaly_window_.clear();
               std::vector<Pose2> far_hyps;
@@ -759,6 +761,7 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
             odom_at_last_scan_ = last_odom_;
           }
           state_ = LocState::GLOBAL;
+          global_fail_streak_ = 0;
           out.pose = last_pose_;
           out.covariance = last_cov();
           out.state = state_;
@@ -770,10 +773,12 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
         }
 
         last_pose_ = best.pose;
+        const double prev_bvar = std::isfinite(P4_(3, 3)) ? P4_(3, 3) : 0.0;
         P4_ = Cov4::Zero();
         P4_.topLeftCorner<3, 3>() = best.has_cov ? best.cov : (Cov3::Identity() * 0.04);
-        P4_(3, 3) = std::max(1e-9, cfg_.gyro_bias_init_var);
-        gyro_bias_ = 0.0;
+        P4_(3, 3) = std::max(std::max(1e-9, cfg_.gyro_bias_init_var), prev_bvar);
+        const double max_b = std::max(0.0, cfg_.max_gyro_bias);
+        gyro_bias_ = std::isfinite(gyro_bias_) ? std::clamp(gyro_bias_, -max_b, max_b) : 0.0;
         if (has_odom_) {
           odom_at_last_scan_ = last_odom_;
         }
@@ -785,6 +790,7 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
         state_ = LocState::TRACKING;
         manual_global_ = false;
         reject_streak_ = 0;
+        global_fail_streak_ = 0;
         stable_tracking_streak_ = 0;
         first_fix_ = true;
         clear_hypotheses();
@@ -812,6 +818,15 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
         return true;
       }
     }
+    if (!out.accepted && state_ == LocState::GLOBAL && cfg_.global_timeout_scans > 0) {
+      ++global_fail_streak_;
+      if (global_fail_streak_ >= cfg_.global_timeout_scans) {
+        state_ = LocState::LOST;
+        manual_global_ = false;
+        global_fail_streak_ = 0;
+        out.state = state_;
+      }
+    }
     return true;
   }
 
@@ -835,6 +850,7 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
               local_mr.pose.x, local_mr.pose.y, wrap_angle(local_mr.pose.theta));
             state_ = LocState::TRACKING;
             reject_streak_ = 0;
+            global_fail_streak_ = 0;
             stable_tracking_streak_ = 0;
             anomaly_window_.clear();
             add_hypotheses({g});
@@ -852,10 +868,12 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
       }
 
       last_pose_ = Pose2(g.x, g.y, wrap_angle(g.theta));
+      const double prev_bvar = std::isfinite(P4_(3, 3)) ? P4_(3, 3) : 0.0;
       P4_ = Cov4::Zero();
       P4_.topLeftCorner<3, 3>() = Cov3::Identity() * 0.04;
-      P4_(3, 3) = std::max(1e-9, cfg_.gyro_bias_init_var);
-      gyro_bias_ = 0.0;
+      P4_(3, 3) = std::max(std::max(1e-9, cfg_.gyro_bias_init_var), prev_bvar);
+      const double max_b = std::max(0.0, cfg_.max_gyro_bias);
+      gyro_bias_ = std::isfinite(gyro_bias_) ? std::clamp(gyro_bias_, -max_b, max_b) : 0.0;
       if (has_odom_) {
         odom_at_last_scan_ = last_odom_;
       }
@@ -867,6 +885,7 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
       state_ = LocState::TRACKING;
       manual_global_ = false;
       reject_streak_ = 0;
+      global_fail_streak_ = 0;
       stable_tracking_streak_ = 0;
       first_fix_ = true;
       clear_hypotheses();
@@ -880,6 +899,15 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
       out.inlier_ratio = compute_inlier_ratio(
         *field_, last_pose_, active_scan, cfg_.match_opt.inlier_gate);
       out.reject_streak = 0;
+    }
+  }
+  if (!out.accepted && state_ == LocState::GLOBAL && cfg_.global_timeout_scans > 0) {
+    ++global_fail_streak_;
+    if (global_fail_streak_ >= cfg_.global_timeout_scans) {
+      state_ = LocState::LOST;
+      manual_global_ = false;
+      global_fail_streak_ = 0;
+      out.state = state_;
     }
   }
   return true;

@@ -62,6 +62,10 @@
     # --- 状态机 ---
     degraded_after: 5                 # 连续拒绝 N 帧 → DEGRADED
     lost_after: 60                    # DEGRADED 累计拒绝 N 帧 → LOST（触发全局重定位）
+    recover_confirm_frames: 1         # DEGRADED 回 TRACKING 连续确认帧数（量产建议 2~3）
+    global_timeout_scans: 0           # GLOBAL 无竞争假设持续未恢复升 LOST 帧数（0 关闭）
+    max_pred_trans_var: 4.0           # 连续拒帧外推平移方差上界 (m²，0 关闭)
+    max_pred_rot_var: 1.0             # 连续拒帧外推航向方差上界 (rad²，0 关闭)
 
     # --- 里程计与 IMU 融合 ---
     use_imu: false                    # true 时用陀螺航向增量替代轮式 Δθ
