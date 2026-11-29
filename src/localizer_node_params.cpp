@@ -449,7 +449,6 @@ bool LocalizerNode::readAndValidateParameters()
   map_max_pool_levels_ = map_max_pool_levels;
   map_max_memory_mb_ = map_max_memory_mb;
   core_cfg_ = cfg;
-  fine_cfg_ = buildFineConfig(core_cfg_);
   return true;
 }
 
@@ -848,20 +847,14 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
     return reject("max_pred_rot_var must be >= min_pred_rot_var");
   }
 
-  if (matcher_changed && grid_) {
-    auto m = make_matcher(next_matcher, grid_.get(), ndt_voxel_);
-    if (!m) {
+  if (matcher_changed && pipeline_) {
+    if (!pipeline_->set_matcher(next_matcher)) {
       return reject("failed to construct matcher: " + next_matcher);
-    }
-    matcher_ = std::move(m);
-    if (core_) {
-      core_->set_matcher(matcher_);
     }
   }
 
   matcher_name_ = next_matcher;
   core_cfg_ = next_cfg;
-  fine_cfg_ = buildFineConfig(core_cfg_);
   use_global_search_ = next_use_global;
   global_max_time_ms_ = next_global_max_time_ms;
   global_worker_nice_ = next_global_worker_nice;
@@ -886,19 +879,26 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   laser_theta_ = next_laser_theta;
   map_keep_pose_ = next_map_keep_pose;
 
-  if (core_changed && core_) {
-    syncEffectiveConfigLocked();
+  if (pipeline_) {
+    ScanFilterConfig fcfg;
+    fcfg.self_crop_radius = scan_self_crop_radius_;
+    fcfg.outlier_radius = scan_outlier_radius_;
+    pipeline_->update_runtime_config(
+      core_cfg_, fcfg, use_global_search_,
+      global_retry_cooldown_s_, global_retry_move_m_,
+      odom_timeout_, pose_persist_interval_s_, semantic_zones_strict_hash_);
+    if (worker_changed) {
+      GlobalWorkerConfig wcfg;
+      wcfg.beams_subsample = 3;
+      wcfg.ang_step = 0.0;
+      wcfg.n_hypotheses = 8;
+      wcfg.max_time_ms = global_max_time_ms_;
+      wcfg.nice_value = global_worker_nice_;
+      wcfg.cpu_affinity = global_worker_cpu_affinity_;
+      pipeline_->update_global_worker(wcfg);
+    }
   }
-  if (worker_changed && global_worker_) {
-    GlobalWorkerConfig wcfg;
-    wcfg.beams_subsample = 3;
-    wcfg.ang_step = 0.0;
-    wcfg.n_hypotheses = 8;
-    wcfg.max_time_ms = global_max_time_ms_;
-    wcfg.nice_value = global_worker_nice_;
-    wcfg.cpu_affinity = global_worker_cpu_affinity_;
-    global_worker_->update_config(wcfg);
-  }
+  static_cast<void>(core_changed);
 
   return res;
 }

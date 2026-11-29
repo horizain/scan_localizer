@@ -59,7 +59,7 @@ TEST(LocalizerPipelineTest, EndToEndTrackingAndPosePersistence)
     const double t = 10.0 + 0.1 * static_cast<double>(step);
     const sloc::Pose2 gt(gt0.x + 0.10 * step, gt0.y, gt0.theta);
     pipe.push_odom(t, sloc::Pose2(0.10 * step, 0.0, 0.0), 1.0, 0.0, 0.0);
-    pipe.push_imu_gyro(t, 0.0);
+    EXPECT_TRUE(pipe.push_imu_gyro(t, 0.0));
     const auto scan = sloc::sim::make_scan(grid, gt, scfg, rng);
     const auto out = pipe.process_scan(t, scan);
     EXPECT_EQ(out.state, sloc::LocState::TRACKING);
@@ -70,6 +70,58 @@ TEST(LocalizerPipelineTest, EndToEndTrackingAndPosePersistence)
   sloc::PersistedPose loaded;
   EXPECT_TRUE(sloc::load_persisted_pose(persist_file.string(), pipe.map_hash(), loaded));
   fs::remove_all(dir, ec);
+}
+
+TEST(LocalizerPipelineTest, FineModeHypothesesNomotionAndDiagnostics)
+{
+  const auto grid = sloc::sim::make_warehouse(0.05);
+  sloc::PipelineConfig cfg;
+  cfg.global_async = false;
+
+  sloc::LocalizerPipeline pipe(cfg);
+  ASSERT_TRUE(pipe.load_map(grid));
+  EXPECT_FALSE(pipe.fine_mode());
+
+  // 外部假设注入应在 UNINIT 下直接引导定位锁定
+  const sloc::Pose2 gt(6.0, 5.0, 0.2);
+  pipe.add_hypotheses({sloc::Pose2(6.08, 4.95, 0.25)});
+
+  std::mt19937 rng(19);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.noise_std = 0.005;
+  const auto scan = sloc::sim::make_scan(grid, gt, scfg, rng);
+
+  double scan_ms = -1.0;
+  const auto out = pipe.process_scan_with_odom(
+    1.0, scan, true, sloc::Pose2(0.0, 0.0, 0.0), false, &scan_ms);
+  EXPECT_GE(scan_ms, 0.0);
+  EXPECT_EQ(out.state, sloc::LocState::TRACKING);
+  EXPECT_LT(std::hypot(out.pose.x - gt.x, out.pose.y - gt.y), 0.12);
+
+  // 切换精修模式与匹配器，并触发静止更新
+  pipe.set_fine_mode(true);
+  EXPECT_TRUE(pipe.fine_mode());
+  EXPECT_TRUE(pipe.set_matcher("field_gn"));
+  EXPECT_FALSE(pipe.set_matcher("nonexistent_matcher"));
+
+  sloc::CoreOutput nm_out;
+  double nm_ms = -1.0;
+  ASSERT_TRUE(pipe.nomotion_update(1.2, nm_out, &nm_ms));
+  EXPECT_GE(nm_ms, 0.0);
+  EXPECT_EQ(nm_out.state, sloc::LocState::TRACKING);
+
+  const auto diag = pipe.diagnostics_snapshot(&nm_out);
+  EXPECT_TRUE(diag.fine_on);
+  EXPECT_TRUE(diag.last_map_load_ok);
+  EXPECT_EQ(diag.map_hash.size(), 16u);
+  EXPECT_FALSE(diag.hypotheses.empty());
+
+  // 无效 IMU dt 应返回 false 并输出 dt
+  EXPECT_TRUE(pipe.push_imu_gyro(2.0, 0.1, 0.5));
+  double bad_dt = 0.0;
+  EXPECT_FALSE(pipe.push_imu_gyro(3.0, 0.1, 0.5, &bad_dt));
+  EXPECT_NEAR(bad_dt, 1.0, 1e-6);
 }
 
 TEST(LocalizerPipelineTest, ConcurrentOdomImuAndScanNoDataRace)
