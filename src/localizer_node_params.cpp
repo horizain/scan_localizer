@@ -151,6 +151,13 @@ void LocalizerNode::declareParameters()
     "use_imu_tilt_compensation", use_imu_tilt_compensation_);
   declare_parameter<double>("tilt_min_z", tilt_min_z_);
   declare_parameter<double>("tilt_max_z", tilt_max_z_);
+  declare_parameter<bool>("online_calib_enabled", online_calib_enabled_);
+  declare_parameter<double>(
+    "online_calib_max_odom_scale_err", online_calib_max_odom_scale_err_);
+  declare_parameter<double>(
+    "online_calib_max_ext_xy_m", online_calib_max_ext_xy_m_);
+  declare_parameter<double>(
+    "online_calib_max_ext_yaw_deg", online_calib_max_ext_yaw_deg_);
 
   // 地图管理
   declare_parameter<std::string>("map_yaml", map_yaml_);
@@ -289,6 +296,14 @@ bool LocalizerNode::readAndValidateParameters()
     get_parameter("use_imu_tilt_compensation").as_bool();
   const double tilt_min_z = get_parameter("tilt_min_z").as_double();
   const double tilt_max_z = get_parameter("tilt_max_z").as_double();
+  const bool online_calib_enabled =
+    get_parameter("online_calib_enabled").as_bool();
+  const double online_calib_max_odom_scale_err =
+    get_parameter("online_calib_max_odom_scale_err").as_double();
+  const double online_calib_max_ext_xy_m =
+    get_parameter("online_calib_max_ext_xy_m").as_double();
+  const double online_calib_max_ext_yaw_deg =
+    get_parameter("online_calib_max_ext_yaw_deg").as_double();
   const std::string map_yaml = get_parameter("map_yaml").as_string();
   const bool map_keep_pose = get_parameter("map_keep_pose").as_bool();
   const bool map_release_before_load =
@@ -443,6 +458,10 @@ bool LocalizerNode::readAndValidateParameters()
   use_imu_tilt_compensation_ = use_imu_tilt_compensation;
   tilt_min_z_ = tilt_min_z;
   tilt_max_z_ = tilt_max_z;
+  online_calib_enabled_ = online_calib_enabled;
+  online_calib_max_odom_scale_err_ = online_calib_max_odom_scale_err;
+  online_calib_max_ext_xy_m_ = online_calib_max_ext_xy_m;
+  online_calib_max_ext_yaw_deg_ = online_calib_max_ext_yaw_deg;
   map_yaml_ = map_yaml;
   map_keep_pose_ = map_keep_pose;
   map_release_before_load_ = map_release_before_load;
@@ -482,6 +501,11 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   double next_laser_x = laser_x_;
   double next_laser_y = laser_y_;
   double next_laser_theta = laser_theta_;
+  bool next_online_calib_enabled = online_calib_enabled_;
+  double next_online_calib_odom_err = online_calib_max_odom_scale_err_;
+  double next_online_calib_ext_xy = online_calib_max_ext_xy_m_;
+  double next_online_calib_ext_yaw_deg = online_calib_max_ext_yaw_deg_;
+  bool calib_changed = false;
   bool next_map_keep_pose = map_keep_pose_;
   std::string next_matcher = matcher_name_;
   bool matcher_changed = false;
@@ -830,6 +854,30 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
       next_laser_theta = v;
     } else if (name == "map_keep_pose") {
       next_map_keep_pose = p.as_bool();
+    } else if (name == "online_calib_enabled") {
+      next_online_calib_enabled = p.as_bool();
+      calib_changed = true;
+    } else if (name == "online_calib_max_odom_scale_err") {
+      const double v = p.as_double();
+      if (!isFinitePositive(v)) {
+        return reject("online_calib_max_odom_scale_err must be positive");
+      }
+      next_online_calib_odom_err = v;
+      calib_changed = true;
+    } else if (name == "online_calib_max_ext_xy_m") {
+      const double v = p.as_double();
+      if (!isFinitePositive(v)) {
+        return reject("online_calib_max_ext_xy_m must be positive");
+      }
+      next_online_calib_ext_xy = v;
+      calib_changed = true;
+    } else if (name == "online_calib_max_ext_yaw_deg") {
+      const double v = p.as_double();
+      if (!isFinitePositive(v)) {
+        return reject("online_calib_max_ext_yaw_deg must be positive");
+      }
+      next_online_calib_ext_yaw_deg = v;
+      calib_changed = true;
     }
   }
 
@@ -878,6 +926,10 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   laser_y_ = next_laser_y;
   laser_theta_ = next_laser_theta;
   map_keep_pose_ = next_map_keep_pose;
+  online_calib_enabled_ = next_online_calib_enabled;
+  online_calib_max_odom_scale_err_ = next_online_calib_odom_err;
+  online_calib_max_ext_xy_m_ = next_online_calib_ext_xy;
+  online_calib_max_ext_yaw_deg_ = next_online_calib_ext_yaw_deg;
 
   if (pipeline_) {
     ScanFilterConfig fcfg;
@@ -896,6 +948,16 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
       wcfg.nice_value = global_worker_nice_;
       wcfg.cpu_affinity = global_worker_cpu_affinity_;
       pipeline_->update_global_worker(wcfg);
+    }
+    if (calib_changed) {
+      OnlineCalibConfig ccfg;
+      ccfg.enabled = online_calib_enabled_;
+      ccfg.max_odom_linear_scale_err = online_calib_max_odom_scale_err_;
+      ccfg.max_odom_angular_scale_err = online_calib_max_odom_scale_err_;
+      ccfg.max_extrinsic_xy_m = online_calib_max_ext_xy_m_;
+      ccfg.max_extrinsic_yaw_rad =
+        online_calib_max_ext_yaw_deg_ * kPi / 180.0;
+      pipeline_->set_online_calib_config(ccfg);
     }
   }
   static_cast<void>(core_changed);

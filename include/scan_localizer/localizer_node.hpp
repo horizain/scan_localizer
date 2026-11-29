@@ -92,6 +92,7 @@ private:
     std::string active_zones;
     bool last_map_load_ok{true};
     std::string last_map_load_error;
+    OnlineCalibStatus calib{};
   };
 
   // 工具方法
@@ -217,6 +218,10 @@ private:
   bool use_imu_tilt_compensation_{false};
   double tilt_min_z_{-0.15};
   double tilt_max_z_{2.0};
+  bool online_calib_enabled_{false};
+  double online_calib_max_odom_scale_err_{0.05};
+  double online_calib_max_ext_xy_m_{0.03};
+  double online_calib_max_ext_yaw_deg_{1.5};
   bool map_keep_pose_{true};
   bool map_release_before_load_{false};
   int map_max_pool_levels_{8};

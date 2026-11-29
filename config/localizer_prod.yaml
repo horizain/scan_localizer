@@ -19,3 +19,6 @@
     blackbox_enabled: true
     blackbox_output_dir: "/var/log/scan_localizer/blackbox"
     pose_persist_path: "/var/lib/scan_localizer/last_pose.json"
+
+    # 运行期在线轮径/外参漂移监测与松动自动告警（被动监测，不篡改实时位姿）
+    online_calib_enabled: true

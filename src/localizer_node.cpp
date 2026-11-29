@@ -128,6 +128,12 @@ PipelineConfig LocalizerNode::buildPipelineConfigLocked() const
   pcfg.pose_persist_interval_s = pose_persist_interval_s_;
   pcfg.semantic_zones_path = semantic_zones_path_;
   pcfg.semantic_zones_strict_hash = semantic_zones_strict_hash_;
+  pcfg.online_calib.enabled = online_calib_enabled_;
+  pcfg.online_calib.max_odom_linear_scale_err = online_calib_max_odom_scale_err_;
+  pcfg.online_calib.max_odom_angular_scale_err = online_calib_max_odom_scale_err_;
+  pcfg.online_calib.max_extrinsic_xy_m = online_calib_max_ext_xy_m_;
+  pcfg.online_calib.max_extrinsic_yaw_rad =
+    online_calib_max_ext_yaw_deg_ * kPi / 180.0;
   return pcfg;
 }
 
@@ -1161,6 +1167,7 @@ LocalizerNode::OutputSnapshot LocalizerNode::buildSnapshot(
   snap.last_map_load_ok = diag.last_map_load_ok;
   snap.last_map_load_error = diag.last_map_load_error;
   snap.hypotheses = diag.hypotheses;
+  snap.calib = diag.calib;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     snap.tf_broadcast = tf_broadcast_;
@@ -1337,6 +1344,41 @@ void LocalizerNode::publishOutputs(
       kv.key = "last_map_load_error";
       kv.value = snap.last_map_load_error;
       st.values.push_back(kv);
+    }
+    if (snap.calib.enabled) {
+      kv.key = "calib_alarm";
+      kv.value = calib_alarm_name(snap.calib.alarm);
+      st.values.push_back(kv);
+      kv.key = "calib_odom_lin_scale";
+      kv.value = std::to_string(snap.calib.odom_linear_scale);
+      st.values.push_back(kv);
+      kv.key = "calib_odom_ang_scale";
+      kv.value = std::to_string(snap.calib.odom_angular_scale);
+      st.values.push_back(kv);
+      kv.key = "calib_ext_dx_m";
+      kv.value = std::to_string(snap.calib.extrinsic_dx_m);
+      st.values.push_back(kv);
+      kv.key = "calib_ext_dy_m";
+      kv.value = std::to_string(snap.calib.extrinsic_dy_m);
+      st.values.push_back(kv);
+      kv.key = "calib_ext_dyaw_deg";
+      kv.value = std::to_string(snap.calib.extrinsic_dyaw_rad * kDegPerRad);
+      st.values.push_back(kv);
+      if (snap.calib.alarm != CalibAlarm::kNone) {
+        if (st.level == DiagnosticStatus::OK) {
+          st.level = DiagnosticStatus::WARN;
+          st.message = std::string("TRACKING (") +
+            calib_alarm_name(snap.calib.alarm) + ")";
+        }
+        RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 5000,
+          "online calibration alarm [%s]: odom_scale=(%.4f, %.4f) "
+          "ext_drift=(%.3fm, %.3fm, %.2f deg)",
+          calib_alarm_name(snap.calib.alarm),
+          snap.calib.odom_linear_scale, snap.calib.odom_angular_scale,
+          snap.calib.extrinsic_dx_m, snap.calib.extrinsic_dy_m,
+          snap.calib.extrinsic_dyaw_rad * kDegPerRad);
+      }
     }
     da.status.push_back(st);
     status_pub_->publish(da);
