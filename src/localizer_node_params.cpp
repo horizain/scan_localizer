@@ -147,6 +147,10 @@ void LocalizerNode::declareParameters()
   declare_parameter<double>("laser_x", laser_x_);
   declare_parameter<double>("laser_y", laser_y_);
   declare_parameter<double>("laser_theta", laser_theta_);
+  declare_parameter<bool>(
+    "use_imu_tilt_compensation", use_imu_tilt_compensation_);
+  declare_parameter<double>("tilt_min_z", tilt_min_z_);
+  declare_parameter<double>("tilt_max_z", tilt_max_z_);
 
   // 地图管理
   declare_parameter<std::string>("map_yaml", map_yaml_);
@@ -281,6 +285,10 @@ bool LocalizerNode::readAndValidateParameters()
   const double laser_x = get_parameter("laser_x").as_double();
   const double laser_y = get_parameter("laser_y").as_double();
   const double laser_theta = get_parameter("laser_theta").as_double();
+  const bool use_imu_tilt_compensation =
+    get_parameter("use_imu_tilt_compensation").as_bool();
+  const double tilt_min_z = get_parameter("tilt_min_z").as_double();
+  const double tilt_max_z = get_parameter("tilt_max_z").as_double();
   const std::string map_yaml = get_parameter("map_yaml").as_string();
   const bool map_keep_pose = get_parameter("map_keep_pose").as_bool();
   const bool map_release_before_load =
@@ -343,7 +351,8 @@ bool LocalizerNode::readAndValidateParameters()
     map_max_pool_levels < 1 || map_max_pool_levels > 16 ||
     map_max_memory_mb < 0 ||
     !std::isfinite(laser_x) || !std::isfinite(laser_y) ||
-    !std::isfinite(laser_theta))
+    !std::isfinite(laser_theta) ||
+    !std::isfinite(tilt_min_z) || !std::isfinite(tilt_max_z))
   {
     RCLCPP_ERROR(
       get_logger(), "invalid sensor/TF numeric parameter out of range");
@@ -431,6 +440,9 @@ bool LocalizerNode::readAndValidateParameters()
   laser_x_ = laser_x;
   laser_y_ = laser_y;
   laser_theta_ = laser_theta;
+  use_imu_tilt_compensation_ = use_imu_tilt_compensation;
+  tilt_min_z_ = tilt_min_z;
+  tilt_max_z_ = tilt_max_z;
   map_yaml_ = map_yaml;
   map_keep_pose_ = map_keep_pose;
   map_release_before_load_ = map_release_before_load;

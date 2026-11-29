@@ -51,6 +51,9 @@
     laser_x: 0.0                      # 无 TF 外参时的 2D 回退安装偏移 x (m)
     laser_y: 0.0                      # 无 TF 外参时的 2D 回退安装偏移 y (m)
     laser_theta: 0.0                  # 无 TF 外参时的 2D 回退安装偏航角 (rad)
+    use_imu_tilt_compensation: false  # true 时用 IMU roll/pitch 旋平坡道扫描并按高度窗滤地面
+    tilt_min_z: -0.15                 # 倾角补偿后允许的最低高度 z (m)
+    tilt_max_z: 2.0                   # 倾角补偿后允许的最高高度 z (m)
 
     # --- 跟踪窗口（odom 一周期滑移预算；轮子打滑严重时放宽） ---
     match_window_lin: 0.15            # ± m

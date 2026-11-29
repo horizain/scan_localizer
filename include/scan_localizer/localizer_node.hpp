@@ -240,6 +240,9 @@ private:
   double laser_x_{0.0};
   double laser_y_{0.0};
   double laser_theta_{0.0};
+  bool use_imu_tilt_compensation_{false};
+  double tilt_min_z_{-0.15};
+  double tilt_max_z_{2.0};
   bool map_keep_pose_{true};
   bool map_release_before_load_{false};
   int map_max_pool_levels_{8};
@@ -264,6 +267,9 @@ private:
   double pending_imu_dt_{0.0};
   bool has_pending_imu_{false};
   bool imu_started_{false};
+  bool has_imu_tilt_{false};
+  double imu_roll_{0.0};
+  double imu_pitch_{0.0};
   rclcpp::Time last_imu_stamp_{0, 0, RCL_ROS_TIME};
 
   OdomSyncBuffer odom_sync_{200};

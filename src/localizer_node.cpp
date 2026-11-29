@@ -222,6 +222,9 @@ void LocalizerNode::resetResources()
       pending_imu_dt_ = 0.0;
       has_pending_imu_ = false;
       imu_started_ = false;
+      has_imu_tilt_ = false;
+      imu_roll_ = 0.0;
+      imu_pitch_ = 0.0;
       last_imu_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
       odom_sync_.clear();
       secondary_scans_.clear();
@@ -310,6 +313,9 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
       pending_imu_dt_ = 0.0;
       has_pending_imu_ = false;
       imu_started_ = false;
+      has_imu_tilt_ = false;
+      imu_roll_ = 0.0;
+      imu_pitch_ = 0.0;
       last_imu_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
       odom_sync_.clear();
       secondary_scans_.clear();
@@ -830,8 +836,18 @@ void LocalizerNode::onImu(const sensor_msgs::msg::Imu::SharedPtr m)
   const double max_dt = max_imu_dt_.load();
   double bad_dt = 0.0;
   bool invalid_dt = false;
+  double roll_sample = 0.0;
+  double pitch_sample = 0.0;
+  const bool valid_tilt = quat_to_roll_pitch(
+    m->orientation.w, m->orientation.x, m->orientation.y, m->orientation.z,
+    roll_sample, pitch_sample);
   {
     std::lock_guard<std::mutex> lk(sensor_mtx_);
+    if (valid_tilt) {
+      imu_roll_ = roll_sample;
+      imu_pitch_ = pitch_sample;
+      has_imu_tilt_ = true;
+    }
     if (!imu_started_) {
       imu_started_ = true;
       last_imu_stamp_ = stamp;
@@ -998,6 +1014,9 @@ bool LocalizerNode::parseLaserScan(
   double lx = 0.0;
   double ly = 0.0;
   double lth = 0.0;
+  bool use_tilt = false;
+  double tilt_min_z = -0.15;
+  double tilt_max_z = 2.0;
   ScanFilterConfig filter_cfg;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
@@ -1008,8 +1027,22 @@ bool LocalizerNode::parseLaserScan(
     lx = laser_x_;
     ly = laser_y_;
     lth = laser_theta_;
+    use_tilt = use_imu_tilt_compensation_;
+    tilt_min_z = tilt_min_z_;
+    tilt_max_z = tilt_max_z_;
     filter_cfg.self_crop_radius = scan_self_crop_radius_;
     filter_cfg.outlier_radius = scan_outlier_radius_;
+  }
+  double cur_roll = 0.0;
+  double cur_pitch = 0.0;
+  bool apply_tilt = false;
+  if (use_tilt) {
+    std::lock_guard<std::mutex> slk(sensor_mtx_);
+    if (has_imu_tilt_) {
+      cur_roll = imu_roll_;
+      cur_pitch = imu_pitch_;
+      apply_tilt = true;
+    }
   }
 
   out_stamp = rclcpp::Time(msg.header.stamp);
@@ -1102,13 +1135,25 @@ bool LocalizerNode::parseLaserScan(
     const double py = r * std::sin(a);
     double bx = 0.0;
     double by = 0.0;
+    Eigen::Vector3d p_base(0.0, 0.0, 0.0);
     if (use_3d_tf) {
-      const Eigen::Vector3d p_base = R_bl * Eigen::Vector3d(px, py, 0.0) + t_bl;
+      p_base = R_bl * Eigen::Vector3d(px, py, 0.0) + t_bl;
+    } else {
+      p_base.x() = lx + lc * px - ls * py;
+      p_base.y() = ly + ls * px + lc * py;
+    }
+    if (apply_tilt) {
+      Vec2 horiz;
+      if (!project_3d_point_tilt_compensated(
+          p_base, cur_roll, cur_pitch, tilt_min_z, tilt_max_z, horiz))
+      {
+        continue;
+      }
+      bx = horiz.x();
+      by = horiz.y();
+    } else {
       bx = p_base.x();
       by = p_base.y();
-    } else {
-      bx = lx + lc * px - ls * py;
-      by = ly + ls * px + lc * py;
     }
     if (beam_dt > 0.0) {
       const double dt_i = static_cast<double>(i) * beam_dt;
