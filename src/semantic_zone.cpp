@@ -306,31 +306,27 @@ void parse_policy_override(const JsonValue & obj, ZonePolicyOverride & out)
   for (const auto & kv : obj.obj) {
     const std::string & k = kv.first;
     const JsonValue & v = kv.second;
-    if (k == "min_score" && v.type == JsonValue::Type::kNumber && v.nval >= 0.0 && v.nval <= 1.0) {
+    const bool is_num = (v.type == JsonValue::Type::kNumber);
+    const bool is_unit = is_num && v.nval >= 0.0 && v.nval <= 1.0;
+    if (k == "min_score" && is_unit) {
       out.min_score = v.nval;
-    } else if (k == "min_inlier_ratio" && v.type == JsonValue::Type::kNumber &&
-      v.nval >= 0.0 && v.nval <= 1.0)
-    {
+    } else if (k == "min_inlier_ratio" && is_unit) {
       out.min_inlier_ratio = v.nval;
-    } else if (k == "mahal_gate" && v.type == JsonValue::Type::kNumber && v.nval > 0.0) {
+    } else if (k == "mahal_gate" && is_num && v.nval > 0.0) {
       out.mahal_gate = v.nval;
-    } else if (k == "max_cov_eig" && v.type == JsonValue::Type::kNumber && v.nval > 0.0) {
+    } else if (k == "max_cov_eig" && is_num && v.nval > 0.0) {
       out.max_cov_eig = v.nval;
-    } else if (k == "global_jump_score_margin" && v.type == JsonValue::Type::kNumber &&
-      v.nval >= 0.0 && v.nval <= 1.0)
-    {
+    } else if (k == "global_jump_score_margin" && is_unit) {
       out.global_jump_score_margin = v.nval;
-    } else if (k == "hyp_ambiguous_confirm_frames" && v.type == JsonValue::Type::kNumber &&
-      v.nval >= 1.0 && v.nval <= 100.0)
-    {
+    } else if (k == "hyp_ambiguous_confirm_frames" && is_num && v.nval >= 1.0 && v.nval <= 100.0) {
       out.hyp_ambiguous_confirm_frames = static_cast<int>(std::llround(v.nval));
-    } else if (k == "odom_trans_var_per_m" && v.type == JsonValue::Type::kNumber && v.nval >= 0.0) {
+    } else if (k == "odom_trans_var_per_m" && is_num && v.nval >= 0.0) {
       out.odom_trans_var_per_m = v.nval;
-    } else if (k == "odom_rot_var_per_rad" && v.type == JsonValue::Type::kNumber && v.nval >= 0.0) {
+    } else if (k == "odom_rot_var_per_rad" && is_num && v.nval >= 0.0) {
       out.odom_rot_var_per_rad = v.nval;
-    } else if (k == "scan_range_max" && v.type == JsonValue::Type::kNumber && v.nval >= 0.0) {
+    } else if (k == "scan_range_max" && is_num && v.nval >= 0.0) {
       out.scan_range_max = v.nval;
-    } else if (k == "scan_outlier_radius" && v.type == JsonValue::Type::kNumber && v.nval >= 0.0) {
+    } else if (k == "scan_outlier_radius" && is_num && v.nval >= 0.0) {
       out.scan_outlier_radius = v.nval;
     } else if (k == "disable_wall_phys" && v.type == JsonValue::Type::kBool) {
       out.disable_wall_phys = v.bval;
@@ -536,10 +532,10 @@ ZoneMask SemanticZoneMap::evaluate_robot_zones(
     }
     if (point_in_polygon(pt, z.polygon)) {
       out.set(i);
-    } else if (was_in && z.hysteresis_m > 0.0 &&
-      point_to_polygon_edge_dist(pt, z.polygon) <= z.hysteresis_m)
-    {
-      out.set(i);
+    } else if (was_in && z.hysteresis_m > 0.0) {
+      if (point_to_polygon_edge_dist(pt, z.polygon) <= z.hysteresis_m) {
+        out.set(i);
+      }
     }
   }
   return out;
@@ -768,14 +764,12 @@ bool load_semantic_zones_json(
       } else {
         z.name = z.id;
       }
-      if (const auto * v = zv.find("profile");
-        v != nullptr && v->type == JsonValue::Type::kString)
-      {
-        z.profile = v->sval;
-      } else if (const auto * t = zv.find("type");
-        t != nullptr && t->type == JsonValue::Type::kString)
-      {
-        z.profile = t->sval;
+      const auto * prof_v = zv.find("profile");
+      const auto * type_v = zv.find("type");
+      if (prof_v != nullptr && prof_v->type == JsonValue::Type::kString) {
+        z.profile = prof_v->sval;
+      } else if (type_v != nullptr && type_v->type == JsonValue::Type::kString) {
+        z.profile = type_v->sval;
       }
       if (const auto * v = zv.find("scope");
         v != nullptr && v->type == JsonValue::Type::kString)

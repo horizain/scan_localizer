@@ -264,9 +264,9 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
       blackbox_ = std::make_unique<BlackboxRecorder>(bbcfg);
     } else {
       blackbox_.reset();
-    zone_map_.reset();
-    active_zone_mask_.clear();
-    active_zones_str_.clear();
+      zone_map_.reset();
+      active_zone_mask_.clear();
+      active_zones_str_.clear();
     }
     fine_on_ = false;
     map_received_ = false;
