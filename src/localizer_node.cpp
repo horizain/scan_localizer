@@ -551,8 +551,35 @@ bool LocalizerNode::applyMap(
     ndt_voxel = ndt_voxel_;
   }
 
+  int pool_levels = 8;
+  int max_mem_mb = 0;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    pool_levels = use_global_search_ ? map_max_pool_levels_ : 1;
+    max_mem_mb = map_max_memory_mb_;
+    if (map_release_before_load_ && map_received_) {
+      if (global_worker_) {global_worker_->invalidate();}
+      field_.reset();
+      grid_.reset();
+      matcher_.reset();
+      map_received_ = false;
+      if (core_) {
+        core_->set_map(nullptr);
+        core_->set_matcher(nullptr);
+      }
+    }
+  }
+
   auto field = std::make_shared<MapField>();
-  if (!field->build(grid, sigma)) {
+  if (!field->build(
+      grid, sigma, 65, 25, pool_levels, true,
+      static_cast<std::size_t>(std::max(0, max_mem_mb))))
+  {
+    {
+      std::lock_guard<std::mutex> lk(state_mtx_);
+      last_map_load_ok_ = false;
+      last_map_load_error_ = "MapField::build failed (invalid map or memory limit exceeded)";
+    }
     RCLCPP_ERROR(get_logger(), "applyMap: MapField::build failed");
     return false;
   }

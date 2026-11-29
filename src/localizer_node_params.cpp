@@ -147,6 +147,9 @@ void LocalizerNode::declareParameters()
   // 地图管理
   declare_parameter<std::string>("map_yaml", map_yaml_);
   declare_parameter<bool>("map_keep_pose", map_keep_pose_);
+  declare_parameter<bool>("map_release_before_load", map_release_before_load_);
+  declare_parameter<int>("map_max_pool_levels", map_max_pool_levels_);
+  declare_parameter<int>("map_max_memory_mb", map_max_memory_mb_);
 
   // 门限与状态机
   declare_parameter<double>("min_inlier_ratio", core_cfg_.min_inlier_ratio);
@@ -273,6 +276,12 @@ bool LocalizerNode::readAndValidateParameters()
   const double laser_theta = get_parameter("laser_theta").as_double();
   const std::string map_yaml = get_parameter("map_yaml").as_string();
   const bool map_keep_pose = get_parameter("map_keep_pose").as_bool();
+  const bool map_release_before_load =
+    get_parameter("map_release_before_load").as_bool();
+  const int map_max_pool_levels =
+    get_parameter("map_max_pool_levels").as_int();
+  const int map_max_memory_mb =
+    get_parameter("map_max_memory_mb").as_int();
 
   CoreConfig cfg{};
   cfg.min_inlier_ratio = get_parameter("min_inlier_ratio").as_double();
@@ -323,6 +332,8 @@ bool LocalizerNode::readAndValidateParameters()
     !isFiniteNonNegative(global_max_time_ms) ||
     !isFinitePositive(max_imu_dt) || !isFinitePositive(odom_timeout) ||
     !isFiniteNonNegative(scan_timeout) ||
+    map_max_pool_levels < 1 || map_max_pool_levels > 16 ||
+    map_max_memory_mb < 0 ||
     !std::isfinite(laser_x) || !std::isfinite(laser_y) ||
     !std::isfinite(laser_theta))
   {
@@ -412,6 +423,9 @@ bool LocalizerNode::readAndValidateParameters()
   laser_theta_ = laser_theta;
   map_yaml_ = map_yaml;
   map_keep_pose_ = map_keep_pose;
+  map_release_before_load_ = map_release_before_load;
+  map_max_pool_levels_ = map_max_pool_levels;
+  map_max_memory_mb_ = map_max_memory_mb;
   core_cfg_ = cfg;
   fine_cfg_ = buildFineConfig(core_cfg_);
   return true;

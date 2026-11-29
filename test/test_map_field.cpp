@@ -385,3 +385,34 @@ TEST(MapFieldTest, FreeBlockPrefixSumAndBoundsQuery)
   EXPECT_FALSE(field.hasFreeInBlock(-4, -4, 4));
   EXPECT_TRUE(field.hasFreeInBlock(-2, 2, 5));
 }
+
+TEST(MapField, MemoryGuardrailAndPoolLevelCap)
+{
+  sloc::OccupancyGrid g;
+  g.width = 400;
+  g.height = 300;
+  g.resolution = 0.05;
+  g.cells.assign(static_cast<std::size_t>(g.width) * g.height, 0);
+  for (int x = 0; x < g.width; ++x) {
+    g.cells[static_cast<std::size_t>(x)] = 100;
+    g.cells[static_cast<std::size_t>(g.height - 1) * g.width + x] = 100;
+  }
+
+  const std::size_t est8 = sloc::MapField::estimateMemoryBytes(g.width, g.height, 8);
+  const std::size_t est1 = sloc::MapField::estimateMemoryBytes(g.width, g.height, 1);
+  EXPECT_GT(est8, est1);
+
+  // Reject when estimated memory (~2.4 MB) exceeds 1 MB limit
+  sloc::MapField rejected;
+  EXPECT_FALSE(rejected.build(g, 0.20, 65, 25, 8, true, 1));
+  EXPECT_FALSE(rejected.valid());
+
+  // Succeed under generous limit and honor pool level cap
+  sloc::MapField ok_field;
+  ASSERT_TRUE(ok_field.build(g, 0.20, 65, 25, 8, true, 64));
+  EXPECT_LE(ok_field.poolLevels(), 8);
+
+  sloc::MapField single_lvl;
+  ASSERT_TRUE(single_lvl.build(g, 0.20, 65, 25, 1, true, 64));
+  EXPECT_EQ(single_lvl.poolLevels(), 1);
+}

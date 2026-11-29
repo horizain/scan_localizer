@@ -234,6 +234,9 @@ private:
   double laser_y_{0.0};
   double laser_theta_{0.0};
   bool map_keep_pose_{true};
+  bool map_release_before_load_{false};
+  int map_max_pool_levels_{8};
+  int map_max_memory_mb_{0};
   std::string map_yaml_{};
 
   // ---------- 算法与内部状态（受 state_mtx_ 保护） ----------

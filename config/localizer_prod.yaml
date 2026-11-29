@@ -31,6 +31,9 @@
     # --- 地图管理（可选业务直载与热切换） ---
     map_yaml: ""                      # 非空时在 on_configure 直接加载 YAML 地图（免 map_server）
     map_keep_pose: true               # 切图后保留当前位姿（false 则触发全局重定位）
+    map_release_before_load: false    # true 时切图前先释放旧图，规避超大地图 2x 内存峰值
+    map_max_pool_levels: 8            # 滑窗上界金字塔层数上限（1~16，数学等价省内存）
+    map_max_memory_mb: 512              # 单张 MapField 内存上限 (MB，0 不限)
 
     # --- 匹配器选择（实验结论：跟踪用 composed；详见 README 决策表） ---
     # 可选: composed / correlative / field_gn / icp_p2p / ndt

@@ -98,13 +98,17 @@ struct LocalMapPrior
 class MapField {
 public:
   // sigma_m: 似然场平滑尺度(m)；支持自定义占据/自由阈值、最大金字塔层数与可选跳过逆向 EDT
+  static std::size_t estimateMemoryBytes(
+    int width, int height, int max_pool_levels = 8);
+
   bool build(
     std::shared_ptr<const OccupancyGrid> grid,
     double sigma_m = 0.20,
     int occupied_thresh = 65,
     int free_thresh = 25,
-    int max_pool_levels = 16,
-    bool compute_free_edt = true);
+    int max_pool_levels = 8,
+    bool compute_free_edt = true,
+    std::size_t max_memory_mb = 0);
 
   // 便捷重载：复制一份共享所有权，避免调用方局部变量析构导致悬空指针
   bool build(
@@ -112,8 +116,9 @@ public:
     double sigma_m = 0.20,
     int occupied_thresh = 65,
     int free_thresh = 25,
-    int max_pool_levels = 16,
-    bool compute_free_edt = true);
+    int max_pool_levels = 8,
+    bool compute_free_edt = true,
+    std::size_t max_memory_mb = 0);
 
   bool valid() const {return valid_ && grid_ != nullptr;}
   const OccupancyGrid & grid() const {return *grid_;}

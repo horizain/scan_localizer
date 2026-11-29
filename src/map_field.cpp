@@ -143,20 +143,42 @@ void edt1d(
   }
 }
 
+std::size_t MapField::estimateMemoryBytes(
+  int width, int height, int max_pool_levels)
+{
+  if (width <= 0 || height <= 0 || max_pool_levels < 1) {return 0u;}
+  const std::size_t w = static_cast<std::size_t>(width);
+  const std::size_t h = static_cast<std::size_t>(height);
+  const std::size_t n = w * h;
+  const std::size_t max_dim = std::max(w, h);
+  int levels = 1;
+  while (levels < max_pool_levels && levels < 62 &&
+    (std::size_t{1} << static_cast<unsigned>(levels)) < max_dim)
+  {
+    ++levels;
+  }
+  // sdf_cells_(4B) + like_(4B) + free_ps_(4B) + grid(1B) + swmax_u8_(levels * 1B)
+  const std::size_t bytes_per_cell =
+    sizeof(float) + sizeof(float) + sizeof(std::int32_t) +
+    sizeof(std::int8_t) + static_cast<std::size_t>(levels) * sizeof(std::uint8_t);
+  return n * bytes_per_cell;
+}
+
 bool MapField::build(
   const OccupancyGrid & grid, double sigma_m,
   int occupied_thresh, int free_thresh, int max_pool_levels,
-  bool compute_free_edt)
+  bool compute_free_edt, std::size_t max_memory_mb)
 {
   return build(
     std::make_shared<OccupancyGrid>(grid), sigma_m,
-    occupied_thresh, free_thresh, max_pool_levels, compute_free_edt);
+    occupied_thresh, free_thresh, max_pool_levels, compute_free_edt,
+    max_memory_mb);
 }
 
 bool MapField::build(
   std::shared_ptr<const OccupancyGrid> grid, double sigma_m,
   int occupied_thresh, int free_thresh, int max_pool_levels,
-  bool compute_free_edt)
+  bool compute_free_edt, std::size_t max_memory_mb)
 {
   valid_ = false;
   grid_.reset();
@@ -189,6 +211,19 @@ bool MapField::build(
   if (max_pool_levels < 1) {
     log_message(LogLevel::kError, "MapField", "build failed: max_pool_levels must be >= 1");
     return false;
+  }
+  if (max_memory_mb > 0u) {
+    const std::size_t est_bytes = estimateMemoryBytes(
+      grid->width, grid->height, max_pool_levels);
+    const std::size_t limit_bytes = max_memory_mb * 1024u * 1024u;
+    if (est_bytes > limit_bytes) {
+      log_message(
+        LogLevel::kError, "MapField",
+        "build rejected: estimated memory " +
+        std::to_string(est_bytes / (1024u * 1024u)) + " MB exceeds limit " +
+        std::to_string(max_memory_mb) + " MB");
+      return false;
+    }
   }
 
   const std::size_t n =
