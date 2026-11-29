@@ -171,7 +171,7 @@ if(SLOC_BUILD_ROS)
   install(TARGETS scan_localizer_benchmark scan_localizer_sim sim_map_export
     DESTINATION lib/${PROJECT_NAME}
   )
-  install(PROGRAMS tools/inspect_blackbox.py
+  install(PROGRAMS tools/inspect_blackbox.py tools/analyze_map_zones.py
     DESTINATION lib/${PROJECT_NAME}
   )
   install(DIRECTORY include/
@@ -207,7 +207,7 @@ else()
     ${CMAKE_CURRENT_BINARY_DIR}/scan_localizerConfigVersion.cmake
     DESTINATION lib/cmake/${PROJECT_NAME}
   )
-  install(PROGRAMS tools/inspect_blackbox.py
+  install(PROGRAMS tools/inspect_blackbox.py tools/analyze_map_zones.py
     DESTINATION bin
   )
   install(DIRECTORY include/
