@@ -64,6 +64,9 @@ add_custom_target(scan_localizer_gen_version ALL
 add_library(scan_localizer_core STATIC
   src/map_field.cpp
   src/map_io.cpp
+  src/submap_grid.cpp
+  src/pose_graph_2d.cpp
+  src/mapper_core.cpp
   src/matchers.cpp
   src/global_search.cpp
   src/beam_physics.cpp
@@ -290,6 +293,15 @@ if(BUILD_TESTING)
   sloc_add_gtest(test_online_calib_monitor
     test/test_online_calib_monitor.cpp
     scan_localizer_core)
+  sloc_add_gtest(test_submap_grid
+    test/test_submap_grid.cpp
+    scan_localizer_core scan_localizer_sim_lib)
+  sloc_add_gtest(test_pose_graph_2d
+    test/test_pose_graph_2d.cpp
+    scan_localizer_core)
+  sloc_add_gtest(test_mapper_core
+    test/test_mapper_core.cpp
+    scan_localizer_core scan_localizer_sim_lib)
 
   if(SLOC_BUILD_ROS)
     sloc_add_gtest(test_localizer_node test/test_localizer_node.cpp

@@ -1,0 +1,171 @@
+// Copyright 2026 ruijianding
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#pragma once
+// ============================================================================
+// MapperCore —— 零 ROS 依赖的 2D 激光子图建图与闭环优化核心引擎
+//
+// 架构（与 scan_localizer 共用同一套 SE(2)/MapField/Matchers/MapIO 底座）：
+//   1. 前端：双活跃交叠 SubmapGrid + 关键帧门控 + 两级 Scan-to-Submap 配准；
+//   2. 闭环：冻结子图转 sloc::MapField（SDF + 似然场 + 滑窗栈），
+//            用 ComposedMatcher 宽窗捕获 + Field-GN 精修 + beam_physics 门控；
+//   3. 后端：纯 Eigen Sparse LM 2D SE(2) PoseGraph2D（闭环边挂 Cauchy 鲁棒核）；
+//   4. 交付：按优化后关键帧位姿重投影合成标准 OccupancyGrid，直接导出给
+//            scan_localizer 加载定位。
+// ============================================================================
+#include <cstddef>
+#include <deque>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "scan_localizer/map_field.hpp"
+#include "scan_localizer/map_io.hpp"
+#include "scan_localizer/matchers.hpp"
+#include "scan_localizer/pose_graph_2d.hpp"
+#include "scan_localizer/scan_filter.hpp"
+#include "scan_localizer/se2.hpp"
+#include "scan_localizer/submap_grid.hpp"
+
+namespace sloc
+{
+
+struct MapperConfig
+{
+  SubmapConfig submap{};
+  ScanFilterConfig scan_filter{};
+
+  // 前端子图与关键帧采样
+  int submap_num_scans{45};          // 每个子图冻结前的关键帧数
+  double keyframe_dist_m{0.25};      // 关键帧平移门限 (m)
+  double keyframe_ang_rad{0.15};     // 关键帧旋转门限 (rad)
+  int scan_subsample{1};             // 激光降采样步长（>=1）
+
+  // 前端 Scan-to-Submap 配准参数
+  double match_window_lin{0.20};     // ±m
+  double match_window_ang{0.15};     // ±rad
+  double match_step_lin{0.05};       // 粗搜平移步长 (m)
+  double match_step_ang{0.03};       // 粗搜角步长 (rad)
+  double match_huber_delta{0.15};
+  int match_max_iterations{15};
+  double min_match_score{0.35};      // 低于此得分回退纯里程计预测
+
+  // 闭环检测参数
+  bool enable_loop_closure{true};
+  int loop_min_submap_gap{2};        // 跳过最近若干个子图避免局部重复闭环
+  double loop_search_radius_m{6.0};  // 候选历史子图空间检索半径 (m)
+  double loop_window_lin{1.5};       // 闭环粗搜平移窗 (±m)
+  double loop_window_ang{0.45};      // 闭环粗搜角窗 (±rad)
+  double loop_step_lin{0.10};        // 闭环粗搜平移步长 (m)
+  double loop_step_ang{0.04};        // 闭环粗搜角步长 (rad)
+  double loop_min_score{0.58};       // 闭环得分门限
+  double loop_min_inlier_ratio{0.55};
+  double loop_min_visibility{0.65};  // beam_physics 穿墙一致性门限
+  int loop_check_every_n_keyframes{3};
+  double map_field_sigma{0.20};      // 冻结子图 MapField 似然场尺度 (m)
+
+  // 位姿图权重与优化器参数
+  double odom_info_xy{100.0};        // 相邻帧里程计/前端平移信息权重
+  double odom_info_theta{200.0};     // 相邻帧旋转信息权重
+  double loop_info_scale{0.5};       // 闭环 Hessian 信息缩放因子
+  PoseGraphOptions graph_opt{};
+};
+
+struct Keyframe
+{
+  int id{0};
+  double stamp_s{0.0};
+  int submap_id{0};
+  Scan scan;
+};
+
+struct MapperUpdate
+{
+  Pose2 pose{};
+  bool keyframe_inserted{false};
+  int keyframe_id{-1};
+  int new_loop_closures{0};
+  int total_loop_closures{0};
+  int num_finished_submaps{0};
+  double match_score{0.0};
+};
+
+class MapperCore
+{
+public:
+  explicit MapperCore(const MapperConfig & cfg = {});
+
+  void reset();
+
+  // 以里程计增量 odom_delta 驱动一帧建图（has_odom=false 时用零位移先验）
+  MapperUpdate processScanWithDelta(
+    double stamp_s,
+    const Scan & raw_scan,
+    const Pose2 & odom_delta,
+    bool has_odom = true);
+
+  // 直接喂入连续里程计世界位姿 odom_pose（内部自动差分计算 odom_delta）
+  MapperUpdate processScan(
+    double stamp_s,
+    const Scan & raw_scan,
+    const Pose2 & odom_pose);
+
+  // 触发一次全局位姿图优化并同步当前位姿
+  PoseGraphStats optimizeGraph();
+
+  // 按优化后的全部关键帧位姿重投影合成全局 OccupancyGrid
+  OccupancyGrid buildGlobalMap() const;
+
+  // 执行最终优化并将全局地图保存为 nav2/scan_localizer 兼容的 YAML + PGM
+  bool saveMapYaml(const std::string & base_path, std::string & err);
+
+  const Pose2 & currentPose() const {return current_pose_;}
+  std::size_t numKeyframes() const {return keyframes_.size();}
+  std::size_t numFinishedSubmaps() const {return finished_submaps_.size();}
+  std::size_t numLoopClosures() const {return graph_.numLoopEdges();}
+  Pose2 keyframePose(int kf_id) const {return graph_.nodePose(kf_id);}
+  const PoseGraph2D & poseGraph() const {return graph_;}
+
+private:
+  struct SubmapRecord
+  {
+    int id{0};
+    int anchor_kf_id{0};
+    Pose2 anchor_pose_at_creation{};
+    std::shared_ptr<SubmapGrid> grid;
+    std::shared_ptr<MapField> field;  // 冻结后填充
+  };
+
+  Scan preprocessScan(const Scan & raw_scan) const;
+  bool shouldInsertKeyframe(const Pose2 & pose) const;
+  int detectAndAddLoopClosures(int kf_id, const Scan & scan);
+  static Eigen::Matrix3d covarianceToInfo(const Cov3 & cov, double scale);
+
+  MapperConfig cfg_{};
+  Pose2 current_pose_{};
+  Pose2 last_kf_pose_{};
+  Pose2 last_odom_pose_{};
+  bool initialized_{false};
+  bool has_last_odom_{false};
+
+  int next_submap_id_{0};
+  std::deque<SubmapRecord> active_submaps_;
+  std::vector<SubmapRecord> finished_submaps_;
+  std::vector<Keyframe> keyframes_;
+  PoseGraph2D graph_;
+
+  std::shared_ptr<Matcher> loop_matcher_;
+};
+
+}  // namespace sloc
