@@ -12,14 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Offline map health analyzer and semantic corridor zone generator.
-
-Reads a ROS 2 occupancy map (.yaml + .pgm), computes the exact C++-compatible
-64-bit FNV-1a ``map_hash``, evaluates 2D LiDAR-visibility Fisher information
-matrices (``H = sum n_i n_i^T``) across free space, clusters degenerate
-corridor segments into polygons, and exports a starter ``zones.json`` (plus an
-optional pure-Python PNG heatmap overlay).
-"""
+"""Offline map health analyzer and semantic corridor zone generator."""
 
 import argparse
 from collections import deque
@@ -27,8 +20,8 @@ import json
 import math
 import os
 import struct
-import zlib
 from typing import Dict, List, Optional, Tuple
+import zlib
 
 
 class OccupancyMap:
@@ -52,7 +45,7 @@ class OccupancyMap:
         self.cells = cells  # unsigned view of int8 (-1 -> 255, 0 -> 0, 100 -> 100)
 
     def cell(self, gx: int, gy: int) -> int:
-        """Return signed occupancy value in [-1, 100] at grid cell (gx, gy)."""
+        """Return signed occupancy value in [-1, 100] at the given grid index."""
         v = self.cells[gy * self.width + gx]
         return v - 256 if v >= 128 else v
 
