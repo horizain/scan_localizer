@@ -125,6 +125,7 @@ public:
 
   // 设置当前地图内容指纹（写入 .json 摘要便于现场溯源，不影响 .slocbb 二进制格式）
   void set_map_hash(std::string hash);
+  void set_active_zones(std::string zones);
 
   // 等待后台落盘队列清空；force_finalize=true 时强制提交当前未满后窗的录制
   void flush_and_wait(bool force_finalize = false);
@@ -155,6 +156,7 @@ private:
   double last_dump_stamp_s_{-1e18};
   LocState prev_state_{LocState::UNINIT};
   std::string map_hash_;
+  std::string active_zones_;
 
   // 后台异步写盘线程
   std::mutex job_mtx_;

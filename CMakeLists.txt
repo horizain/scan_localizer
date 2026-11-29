@@ -73,6 +73,7 @@ add_library(scan_localizer_core STATIC
   src/logging.cpp
   src/pose_persistence.cpp
   src/scan_filter.cpp
+  src/semantic_zone.cpp
   src/version.cpp
 )
 add_dependencies(scan_localizer_core scan_localizer_gen_version)
@@ -263,6 +264,9 @@ if(BUILD_TESTING)
     scan_localizer_core scan_localizer_sim_lib)
   sloc_add_gtest(test_pose_persistence_and_scan_filter
     test/test_pose_persistence_and_scan_filter.cpp
+    scan_localizer_core scan_localizer_sim_lib)
+  sloc_add_gtest(test_semantic_zone
+    test/test_semantic_zone.cpp
     scan_localizer_core scan_localizer_sim_lib)
 
   if(SLOC_BUILD_ROS)

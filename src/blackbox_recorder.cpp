@@ -488,6 +488,12 @@ void BlackboxRecorder::set_map_hash(std::string hash)
   map_hash_ = std::move(hash);
 }
 
+void BlackboxRecorder::set_active_zones(std::string zones)
+{
+  std::lock_guard<std::mutex> lk(job_mtx_);
+  active_zones_ = std::move(zones);
+}
+
 void BlackboxRecorder::flush_and_wait(bool force_finalize)
 {
   if (!cfg_.enabled) {
@@ -568,13 +574,25 @@ bool BlackboxRecorder::write_bundle_to_disk(const BlackboxBundle & job)
     if (jfs.is_open()) {
       jfs << std::fixed << std::setprecision(4);
       std::string cur_map_hash;
+      std::string cur_active_zones;
       {
         std::lock_guard<std::mutex> lk(job_mtx_);
         cur_map_hash = map_hash_;
+        cur_active_zones = active_zones_;
       }
+      auto sanitize_json_str = [](const std::string & s) {
+          std::string out;
+          out.reserve(s.size());
+          for (char c : s) {
+            if (c == '"' || c == '\\') {out.push_back('\\');}
+            if (static_cast<unsigned char>(c) >= 0x20u) {out.push_back(c);}
+          }
+          return out;
+        };
       jfs << "{\n"
           << "  \"version\": \"" << version_string() << "\",\n"
-          << "  \"map_hash\": \"" << cur_map_hash << "\",\n"
+          << "  \"map_hash\": \"" << sanitize_json_str(cur_map_hash) << "\",\n"
+          << "  \"active_zones\": \"" << sanitize_json_str(cur_active_zones) << "\",\n"
           << "  \"trigger_stamp_s\": " << json_safe(job.trigger_stamp_s) << ",\n"
           << "  \"reason\": \"" << blackbox_trigger_name(job.reason) << "\",\n"
           << "  \"num_scans\": " << job.scans.size() << ",\n"

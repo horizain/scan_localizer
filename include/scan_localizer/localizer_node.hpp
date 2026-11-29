@@ -69,6 +69,7 @@
 #include "scan_localizer/odom_sync_buffer.hpp"
 #include "scan_localizer/pose_persistence.hpp"
 #include "scan_localizer/scan_filter.hpp"
+#include "scan_localizer/semantic_zone.hpp"
 
 namespace sloc
 {
@@ -105,6 +106,7 @@ private:
     std::uint64_t worker_dropped{0};
     std::size_t blackbox_dumps{0};
     std::string map_hash;
+    std::string active_zones;
   };
 
   // 工具方法
@@ -123,7 +125,10 @@ private:
   void resetResources();
 
   // 统一建图与切图入口（锁外构场与匹配器，加锁原子交换）
-  bool applyMap(std::shared_ptr<OccupancyGrid> grid, bool keep_pose);
+  bool applyMap(
+    std::shared_ptr<OccupancyGrid> grid, bool keep_pose,
+    const std::string & map_yaml_hint = "");
+  void syncEffectiveConfigLocked();
   bool loadMapFromYaml(const std::string & yaml_path);
 
   // Odom 查询：优先 TF2，回退带时间戳环形缓冲插值
@@ -195,6 +200,8 @@ private:
   bool blackbox_enabled_{false};
   std::string blackbox_output_dir_{"/tmp/scan_localizer_blackbox"};
   std::string pose_persist_path_{};
+  std::string semantic_zones_path_{};
+  bool semantic_zones_strict_hash_{false};
   double pose_persist_interval_s_{15.0};
   double last_pose_persist_s_{-1e18};
   double transform_tolerance_{0.1};
@@ -249,6 +256,12 @@ private:
   std::unique_ptr<LocalizerCore> core_;
   std::unique_ptr<AsyncGlobalWorker> global_worker_;
   std::unique_ptr<BlackboxRecorder> blackbox_;
+  std::shared_ptr<SemanticZoneMap> zone_map_;
+  ZoneMask active_zone_mask_{};
+  std::string active_zones_str_;
+  ScanFilterConfig effective_filter_cfg_{};
+  LocState last_zone_eval_state_{LocState::UNINIT};
+  bool last_zone_manual_global_{false};
 
   // ---------- ROS 实体 ----------
   rclcpp::TimerBase::SharedPtr autostart_timer_;

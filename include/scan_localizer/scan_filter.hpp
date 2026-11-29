@@ -29,6 +29,9 @@ struct ScanFilterConfig
   // 近距圆形自遮挡裁剪半径 (m)，<=0 关闭
   double self_crop_radius{0.0};
 
+  // 远距截断上限 (m)，<=0 关闭（如对接区忽略远处通道杂波）
+  double range_max{0.0};
+
   // 可选车体矩形自遮挡裁剪盒（base_link 系），enable_box_crop=true 时生效
   bool enable_box_crop{false};
   double crop_min_x{-0.30};
@@ -43,7 +46,8 @@ struct ScanFilterConfig
 
   bool active() const
   {
-    return self_crop_radius > 0.0 || enable_box_crop || outlier_radius > 0.0;
+    return self_crop_radius > 0.0 || range_max > 0.0 ||
+           enable_box_crop || outlier_radius > 0.0;
   }
 };
 

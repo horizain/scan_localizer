@@ -31,4 +31,5 @@
 #include "scan_localizer/pose_persistence.hpp"
 #include "scan_localizer/scan_filter.hpp"
 #include "scan_localizer/se2.hpp"
+#include "scan_localizer/semantic_zone.hpp"
 #include "scan_localizer/version.hpp"

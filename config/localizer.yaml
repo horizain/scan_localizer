@@ -97,6 +97,9 @@
     # --- 断电记忆 / 冷启动锚点持久化（空路径表示关闭） ---
     pose_persist_path: ""
     pose_persist_interval_s: 15.0
+    # --- 地图语义区域旁路策略（留空时若存在 <map>.zones.json 自动发现） ---
+    semantic_zones_path: ""           # 语义区域 JSON 路径（只读，留空支持自动发现）
+    semantic_zones_strict_hash: false # true 时 map_hash 变动即拒载，false 允许同坐标系告警加载
 
     # --- TF 发布与查询 ---
     tf_broadcast: true                # 是否广播 map -> odom TF

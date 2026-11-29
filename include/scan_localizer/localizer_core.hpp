@@ -188,6 +188,7 @@ public:
   CoreOutput on_scan(const Scan & scan);
 
   LocState state() const {return state_;}
+  bool is_manual_global() const {return manual_global_;}
   Pose2 pose() const {return last_pose_;}
   Cov3 last_cov() const {return P4_.topLeftCorner<3, 3>();}
   double gyro_bias() const {return gyro_bias_;}

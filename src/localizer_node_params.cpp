@@ -64,7 +64,8 @@ bool isReadOnlyAfterConfigure(const std::string & name)
          name == "global_async" ||
          name == "blackbox_enabled" ||
          name == "blackbox_output_dir" ||
-         name == "pose_persist_path";
+         name == "pose_persist_path" ||
+         name == "semantic_zones_path";
 }
 }  // namespace
 
@@ -118,6 +119,8 @@ void LocalizerNode::declareParameters()
   declare_parameter<std::string>("blackbox_output_dir", blackbox_output_dir_);
   declare_parameter<std::string>("pose_persist_path", pose_persist_path_);
   declare_parameter<double>("pose_persist_interval_s", pose_persist_interval_s_);
+  declare_parameter<std::string>("semantic_zones_path", semantic_zones_path_);
+  declare_parameter<bool>("semantic_zones_strict_hash", semantic_zones_strict_hash_);
 
   // TF 与扫描预处理
   declare_parameter<double>("transform_tolerance", transform_tolerance_);
@@ -232,6 +235,10 @@ bool LocalizerNode::readAndValidateParameters()
     get_parameter("pose_persist_path").as_string();
   const double pose_persist_interval_s =
     get_parameter("pose_persist_interval_s").as_double();
+  const std::string semantic_zones_path =
+    get_parameter("semantic_zones_path").as_string();
+  const bool semantic_zones_strict_hash =
+    get_parameter("semantic_zones_strict_hash").as_bool();
   const double transform_tolerance =
     get_parameter("transform_tolerance").as_double();
   const bool tf_broadcast = get_parameter("tf_broadcast").as_bool();
@@ -359,6 +366,8 @@ bool LocalizerNode::readAndValidateParameters()
   blackbox_output_dir_ = blackbox_output_dir;
   pose_persist_path_ = pose_persist_path;
   pose_persist_interval_s_ = pose_persist_interval_s;
+  semantic_zones_path_ = semantic_zones_path;
+  semantic_zones_strict_hash_ = semantic_zones_strict_hash;
   transform_tolerance_ = transform_tolerance;
   tf_broadcast_ = tf_broadcast;
   tf_publish_rate_ = tf_publish_rate;
@@ -403,6 +412,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   double next_scan_self_crop = scan_self_crop_radius_;
   double next_scan_outlier = scan_outlier_radius_;
   double next_pose_persist_interval = pose_persist_interval_s_;
+  bool next_zones_strict_hash = semantic_zones_strict_hash_;
   double next_max_imu_dt = max_imu_dt_;
   double next_odom_timeout = odom_timeout_;
   double next_laser_x = laser_x_;
@@ -688,6 +698,8 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
         return reject("pose_persist_interval_s must be >= 0");
       }
       next_pose_persist_interval = v;
+    } else if (name == "semantic_zones_strict_hash") {
+      next_zones_strict_hash = p.as_bool();
     } else if (name == "max_imu_dt") {
       const double v = p.as_double();
       if (!isFinitePositive(v)) {
@@ -756,6 +768,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   scan_self_crop_radius_ = next_scan_self_crop;
   scan_outlier_radius_ = next_scan_outlier;
   pose_persist_interval_s_ = next_pose_persist_interval;
+  semantic_zones_strict_hash_ = next_zones_strict_hash;
   max_imu_dt_ = next_max_imu_dt;
   odom_timeout_ = next_odom_timeout;
   laser_x_ = next_laser_x;
@@ -764,7 +777,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   map_keep_pose_ = next_map_keep_pose;
 
   if (core_changed && core_) {
-    core_->set_options(fine_on_ ? fine_cfg_ : core_cfg_);
+    syncEffectiveConfigLocked();
   }
   if (worker_changed && global_worker_) {
     GlobalWorkerConfig wcfg;

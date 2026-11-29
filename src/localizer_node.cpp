@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <cstddef>
 #include <utility>
 
@@ -114,6 +115,28 @@ CoreConfig LocalizerNode::buildFineConfig(const CoreConfig & base)
   fine.match_opt.max_iterations = 30;
   fine.min_inlier_ratio = 0.75;
   return fine;
+}
+
+void LocalizerNode::syncEffectiveConfigLocked()
+{
+  if (!core_) {return;}
+  CoreConfig eff = core_cfg_;
+  ScanFilterConfig eff_filter;
+  eff_filter.self_crop_radius = scan_self_crop_radius_;
+  eff_filter.outlier_radius = scan_outlier_radius_;
+  if (zone_map_ && active_zone_mask_.any()) {
+    const auto cov = core_->last_cov();
+    const double pos_sigma = std::sqrt(
+      std::max(0.0, std::max(cov(0, 0), cov(1, 1))));
+    zone_map_->apply_policy(
+      active_zone_mask_, core_->state(), core_->is_manual_global(),
+      pos_sigma, eff, eff_filter);
+  }
+  if (fine_on_) {
+    eff = buildFineConfig(eff);
+  }
+  effective_filter_cfg_ = eff_filter;
+  core_->set_options(eff);
 }
 
 Pose2 LocalizerNode::odomToPose(const nav_msgs::msg::Odometry & m) const
@@ -241,6 +264,9 @@ LocalizerNode::CallbackReturn LocalizerNode::on_configure(
       blackbox_ = std::make_unique<BlackboxRecorder>(bbcfg);
     } else {
       blackbox_.reset();
+    zone_map_.reset();
+    active_zone_mask_.clear();
+    active_zones_str_.clear();
     }
     fine_on_ = false;
     map_received_ = false;
@@ -418,7 +444,8 @@ LocalizerNode::CallbackReturn LocalizerNode::on_shutdown(
 }
 
 bool LocalizerNode::applyMap(
-  std::shared_ptr<OccupancyGrid> grid, bool keep_pose)
+  std::shared_ptr<OccupancyGrid> grid, bool keep_pose,
+  const std::string & map_yaml_hint)
 {
   if (!grid || grid->width <= 0 || grid->height <= 0 ||
     !isFinitePositive(grid->resolution))
@@ -440,9 +467,13 @@ bool LocalizerNode::applyMap(
   double sigma = 0.20;
   std::string matcher_name;
   double ndt_voxel = 0.5;
+  std::string zones_path_cfg;
+  bool zones_strict_hash = false;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     sigma = likelihood_sigma_;
+    zones_path_cfg = semantic_zones_path_;
+    zones_strict_hash = semantic_zones_strict_hash_;
     matcher_name = matcher_name_;
     ndt_voxel = ndt_voxel_;
   }
@@ -458,6 +489,46 @@ bool LocalizerNode::applyMap(
       get_logger(), "applyMap: failed to build matcher '%s'",
       matcher_name.c_str());
     return false;
+  }
+
+  // 锁外加载并校验语义区域配置文件（支持显式路径或同目录 <map_stem>.zones.json 自动发现）
+  std::shared_ptr<SemanticZoneMap> loaded_zones;
+  std::string eff_zones_path = zones_path_cfg;
+  if (eff_zones_path.empty() && !map_yaml_hint.empty()) {
+    std::filesystem::path candidate(map_yaml_hint);
+    candidate.replace_extension(".zones.json");
+    std::error_code ec;
+    if (std::filesystem::exists(candidate, ec)) {
+      eff_zones_path = candidate.string();
+    }
+  }
+  if (!eff_zones_path.empty()) {
+    auto zm = std::make_shared<SemanticZoneMap>();
+    std::string zerr;
+    if (load_semantic_zones_file(eff_zones_path, *zm, &zerr)) {
+      const auto hm = zm->validate_against(*field, zones_strict_hash);
+      if (hm == ZoneHashMatch::kExactHash || hm == ZoneHashMatch::kUnchecked) {
+        loaded_zones = std::move(zm);
+        RCLCPP_INFO(
+          get_logger(), "loaded %zu semantic zones from %s",
+          loaded_zones->size(), eff_zones_path.c_str());
+      } else if (hm == ZoneHashMatch::kMetaOnly) {
+        loaded_zones = std::move(zm);
+        RCLCPP_WARN(
+          get_logger(),
+          "semantic zones map_hash mismatch (grid meta compatible); loaded %zu zones from %s",
+          loaded_zones->size(), eff_zones_path.c_str());
+      } else {
+        RCLCPP_WARN(
+          get_logger(),
+          "ignoring semantic zones %s: map hash/metadata mismatch with active map",
+          eff_zones_path.c_str());
+      }
+    } else {
+      RCLCPP_WARN(
+        get_logger(), "failed to load semantic zones %s: %s",
+        eff_zones_path.c_str(), zerr.c_str());
+    }
   }
 
   const int map_w = grid->width;
@@ -484,8 +555,15 @@ bool LocalizerNode::applyMap(
     global_retry_gate_.reset();
     core_->set_map(field_);
     core_->set_matcher(matcher_);
+    zone_map_ = std::move(loaded_zones);
+    active_zone_mask_.clear();
+    active_zones_str_.clear();
+    last_zone_eval_state_ = core_->state();
+    last_zone_manual_global_ = core_->is_manual_global();
+    syncEffectiveConfigLocked();
     if (blackbox_) {
       blackbox_->set_map_hash(field_->map_hash());
+      blackbox_->set_active_zones("");
     }
     map_received_ = true;
 
@@ -531,7 +609,7 @@ bool LocalizerNode::loadMapFromYaml(const std::string & yaml_path)
     std::lock_guard<std::mutex> lk(state_mtx_);
     keep_pose = map_keep_pose_;
   }
-  return applyMap(std::move(grid), keep_pose);
+  return applyMap(std::move(grid), keep_pose, yaml_path);
 }
 
 void LocalizerNode::onMap(const nav_msgs::msg::OccupancyGrid::SharedPtr m)
@@ -922,6 +1000,41 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
     const rclcpp::Time eff_scan_stamp =
       scan_stamp.nanoseconds() == 0 ? now() : scan_stamp;
     active_scan_stamp_s_ = eff_scan_stamp.seconds();
+    if (zone_map_) {
+      const Pose2 pose_pred =
+        have_odom ? (core_->map_to_odom() * odom_at_scan) : core_->pose();
+      const LocState cur_state = core_->state();
+      const bool cur_manual_global = core_->is_manual_global();
+      const auto cov = core_->last_cov();
+      const double pos_sigma = std::sqrt(
+        std::max(0.0, std::max(cov(0, 0), cov(1, 1))));
+      const ZoneMask new_mask =
+        zone_map_->evaluate_robot_zones(pose_pred, active_zone_mask_);
+      if (new_mask != active_zone_mask_ || cur_state != last_zone_eval_state_ ||
+        cur_manual_global != last_zone_manual_global_)
+      {
+        const bool mask_changed = (new_mask != active_zone_mask_);
+        active_zone_mask_ = new_mask;
+        last_zone_eval_state_ = cur_state;
+        last_zone_manual_global_ = cur_manual_global;
+        if (mask_changed) {
+          active_zones_str_ = zone_map_->format_active_names(active_zone_mask_);
+          if (blackbox_) {
+            blackbox_->set_active_zones(active_zones_str_);
+          }
+        }
+        syncEffectiveConfigLocked();
+      }
+      if (effective_filter_cfg_.range_max > 0.0 ||
+        effective_filter_cfg_.outlier_radius != scan_outlier_radius_)
+      {
+        scan = filter_scan(scan, effective_filter_cfg_);
+      }
+      if (zone_map_->has_scan_mask_zones()) {
+        scan = zone_map_->apply_scan_mask(scan, pose_pred, cur_state, pos_sigma);
+      }
+    }
+
     last_scan_ = scan;
     has_last_scan_ = true;
 
@@ -1150,8 +1263,8 @@ void LocalizerNode::onSetFineMode(
     res->message = "not configured";
     return;
   }
-  core_->set_options(req->data ? fine_cfg_ : core_cfg_);
   fine_on_ = req->data;
+  syncEffectiveConfigLocked();
   res->success = true;
   res->message = req->data ?
     "fine mode (docking) enabled" : "fine mode disabled";
@@ -1237,6 +1350,7 @@ LocalizerNode::OutputSnapshot LocalizerNode::buildSnapshotLocked(
   if (field_) {
     snap.map_hash = field_->map_hash();
   }
+  snap.active_zones = active_zones_str_;
   snap.publish_tf = tf_broadcast_ && core_ &&
     core_->state() != LocState::UNINIT;
   if (snap.publish_tf) {
@@ -1417,6 +1531,9 @@ void LocalizerNode::publishOutputs(
     st.values.push_back(kv);
     kv.key = "map_hash";
     kv.value = snap.map_hash;
+    st.values.push_back(kv);
+    kv.key = "active_zones";
+    kv.value = snap.active_zones;
     st.values.push_back(kv);
     da.status.push_back(st);
     status_pub_->publish(da);

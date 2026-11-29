@@ -30,6 +30,8 @@ Scan filter_scan(const Scan & in, const ScanFilterConfig & cfg)
 
   const bool use_rad_crop = std::isfinite(cfg.self_crop_radius) && cfg.self_crop_radius > 0.0;
   const double crop_r2 = use_rad_crop ? (cfg.self_crop_radius * cfg.self_crop_radius) : 0.0;
+  const bool use_range_max = std::isfinite(cfg.range_max) && cfg.range_max > 0.0;
+  const double max_r2 = use_range_max ? (cfg.range_max * cfg.range_max) : 0.0;
   const bool use_box_crop = cfg.enable_box_crop &&
     std::isfinite(cfg.crop_min_x) && std::isfinite(cfg.crop_max_x) &&
     std::isfinite(cfg.crop_min_y) && std::isfinite(cfg.crop_max_y) &&
@@ -40,7 +42,9 @@ Scan filter_scan(const Scan & in, const ScanFilterConfig & cfg)
   stage1.reserve(in.points.size());
   for (const auto & pt : in.points) {
     if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {continue;}
-    if (use_rad_crop && pt.squaredNorm() < crop_r2) {continue;}
+    const double r2 = pt.squaredNorm();
+    if (use_rad_crop && r2 < crop_r2) {continue;}
+    if (use_range_max && r2 > max_r2) {continue;}
     if (use_box_crop &&
       pt.x() >= cfg.crop_min_x && pt.x() <= cfg.crop_max_x &&
       pt.y() >= cfg.crop_min_y && pt.y() <= cfg.crop_max_y)
