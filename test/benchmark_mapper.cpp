@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -63,6 +64,7 @@ struct Stat
 {
   double median{0.0};
   double p90{0.0};
+  double p99{0.0};
   double mean{0.0};
   double max{0.0};
 };
@@ -76,6 +78,9 @@ Stat calc_stats(std::vector<double> v)
   const std::size_t idx90 = std::min(
     v.size() - 1, static_cast<std::size_t>(0.9 * static_cast<double>(v.size())));
   s.p90 = v[idx90];
+  const std::size_t idx99 = std::min(
+    v.size() - 1, static_cast<std::size_t>(0.99 * static_cast<double>(v.size())));
+  s.p99 = v[idx99];
   s.max = v.back();
   double sum = 0.0;
   for (double x : v) {
@@ -266,6 +271,21 @@ MappingMetrics run_mapper_pipeline_case(
   return m;
 }
 
+double read_peak_rss_mb()
+{
+  std::ifstream ifs("/proc/self/status");
+  std::string line;
+  while (std::getline(ifs, line)) {
+    if (line.rfind("VmHWM:", 0) == 0) {
+      double kb = 0.0;
+      if (std::sscanf(line.c_str() + 6, "%lf", &kb) == 1) {
+        return kb / 1024.0;
+      }
+    }
+  }
+  return 0.0;
+}
+
 void print_row(const std::string & name, const MappingMetrics & m)
 {
   std::cout << std::left << std::setw(26) << name
@@ -285,8 +305,11 @@ void print_row(const std::string & name, const MappingMetrics & m)
 int main(int argc, char ** argv)
 {
   bool quick = false;
+  bool only_m7 = false;
   for (int i = 1; i < argc; ++i) {
-    if (std::string(argv[i]) == "--quick") {quick = true;}
+    const std::string arg(argv[i]);
+    if (arg == "--quick") {quick = true;}
+    if (arg == "--only-m7") {only_m7 = true;}
   }
 
   std::cout << "scan_mapper " << sloc::version_string()
@@ -329,6 +352,7 @@ int main(int argc, char ** argv)
   std::cout << "warehouse 104m loop: " << wh_traj.size()
             << " frames, 360 beams, 1cm noise, 2% trans + 1.5% rot odom slip\n\n";
 
+  if (!only_m7) {
   // ================= M1 仓库 104m 环路建图 =================
   std::cout << "== M1 warehouse 104m loop mapping (no-loop vs sync vs async) ==\n"
             << std::left << std::setw(26) << "mode"
@@ -608,6 +632,112 @@ int main(int argc, char ** argv)
               << "  pos_p90 " << ls.p90 << " m"
               << "  pos_max " << ls.max << " m\n";
   }
+
+  }  // if (!only_m7)
+
+  // ================= M7 万平米大型多区仓库（5cm vs 2.5cm 高分基线） =================
+  std::cout << "\n== M7 10,000m^2 large warehouse (100x100m, 5cm vs 2.5cm high-res) ==\n"
+            << std::left << std::setw(24) << "profile"
+            << std::right << std::setw(9) << "ate_mean"
+            << std::setw(9) << "ate_max"
+            << std::setw(6) << "smaps"
+            << std::setw(6) << "loops"
+            << std::setw(8) << "ms_med"
+            << std::setw(8) << "ms_p99"
+            << std::setw(11) << "mapbld_ms"
+            << std::setw(9) << "rss_mb" << "\n";
+
+  const double m7_step = quick ? 0.75 : 0.50;
+  const auto lg_traj = sim::make_large_warehouse_trajectory(1, m7_step);
+  const Pose2 lg_w2m = lg_traj.front().inverse();
+  std::vector<Pose2> lg_gt;
+  std::vector<Pose2> lg_odom;
+  lg_gt.reserve(lg_traj.size());
+  lg_odom.reserve(lg_traj.size());
+  Pose2 lg_o{0.0, 0.0, 0.0};
+  for (std::size_t i = 0; i < lg_traj.size(); ++i) {
+    if (i > 0) {
+      Pose2 d = lg_traj[i - 1].inverse() * lg_traj[i];
+      d.x *= 1.015;
+      d.y *= 1.015;
+      d.theta = wrap_angle(d.theta * 1.01);
+      lg_o = lg_o * d;
+    }
+    lg_gt.push_back(lg_w2m * lg_traj[i]);
+    lg_odom.push_back(lg_o);
+  }
+
+  auto run_m7_profile = [&](const std::string & label, double res) {
+      const auto lg_map = sim::make_large_warehouse(res);
+      std::mt19937 m7_rng(2026);
+      sim::ScanSimConfig sc;
+      sc.beams = 360;
+      sc.range_max = 18.0;
+      sc.noise_std = 0.01;
+      std::vector<Scan> lg_scans;
+      lg_scans.reserve(lg_traj.size());
+      for (const auto & p : lg_traj) {
+        lg_scans.push_back(sim::make_scan(lg_map, p, sc, m7_rng));
+      }
+
+      MapperPipelineConfig pcfg;
+      pcfg.core.submap.resolution = res;
+      pcfg.core.submap.max_ray_range = 20.0;
+      pcfg.core.submap_num_scans = 45;
+      pcfg.core.keyframe_dist_m = 0.50;
+      pcfg.core.keyframe_ang_rad = 0.15;
+      pcfg.core.match_window_lin = 0.20;
+      pcfg.core.match_window_ang = 0.12;
+      pcfg.core.match_step_lin = std::max(res, 0.04);
+      pcfg.core.enable_loop_closure = true;
+      pcfg.core.async_loop_closure = true;
+      pcfg.core.loop_min_submap_gap = 2;
+      pcfg.core.loop_search_radius_m = 10.0;
+      pcfg.core.loop_check_every_n_keyframes = 4;
+
+      MapperPipeline pipeline(pcfg);
+      std::vector<double> step_ms;
+      std::vector<Pose2> est_poses;
+      step_ms.reserve(lg_scans.size());
+      est_poses.reserve(lg_scans.size());
+      for (std::size_t i = 0; i < lg_scans.size(); ++i) {
+        const double t = static_cast<double>(i) * 0.2;
+        pipeline.push_odom(t, lg_odom[i]);
+        const auto t0 = Clock::now();
+        const auto upd = pipeline.process_scan(t, lg_scans[i]);
+        step_ms.push_back(ms_since(t0));
+        est_poses.push_back(upd.pose);
+      }
+      (void)pipeline.wait_async_idle(15000);
+
+      const auto t_mb = Clock::now();
+      const OccupancyGrid gmap = pipeline.build_global_map();
+      const double mapbuild_ms = ms_since(t_mb);
+      (void)gmap;
+
+      std::vector<double> errs;
+      errs.reserve(est_poses.size());
+      for (std::size_t i = 0; i < est_poses.size(); ++i) {
+        errs.push_back(std::hypot(
+          est_poses[i].x - lg_gt[i].x, est_poses[i].y - lg_gt[i].y));
+      }
+      const Stat es = calc_stats(errs);
+      const Stat ts = calc_stats(step_ms);
+      const auto diag = pipeline.diagnostics();
+      std::cout << std::left << std::setw(24) << label
+                << std::right << std::fixed
+                << std::setw(9) << std::setprecision(4) << es.mean
+                << std::setw(9) << std::setprecision(4) << es.max
+                << std::setw(6) << diag.num_finished_submaps
+                << std::setw(6) << diag.num_loop_closures
+                << std::setw(8) << std::setprecision(2) << ts.median
+                << std::setw(8) << std::setprecision(2) << ts.p99
+                << std::setw(11) << std::setprecision(1) << mapbuild_ms
+                << std::setw(9) << std::setprecision(1) << read_peak_rss_mb() << "\n";
+    };
+
+  run_m7_profile("large_100x100_5cm", 0.05);
+  run_m7_profile("large_100x100_2.5cm", 0.025);
 
   std::cout << "\nmapper benchmark done.\n";
   return 0;

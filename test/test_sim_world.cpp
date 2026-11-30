@@ -160,4 +160,30 @@ TEST(SimWorldTest, WarehouseTrajectoryLengthAndContinuity)
   EXPECT_NEAR(total_len, 104.0, 1e-6);
 }
 
+TEST(SimWorldTest, LargeWarehouseDimensionsAndClearance)
+{
+  const auto map_5cm = sloc::sim::make_large_warehouse(0.05);
+  ASSERT_EQ(map_5cm.width, 2000);
+  ASSERT_EQ(map_5cm.height, 2000);
+  const auto map_25mm = sloc::sim::make_large_warehouse(0.025);
+  ASSERT_EQ(map_25mm.width, 4000);
+  ASSERT_EQ(map_25mm.height, 4000);
+
+  const auto traj = sloc::sim::make_large_warehouse_trajectory(1, 0.50);
+  ASSERT_EQ(traj.size(), 1441u);  // 起点 + 720m / 0.50m = 1441
+  double total_len = 0.0;
+  for (std::size_t i = 0; i < traj.size(); ++i) {
+    if (i > 0) {
+      total_len += std::hypot(
+        traj[i].x - traj[i - 1].x, traj[i].y - traj[i - 1].y);
+    }
+    const auto idx = map_5cm.worldToGridIndex(traj[i].x, traj[i].y);
+    ASSERT_TRUE(map_5cm.inside(idx.x(), idx.y()));
+    ASSERT_EQ(
+      map_5cm.cells[static_cast<std::size_t>(idx.y()) * map_5cm.width + idx.x()],
+      0) << "waypoint " << i << " collided with obstacle";
+  }
+  EXPECT_NEAR(total_len, 720.0, 1e-6);
+}
+
 }  // namespace

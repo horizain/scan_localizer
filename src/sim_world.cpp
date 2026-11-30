@@ -494,6 +494,82 @@ std::vector<Pose2> random_free_poses(
   return out;
 }
 
+OccupancyGrid make_large_warehouse(double resolution)
+{
+  OccupancyGrid g;
+  g.resolution = resolution;
+  g.width = static_cast<int>(std::lround(100.0 / resolution));
+  g.height = static_cast<int>(std::lround(100.0 / resolution));
+  g.origin_x = 0.0;
+  g.origin_y = 0.0;
+  g.cells.assign(
+    static_cast<std::size_t>(g.width) * static_cast<std::size_t>(g.height), 0);
+
+  const double margin = 1.5 * resolution;
+  const double max_x = 100.0 - margin;
+  const double max_y = 100.0 - margin;
+  box(g, margin, margin, max_x, max_y);
+  mark_exterior_unknown(g, margin, margin, max_x, max_y);
+
+  // 外墙凸肋（增强外圈走廊纵向可观性，严格留在 [0, 1.4m] 与 [98.6, 100m] 边界带内）
+  const double rib_xs[] = {18.0, 36.0, 64.0, 82.0};
+  for (double rx : rib_xs) {
+    box(g, rx - 0.6, margin, rx + 0.6, 1.3);
+    box(g, rx - 0.6, 98.7, rx + 0.6, max_y);
+  }
+  const double rib_ys[] = {20.0, 38.0, 62.0, 80.0};
+  for (double ry : rib_ys) {
+    box(g, margin, ry - 0.6, 1.3, ry + 0.6);
+    box(g, 98.7, ry - 0.6, max_x, ry + 0.6);
+  }
+
+  // 西南区 [10, 44] x [10, 44]：四排交错非对称物流货架
+  box(g, 11.0, 12.0, 26.0, 14.5);
+  box(g, 30.0, 12.0, 43.0, 14.5);
+  box(g, 11.0, 21.0, 22.0, 23.5);
+  box(g, 27.0, 21.0, 43.0, 23.5);
+  box(g, 11.0, 30.0, 31.0, 32.5);
+  box(g, 35.0, 30.0, 43.0, 32.5);
+  box(g, 11.0, 39.0, 25.0, 41.5);
+  box(g, 29.0, 39.0, 43.0, 41.5);
+
+  // 东南区 [56, 90] x [10, 44]：带门洞隔间与打包工作区
+  rasterize_segment(g, 57.0, 11.0, 70.0, 11.0);
+  rasterize_segment(g, 76.0, 11.0, 89.0, 11.0);
+  rasterize_segment(g, 57.0, 43.0, 68.0, 43.0);
+  rasterize_segment(g, 74.0, 43.0, 89.0, 43.0);
+  rasterize_segment(g, 57.0, 11.0, 57.0, 24.0);
+  rasterize_segment(g, 57.0, 30.0, 57.0, 43.0);
+  rasterize_segment(g, 89.0, 11.0, 89.0, 26.0);
+  rasterize_segment(g, 89.0, 32.0, 89.0, 43.0);
+  rasterize_segment(g, 72.0, 11.0, 72.0, 25.0);
+  rasterize_segment(g, 72.0, 31.0, 72.0, 43.0);
+  rasterize_segment(g, 57.0, 27.0, 69.0, 27.0);
+  box(g, 77.0, 16.0, 84.0, 21.0);
+  box(g, 61.0, 33.0, 67.0, 38.0);
+
+  // 东北区 [56, 90] x [56, 90]：稀疏结构柱阵 + 三个非对称设备岛
+  for (int i = 0; i < 4; ++i) {
+    for (int j = 0; j < 4; ++j) {
+      const double cx = 59.0 + i * 9.5;
+      const double cy = 59.0 + j * 9.5;
+      box(g, cx - 0.4, cy - 0.4, cx + 0.4, cy + 0.4);
+    }
+  }
+  box(g, 62.0, 62.0, 69.0, 67.0);
+  box(g, 76.0, 70.0, 86.0, 76.0);
+  box(g, 60.0, 80.0, 72.0, 86.0);
+
+  // 西北区 [10, 44] x [56, 90]：越库装卸岛与异形隔墙
+  box(g, 12.0, 58.0, 18.0, 70.0);
+  box(g, 24.0, 62.0, 32.0, 74.0);
+  box(g, 36.0, 58.0, 42.0, 68.0);
+  box(g, 14.0, 78.0, 28.0, 86.0);
+  box(g, 33.0, 76.0, 42.0, 87.0);
+
+  return g;
+}
+
 std::vector<Pose2> make_warehouse_trajectory(int laps, double step_m)
 {
   std::vector<Pose2> traj;
@@ -505,6 +581,38 @@ std::vector<Pose2> make_warehouse_trajectory(int laps, double step_m)
   traj.push_back(cur);
   for (int lap = 0; lap < laps; ++lap) {
     for (std::size_t seg = 0; seg < 4; ++seg) {
+      const double dx = loop[seg + 1].x - loop[seg].x;
+      const double dy = loop[seg + 1].y - loop[seg].y;
+      const double len = std::hypot(dx, dy);
+      const int n = std::max(1, static_cast<int>(std::lround(len / step_m)));
+      const double heading = std::atan2(dy, dx);
+      for (int i = 1; i <= n; ++i) {
+        const double t = static_cast<double>(i) / static_cast<double>(n);
+        cur.x = loop[seg].x + dx * t;
+        cur.y = loop[seg].y + dy * t;
+        cur.theta = heading;
+        traj.push_back(cur);
+      }
+    }
+  }
+  return traj;
+}
+
+std::vector<Pose2> make_large_warehouse_trajectory(int laps, double step_m)
+{
+  std::vector<Pose2> traj;
+  if (laps <= 0 || step_m <= 0.0) {return traj;}
+  struct Waypoint { double x, y; };
+  // 外圈 360m + 十字主通道 360m = 每圈 720m（全 90° 转向，多次跨越闭环交汇点）
+  const Waypoint loop[] = {
+    {5.0, 5.0}, {95.0, 5.0}, {95.0, 95.0}, {5.0, 95.0}, {5.0, 5.0},
+    {5.0, 50.0}, {95.0, 50.0}, {95.0, 95.0}, {50.0, 95.0}, {50.0, 5.0},
+    {5.0, 5.0}};
+  constexpr std::size_t kNumSegs = (sizeof(loop) / sizeof(loop[0])) - 1u;
+  Pose2 cur(loop[0].x, loop[0].y, 0.0);
+  traj.push_back(cur);
+  for (int lap = 0; lap < laps; ++lap) {
+    for (std::size_t seg = 0; seg < kNumSegs; ++seg) {
       const double dx = loop[seg + 1].x - loop[seg].x;
       const double dy = loop[seg + 1].y - loop[seg].y;
       const double len = std::hypot(dx, dy);
