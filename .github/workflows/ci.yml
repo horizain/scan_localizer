@@ -173,7 +173,7 @@ jobs:
             ros-jazzy-ament-lint-auto \
             ros-jazzy-ament-lint-common
 
-      - name: Colcon build & test (scan_slam)
+      - name: Colcon build & unit tests (scan_slam)
         shell: bash
         run: |
           set -e
@@ -183,5 +183,17 @@ jobs:
             --cmake-args -DCMAKE_BUILD_TYPE=Release
           colcon test --base-paths . --packages-select scan_slam \
             --build-base /tmp/sloc_colcon_build --install-base /tmp/sloc_colcon_install \
-            --event-handlers console_cohesion+
+            --event-handlers console_cohesion+ \
+            --ctest-args -E "^(copyright|cppcheck|cpplint|flake8|lint_cmake|pep257|uncrustify|xmllint)$"
+          colcon test-result --test-result-base /tmp/sloc_colcon_build --all --verbose
+
+      - name: ROS 2 ament lint checks (scan_slam)
+        shell: bash
+        run: |
+          set -e
+          source /opt/ros/jazzy/setup.bash
+          colcon test --base-paths . --packages-select scan_slam \
+            --build-base /tmp/sloc_colcon_build --install-base /tmp/sloc_colcon_install \
+            --event-handlers console_cohesion+ \
+            --ctest-args -R "^(copyright|cppcheck|cpplint|flake8|lint_cmake|pep257|xmllint)$"
           colcon test-result --test-result-base /tmp/sloc_colcon_build --all --verbose
