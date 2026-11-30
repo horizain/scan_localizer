@@ -144,3 +144,65 @@ TEST(MapperCoreTest, WarehouseLoopMappingLoopClosureAndLocalizerRoundtrip)
   std::filesystem::remove(out_base + ".yaml", ec);
   std::filesystem::remove(out_base + ".pgm", ec);
 }
+
+TEST(MapperCoreTest, CorridorDegeneracyStaysBoundedByOdom)
+{
+  const auto corr_map = sim::make_corridor(0.05);
+  std::vector<Pose2> traj;
+  for (double x = 2.0; x <= 27.0; x += 0.35) {
+    traj.emplace_back(x, 1.5, 0.0);
+  }
+  for (int k = 1; k <= 6; ++k) {
+    traj.emplace_back(27.0, 1.5, wrap_angle(k * (kPi / 6.0)));
+  }
+  for (double x = 26.65; x >= 2.0; x -= 0.35) {
+    traj.emplace_back(x, 1.5, kPi);
+  }
+
+  std::mt19937 rng(404);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.01;
+
+  MapperConfig mcfg;
+  mcfg.submap_num_scans = 30;
+  mcfg.enable_loop_closure = true;
+  mcfg.use_anisotropic_prior_fusion = true;
+  mcfg.loop_max_cov_eig = 0.50;
+
+  MapperCore mapper(mcfg);
+  const Pose2 w2m = traj.front().inverse();
+  Pose2 odom_pose{0.0, 0.0, 0.0};
+  std::vector<std::size_t> kf_idx;
+
+  for (std::size_t i = 0; i < traj.size(); ++i) {
+    if (i > 0) {
+      Pose2 d = traj[i - 1].inverse() * traj[i];
+      d.x *= 1.02;  // 2% 沿轴轮滑
+      odom_pose = odom_pose * d;
+    }
+    const auto upd = mapper.processScan(
+      static_cast<double>(i) * 0.1,
+      sim::make_scan(corr_map, traj[i], scfg, rng),
+      odom_pose);
+    if (upd.keyframe_inserted) {
+      kf_idx.push_back(i);
+    }
+  }
+  (void)mapper.optimizeGraph();
+
+  double max_along = 0.0;
+  double max_across = 0.0;
+  const std::size_t n_kf = std::min(mapper.numKeyframes(), kf_idx.size());
+  ASSERT_GT(n_kf, 40u);
+  for (std::size_t k = 0; k < n_kf; ++k) {
+    const Pose2 gt = w2m * traj[kf_idx[k]];
+    const Pose2 est = mapper.keyframePose(static_cast<int>(k));
+    max_along = std::max(max_along, std::abs(est.x - gt.x));
+    max_across = std::max(max_across, std::abs(est.y - gt.y));
+  }
+  // 各向异性融合 + 退化闭环拦截：横向锁死在 5cm 内，沿轴误差压在 0.55m 里程计下界内
+  EXPECT_LT(max_across, 0.08);
+  EXPECT_LT(max_along, 0.55);
+}

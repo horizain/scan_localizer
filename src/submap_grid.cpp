@@ -396,18 +396,41 @@ MatchResult SubmapGrid::matchScan(
   res.score = final_score / static_cast<double>(scan.points.size());
   res.inlier_ratio = static_cast<double>(inliers) / static_cast<double>(scan.points.size());
 
-  // 由未阻尼 Hessian 特征分解求诚实各向异性协方差（退化方向方差如实膨胀）
-  Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(last_H_undamped);
+  // 将概率场梯度按栅格分辨率归一化至米制尺度（与 FieldGnMatcher SDF 量纲对齐）
+  // 并基于未阻尼 Hessian 求诚实各向异性协方差：退化方向方差如实膨胀至 ~12 m^2
+  const double res_sq = cfg_.resolution * cfg_.resolution;
+  const Eigen::Matrix3d H_metric = last_H_undamped * res_sq;
+
+  // 检测 2D 平移几何退化（如无特征长走廊沿轴方向特征值显著弱于法向）
+  Eigen::Matrix2d H_xy = H_metric.topLeftCorner<2, 2>();
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_xy(H_xy);
+  bool corridor_degenerate = false;
+  Eigen::Vector2d deg_dir(1.0, 0.0);
+  if (eig_xy.info() == Eigen::Success) {
+    const double lmin = std::max(0.0, eig_xy.eigenvalues()(0));
+    const double lmax = std::max(1e-6, eig_xy.eigenvalues()(1));
+    if (lmin / lmax < 0.08) {
+      corridor_degenerate = true;
+      deg_dir = eig_xy.eigenvectors().col(0);
+    }
+  }
+
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(H_metric);
   if (eig.info() == Eigen::Success) {
     const Eigen::Vector3d vals = eig.eigenvalues();
     const Eigen::Matrix3d vecs = eig.eigenvectors();
     Eigen::Vector3d inv_vals;
-    constexpr double kNoiseScale = 0.04;  // 约 2cm 量级物理观测缩放
+    constexpr double kNoiseScale = 0.02;  // 约 1.5cm 量级物理观测缩放
     for (int k = 0; k < 3; ++k) {
-      const double v = std::max(vals(k), 1e-3);
-      inv_vals(k) = std::clamp(kNoiseScale / v, 1e-4, 25.0);
+      const double v = std::max(vals(k), 1e-4);
+      inv_vals(k) = std::clamp(kNoiseScale / v, 1e-4, 12.0);
     }
     res.covariance = vecs * inv_vals.asDiagonal() * vecs.transpose();
+    if (corridor_degenerate) {
+      // 沿几何退化主轴显式注入高方差，保证上游各向异性先验融合沿退化轴信任里程计
+      Eigen::Vector3d u3(deg_dir.x(), deg_dir.y(), 0.0);
+      res.covariance.noalias() += 12.0 * (u3 * u3.transpose());
+    }
   } else {
     res.covariance = Eigen::Matrix3d::Identity() * 0.25;
   }

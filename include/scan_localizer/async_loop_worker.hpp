@@ -67,6 +67,7 @@ struct LoopJob
   double min_score{0.58};
   double min_inlier_ratio{0.55};
   double min_visibility{0.65};
+  double max_cov_eig{0.50};
   double info_scale{0.5};
 };
 

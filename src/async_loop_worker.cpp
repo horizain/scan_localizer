@@ -176,6 +176,16 @@ void AsyncLoopWorker::worker_loop()
       {
         continue;
       }
+      // 拒绝沿长走廊等 1D 几何退化方向的虚假闭环（要求 2D 平移方向均充分可观）
+      const Eigen::Matrix2d cov_xy = 0.5 * (
+        mr.covariance.topLeftCorner<2, 2>() +
+        mr.covariance.topLeftCorner<2, 2>().transpose());
+      Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_cov(cov_xy);
+      const double cov_min = std::max(1e-5, eig_cov.eigenvalues()(0));
+      const double cov_max = eig_cov.eigenvalues()(1);
+      if (eig_cov.info() != Eigen::Success || cov_max > job.max_cov_eig || cov_max > 10.0 * cov_min) {
+        continue;
+      }
       const BeamPhysicsStats bp = evaluate_beam_physics(
         *cand.field, mr.pose, job.scan, job.match_opt.inlier_gate,
         /*check_occupied=*/true);

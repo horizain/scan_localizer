@@ -207,8 +207,45 @@ MapperUpdate MapperCore::processScanWithDelta(
   Cov3 match_cov = Cov3::Identity() * 0.04;
   const bool match_ok = mr.valid && mr.score >= cfg_.min_match_score;
   if (match_ok) {
-    est_world = sm_to_world * mr.pose;
-    match_cov = mr.covariance;
+    const Pose2 obs_world = sm_to_world * mr.pose;
+    // 将子图系观测协方差旋转至世界系
+    const double rc = std::cos(sm_to_world.theta);
+    const double rs = std::sin(sm_to_world.theta);
+    Eigen::Matrix3d R_sm2w = Eigen::Matrix3d::Identity();
+    R_sm2w(0, 0) = rc;
+    R_sm2w(0, 1) = -rs;
+    R_sm2w(1, 0) = rs;
+    R_sm2w(1, 1) = rc;
+    const Cov3 R_world = R_sm2w * mr.covariance * R_sm2w.transpose();
+    match_cov = R_world;
+
+    if (cfg_.use_anisotropic_prior_fusion && has_odom) {
+      // 各向异性 MAP/EKF 融合：可观方向（如走廊侧墙法向）信任激光，
+      // 不可观退化方向（如长走廊沿轴 R≈12 m^2）自动保留里程计预测
+      const double ds = std::hypot(pred_delta.x, pred_delta.y);
+      const double dth = std::abs(pred_delta.theta);
+      Cov3 P_prior = Cov3::Zero();
+      P_prior(0, 0) = cfg_.prior_trans_var + 0.01 * ds * ds;
+      P_prior(1, 1) = cfg_.prior_trans_var + 0.01 * ds * ds;
+      P_prior(2, 2) = cfg_.prior_rot_var + 0.02 * dth * dth;
+
+      const Eigen::Vector3d innov(
+        obs_world.x - prior_world.x,
+        obs_world.y - prior_world.y,
+        wrap_angle(obs_world.theta - prior_world.theta));
+      const Cov3 S = P_prior + R_world;
+      const Eigen::Vector3d corr = P_prior * S.ldlt().solve(innov);
+      if (corr.allFinite()) {
+        est_world = Pose2(
+          prior_world.x + corr(0),
+          prior_world.y + corr(1),
+          wrap_angle(prior_world.theta + corr(2)));
+      } else {
+        est_world = obs_world;
+      }
+    } else {
+      est_world = obs_world;
+    }
   }
   out.match_score = mr.score;
 
@@ -342,6 +379,7 @@ bool MapperCore::buildLoopJob(int kf_id, LoopJob & out) const
   out.min_score = cfg_.loop_min_score;
   out.min_inlier_ratio = cfg_.loop_min_inlier_ratio;
   out.min_visibility = cfg_.loop_min_visibility;
+  out.max_cov_eig = cfg_.loop_max_cov_eig;
   out.info_scale = cfg_.loop_info_scale;
 
   for (const auto & sm : finished_submaps_) {
@@ -411,6 +449,15 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, const Scan & scan)
       mr.score < job.min_score ||
       mr.inlier_ratio < job.min_inlier_ratio)
     {
+      continue;
+    }
+    const Eigen::Matrix2d cov_xy = 0.5 * (
+      mr.covariance.topLeftCorner<2, 2>() +
+      mr.covariance.topLeftCorner<2, 2>().transpose());
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_cov(cov_xy);
+    const double cov_min = std::max(1e-5, eig_cov.eigenvalues()(0));
+    const double cov_max = eig_cov.eigenvalues()(1);
+    if (eig_cov.info() != Eigen::Success || cov_max > job.max_cov_eig || cov_max > 10.0 * cov_min) {
       continue;
     }
 

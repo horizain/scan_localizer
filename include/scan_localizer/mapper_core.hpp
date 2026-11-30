@@ -67,6 +67,9 @@ struct MapperConfig
   double match_huber_delta{0.15};
   int match_max_iterations{15};
   double min_match_score{0.35};      // 低于此得分回退先验预测
+  bool use_anisotropic_prior_fusion{true};  // 启用各向异性先验融合（长走廊沿轴信任里程计）
+  double prior_trans_var{2.5e-3};    // 单步预测平移基准方差 (m^2，σ≈5cm)
+  double prior_rot_var{1.5e-3};      // 单步预测航向基准方差 (rad^2，σ≈2.2°)
 
   // 闭环检测参数
   bool enable_loop_closure{true};
@@ -80,6 +83,7 @@ struct MapperConfig
   double loop_min_score{0.58};       // 闭环得分门限
   double loop_min_inlier_ratio{0.55};
   double loop_min_visibility{0.65};  // beam_physics 穿墙一致性门限
+  double loop_max_cov_eig{0.50};     // 闭环平移最大协方差特征值门限（拦截长走廊退化假闭环）
   int loop_check_every_n_keyframes{3};
   double map_field_sigma{0.20};      // 冻结子图 MapField 似然场尺度 (m)
 

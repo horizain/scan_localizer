@@ -1,33 +1,33 @@
-scan_mapper 1.0.0+4b792ab-dirty.7218f37 benchmark
+scan_mapper 1.0.0+d15ba79-dirty.ddda03c benchmark
 warehouse 104m loop: 417 frames, 360 beams, 1cm noise, 2% trans + 1.5% rot odom slip
 
 == M1 warehouse 104m loop mapping (no-loop vs sync vs async) ==
 mode                       ate_mean  ate_max   yaw_med smaps loops   ms_med   ms_p90  total_ms
 raw_odom (drifted)           0.6271   1.7531     4.050     0     0     0.00     0.00       0.0
-frontend_only (no loop)      0.1486   0.1967     0.012    14     0     2.30     2.76    1204.8
-sync_loop (MapperCore)       0.1630   0.2363     0.233    14    38     2.35     9.53    1558.9
-async_loop (Pipeline)        0.1366   0.1829     0.024    14    31     2.33     2.79    1230.3
+frontend_only (no loop)      0.1420   0.2474     0.013    15     0     2.31     2.74    1241.1
+sync_loop (MapperCore)       0.1137   0.2242     0.596    16    39     2.36    10.29    1654.1
+async_loop (Pipeline)        0.0963   0.2814     0.300    16    43     2.38     3.65    1297.4
 
 == M2 corridor 50m roundtrip degeneracy (30x3m, 2% trans slip) ==
 raw_odom (2% slip)         along_max 0.5000 m  across_max 0.0000 m
-frontend_only              along_max 2.8374 m  across_max 0.0260 m  ate_mean 1.7048 m  loops 0  ms_med 3.34
-slam_with_loop             along_max 2.7895 m  across_max 0.0325 m  ate_mean 1.7731 m  loops 18  ms_med 3.34
+frontend_only              along_max 0.2426 m  across_max 0.0266 m  ate_mean 0.1175 m  loops 0  ms_med 3.36
+slam_with_loop             along_max 0.1749 m  across_max 0.0399 m  ate_mean 0.0715 m  loops 26  ms_med 3.40
 
 == M3 dynamic crowd obstacles (2x 0.7m boxes injected periodically) ==
-dynamic_warehouse         : ate_mean 0.1236 m  ate_max 0.3025 m  loops 31  dyn_ghost 0.0% (0/40)  ms_med 2.36
+dynamic_warehouse         : ate_mean 0.0449 m  ate_max 0.0939 m  loops 42  dyn_ghost 2.5% (1/40)  ms_med 2.36
 
 == M4 heavy wheel rotation slip (15%) + IMU gyro bias (+0.06 rad/s) ==
-wheel_only (15% rot slip) : ate_mean 0.2640 m  ate_max 0.8104 m  loops 32  ms_med 2.44
-imu_fused  (+0.06 rad/s)  : ate_mean 0.1231 m  ate_max 0.3009 m  loops 32  est_bg 0.0629 (true 0.0600)  ms_med 2.33
+wheel_only (15% rot slip) : ate_mean 0.0997 m  ate_max 0.2638 m  loops 41  ms_med 2.41
+imu_fused  (+0.06 rad/s)  : ate_mean 0.1439 m  ate_max 0.2583 m  loops 40  est_bg 0.0612 (true 0.0600)  ms_med 2.35
 
 == M5 scan density vs frontend CPU latency (104m warehouse) ==
 beams         ate_mean   ate_max  loops   ms_med   ms_p90  ms_mean
-720             0.0347    0.1545     35     4.54    15.70     6.55
-360             0.1025    0.2500     38     2.33     9.26     3.76
-180             0.3468    1.0034     40     1.23     6.04     2.41
-90              3.3959    6.4498     11     0.68     4.57     2.01
+720             0.0463    0.0881     41     4.56    15.63     6.83
+360             0.0376    0.0849     41     2.31     9.25     3.77
+180             0.0406    0.0713     44     1.23     6.87     2.47
+90              0.1230    0.2536     53     0.67     4.43     1.83
 
 == M6 end-to-end SLAM handoff (built map -> LocalizerCore composed) ==
-self_built_map (565x628) : accept 96.2%  pos_mean 0.1647 m  pos_p90 0.2289 m  pos_max 0.2570 m
+self_built_map (566x627) : accept 99.5%  pos_mean 0.1180 m  pos_p90 0.2114 m  pos_max 0.2291 m
 
 mapper benchmark done.
