@@ -1,0 +1,63 @@
+# scan_mapper 全量默认参数（与 MapperNode 声明 100% 一一对应）
+# 生产环境由 Nav2 lifecycle_manager 托管时保持 autostart: false；
+# 单机建图调试可在启动时覆盖 -p autostart:=true。
+
+scan_mapper:
+  ros__parameters:
+    autostart: false
+
+    # 坐标系与 TF
+    map_frame: "map"
+    odom_frame: "odom"
+    base_frame: "base_link"
+    laser_x: 0.0
+    laser_y: 0.0
+    laser_theta: 0.0
+    tf_broadcast: true
+    transform_tolerance: 0.1
+    tf_publish_rate: 10.0
+    tf_lookup_timeout: 0.05
+
+    # 地图发布与保存
+    map_publish_period_s: 2.0
+    save_map_path: "/tmp/scan_mapper_map"
+    min_scan_points: 10
+
+    # 子图与关键帧
+    resolution: 0.05
+    hit_prob: 0.65
+    miss_prob: 0.40
+    max_ray_range: 25.0
+    submap_num_scans: 45
+    keyframe_dist_m: 0.25
+    keyframe_ang_rad: 0.15
+    scan_subsample: 1
+
+    # 激光滤波与 IMU 融合
+    self_crop_radius: 0.0
+    range_max: 0.0
+    outlier_radius: 0.0
+    use_imu: false
+    imu_bias_alpha: 0.08
+    odom_timeout: 1.0
+    max_imu_dt: 0.5
+
+    # 前端配准、各向异性先验融合与异步闭环
+    match_window_lin: 0.20
+    match_window_ang: 0.15
+    use_anisotropic_prior_fusion: true
+    prior_trans_var: 0.0025
+    prior_rot_var: 0.0015
+    enable_loop_closure: true
+    async_loop_closure: true
+    loop_min_submap_gap: 2
+    loop_search_radius_m: 8.0
+    loop_window_lin: 1.5
+    loop_window_ang: 0.45
+    loop_min_score: 0.58
+    loop_min_inlier_ratio: 0.55
+    loop_min_visibility: 0.65
+    loop_max_cov_eig: 0.50
+    loop_check_every_n_keyframes: 3
+    loop_worker_cpu_affinity: []
+    loop_worker_nice: 10

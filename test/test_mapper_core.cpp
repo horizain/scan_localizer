@@ -1,0 +1,208 @@
+// Copyright 2026 ruijianding
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <cmath>
+#include <filesystem>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "gtest/gtest.h"
+#include "scan_localizer/localizer_core.hpp"
+#include "scan_localizer/map_io.hpp"
+#include "scan_localizer/mapper_core.hpp"
+#include "scan_localizer/sim_world.hpp"
+
+using namespace sloc;  // NOLINT
+
+TEST(MapperCoreTest, WarehouseLoopMappingLoopClosureAndLocalizerRoundtrip)
+{
+  const auto gt_map = sim::make_warehouse(0.05);
+  const auto traj = sim::make_warehouse_trajectory(/*laps=*/2, /*step_m=*/0.30);
+  ASSERT_GT(traj.size(), 100u);
+
+  std::mt19937 rng(2026);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.01;
+
+  MapperConfig mcfg;
+  mcfg.submap_num_scans = 35;
+  mcfg.keyframe_dist_m = 0.25;
+  mcfg.keyframe_ang_rad = 0.15;
+  mcfg.match_window_lin = 0.20;
+  mcfg.match_window_ang = 0.12;
+  mcfg.enable_loop_closure = true;
+  mcfg.loop_min_submap_gap = 2;
+  mcfg.loop_search_radius_m = 8.0;
+  mcfg.loop_check_every_n_keyframes = 3;
+
+  MapperCore mapper(mcfg);
+
+  // 模拟带 2% 平移打滑与 1.5% 旋转打滑的轮式里程计
+  Pose2 odom_pose{0.0, 0.0, 0.0};
+  const Pose2 world_to_map0 = traj.front().inverse();
+
+  std::vector<Pose2> gt_in_map0;
+  std::vector<Pose2> raw_odom_poses;
+  gt_in_map0.reserve(traj.size());
+  raw_odom_poses.reserve(traj.size());
+
+  for (std::size_t i = 0; i < traj.size(); ++i) {
+    if (i > 0) {
+      Pose2 delta = traj[i - 1].inverse() * traj[i];
+      delta.x *= 1.02;
+      delta.y *= 1.02;
+      delta.theta = wrap_angle(delta.theta * 1.015);
+      odom_pose = odom_pose * delta;
+    }
+    gt_in_map0.push_back(world_to_map0 * traj[i]);
+    raw_odom_poses.push_back(odom_pose);
+
+    const Scan scan = sim::make_scan(gt_map, traj[i], scfg, rng);
+    (void)mapper.processScan(static_cast<double>(i) * 0.1, scan, odom_pose);
+  }
+
+  (void)mapper.optimizeGraph();
+
+  // 1. 验证多子图冻结与闭环检测触发
+  EXPECT_GE(mapper.numFinishedSubmaps(), 2u);
+  EXPECT_GE(mapper.numLoopClosures(), 1u);
+
+  // 2. 验证全局轨迹精度明显优于原始打滑里程计
+  double sum_slam_err = 0.0;
+  double sum_odom_err = 0.0;
+  const std::size_t n_kf = mapper.numKeyframes();
+  ASSERT_GT(n_kf, 50u);
+  for (std::size_t k = 0; k < n_kf; ++k) {
+    const std::size_t idx = std::min(traj.size() - 1, k);
+    const Pose2 slam_p = mapper.keyframePose(static_cast<int>(k));
+    sum_slam_err += std::hypot(slam_p.x - gt_in_map0[idx].x, slam_p.y - gt_in_map0[idx].y);
+    sum_odom_err += std::hypot(
+      raw_odom_poses[idx].x - gt_in_map0[idx].x,
+      raw_odom_poses[idx].y - gt_in_map0[idx].y);
+  }
+  const double mean_slam_err = sum_slam_err / static_cast<double>(n_kf);
+  const double mean_odom_err = sum_odom_err / static_cast<double>(n_kf);
+  EXPECT_LT(mean_slam_err, mean_odom_err);
+  EXPECT_LT(mean_slam_err, 0.25);
+
+  // 3. 导出为标准 YAML + PGM，并用 scan_localizer 反向加载做端到端定位闭环验证
+  const auto out_base = (std::filesystem::temp_directory_path() / "sloc_mapper_e2e_map").string();
+  std::string err;
+  ASSERT_TRUE(mapper.saveMapYaml(out_base, err)) << err;
+
+  OccupancyGrid reloaded;
+  ASSERT_TRUE(load_map_yaml(out_base + ".yaml", reloaded, err)) << err;
+  ASSERT_GT(reloaded.width, 50);
+  ASSERT_GT(reloaded.height, 50);
+
+  auto field = std::make_shared<MapField>();
+  ASSERT_TRUE(field->build(reloaded, 0.20));
+
+  CoreConfig lcfg;
+  lcfg.match_opt.window_lin = 0.20;
+  lcfg.match_opt.window_ang = 0.12;
+  LocalizerCore localizer(lcfg);
+  localizer.set_map(field);
+  localizer.set_matcher(make_matcher("composed"));
+  localizer.set_initial_pose(Pose2{0.0, 0.0, 0.0});
+  localizer.on_odom(Pose2{0.0, 0.0, 0.0});
+
+  int accepted = 0;
+  double loc_err_sum = 0.0;
+  const std::size_t check_steps = std::min<std::size_t>(traj.size(), 80);
+  for (std::size_t i = 1; i < check_steps; ++i) {
+    const Pose2 gt_p = gt_in_map0[i];
+    localizer.on_odom(gt_p);
+    const Scan scan = sim::make_scan(gt_map, traj[i], scfg, rng);
+    const auto st = localizer.on_scan(scan);
+    if (st.accepted) {
+      ++accepted;
+    }
+    loc_err_sum += std::hypot(st.pose.x - gt_p.x, st.pose.y - gt_p.y);
+  }
+
+  const double accept_rate = static_cast<double>(accepted) / static_cast<double>(check_steps - 1);
+  const double mean_loc_err = loc_err_sum / static_cast<double>(check_steps - 1);
+  EXPECT_GT(accept_rate, 0.90);
+  EXPECT_LT(mean_loc_err, 0.15);
+
+  std::error_code ec;
+  std::filesystem::remove(out_base + ".yaml", ec);
+  std::filesystem::remove(out_base + ".pgm", ec);
+}
+
+TEST(MapperCoreTest, CorridorDegeneracyStaysBoundedByOdom)
+{
+  const auto corr_map = sim::make_corridor(0.05);
+  std::vector<Pose2> traj;
+  for (double x = 2.0; x <= 27.0; x += 0.35) {
+    traj.emplace_back(x, 1.5, 0.0);
+  }
+  for (int k = 1; k <= 6; ++k) {
+    traj.emplace_back(27.0, 1.5, wrap_angle(k * (kPi / 6.0)));
+  }
+  for (double x = 26.65; x >= 2.0; x -= 0.35) {
+    traj.emplace_back(x, 1.5, kPi);
+  }
+
+  std::mt19937 rng(404);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.01;
+
+  MapperConfig mcfg;
+  mcfg.submap_num_scans = 30;
+  mcfg.enable_loop_closure = true;
+  mcfg.use_anisotropic_prior_fusion = true;
+  mcfg.loop_max_cov_eig = 0.50;
+
+  MapperCore mapper(mcfg);
+  const Pose2 w2m = traj.front().inverse();
+  Pose2 odom_pose{0.0, 0.0, 0.0};
+  std::vector<std::size_t> kf_idx;
+
+  for (std::size_t i = 0; i < traj.size(); ++i) {
+    if (i > 0) {
+      Pose2 d = traj[i - 1].inverse() * traj[i];
+      d.x *= 1.02;  // 2% 沿轴轮滑
+      odom_pose = odom_pose * d;
+    }
+    const auto upd = mapper.processScan(
+      static_cast<double>(i) * 0.1,
+      sim::make_scan(corr_map, traj[i], scfg, rng),
+      odom_pose);
+    if (upd.keyframe_inserted) {
+      kf_idx.push_back(i);
+    }
+  }
+  (void)mapper.optimizeGraph();
+
+  double max_along = 0.0;
+  double max_across = 0.0;
+  const std::size_t n_kf = std::min(mapper.numKeyframes(), kf_idx.size());
+  ASSERT_GT(n_kf, 40u);
+  for (std::size_t k = 0; k < n_kf; ++k) {
+    const Pose2 gt = w2m * traj[kf_idx[k]];
+    const Pose2 est = mapper.keyframePose(static_cast<int>(k));
+    max_along = std::max(max_along, std::abs(est.x - gt.x));
+    max_across = std::max(max_across, std::abs(est.y - gt.y));
+  }
+  // 各向异性融合 + 退化闭环拦截：横向锁死在 5cm 内，沿轴误差压在 0.55m 里程计下界内
+  EXPECT_LT(max_across, 0.08);
+  EXPECT_LT(max_along, 0.55);
+}

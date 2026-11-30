@@ -64,6 +64,11 @@ add_custom_target(scan_localizer_gen_version ALL
 add_library(scan_localizer_core STATIC
   src/map_field.cpp
   src/map_io.cpp
+  src/submap_grid.cpp
+  src/pose_graph_2d.cpp
+  src/mapper_core.cpp
+  src/async_loop_worker.cpp
+  src/mapper_pipeline.cpp
   src/matchers.cpp
   src/global_search.cpp
   src/beam_physics.cpp
@@ -112,6 +117,13 @@ target_link_libraries(scan_localizer_benchmark PRIVATE
 )
 target_compile_options(scan_localizer_benchmark PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
 
+add_executable(scan_mapper_benchmark test/benchmark_mapper.cpp)
+target_link_libraries(scan_mapper_benchmark PRIVATE
+  scan_localizer_core
+  scan_localizer_sim_lib
+)
+target_compile_options(scan_mapper_benchmark PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
+
 add_executable(sim_map_export src/sim_map_export.cpp)
 target_link_libraries(sim_map_export PRIVATE
   scan_localizer_core
@@ -155,6 +167,29 @@ if(SLOC_BUILD_ROS)
     EXECUTABLE scan_localizer_node
   )
 
+  add_library(mapper_node_component SHARED
+    src/mapper_node.cpp
+  )
+  ament_target_dependencies(mapper_node_component PUBLIC
+    rclcpp
+    rclcpp_lifecycle
+    rclcpp_components
+    sensor_msgs
+    nav_msgs
+    geometry_msgs
+    diagnostic_msgs
+    lifecycle_msgs
+    std_msgs
+    std_srvs
+    tf2_ros
+  )
+  target_link_libraries(mapper_node_component PUBLIC scan_localizer_core)
+  target_compile_options(mapper_node_component PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
+  rclcpp_components_register_node(mapper_node_component
+    PLUGIN "sloc::MapperNode"
+    EXECUTABLE scan_mapper_node
+  )
+
   add_executable(scan_localizer_sim src/localizer_sim.cpp)
   ament_target_dependencies(scan_localizer_sim PUBLIC
     rclcpp
@@ -175,12 +210,12 @@ if(SLOC_BUILD_ROS)
     LIBRARY DESTINATION lib
     RUNTIME DESTINATION bin
   )
-  install(TARGETS localizer_node_component
+  install(TARGETS localizer_node_component mapper_node_component
     ARCHIVE DESTINATION lib
     LIBRARY DESTINATION lib
     RUNTIME DESTINATION bin
   )
-  install(TARGETS scan_localizer_benchmark scan_localizer_sim sim_map_export
+  install(TARGETS scan_localizer_benchmark scan_mapper_benchmark scan_localizer_sim sim_map_export
     DESTINATION lib/${PROJECT_NAME}
   )
   install(PROGRAMS tools/inspect_blackbox.py tools/analyze_map_zones.py
@@ -290,10 +325,27 @@ if(BUILD_TESTING)
   sloc_add_gtest(test_online_calib_monitor
     test/test_online_calib_monitor.cpp
     scan_localizer_core)
+  sloc_add_gtest(test_submap_grid
+    test/test_submap_grid.cpp
+    scan_localizer_core scan_localizer_sim_lib)
+  sloc_add_gtest(test_pose_graph_2d
+    test/test_pose_graph_2d.cpp
+    scan_localizer_core)
+  sloc_add_gtest(test_mapper_core
+    test/test_mapper_core.cpp
+    scan_localizer_core scan_localizer_sim_lib)
+  sloc_add_gtest(test_mapper_pipeline
+    test/test_mapper_pipeline.cpp
+    scan_localizer_core scan_localizer_sim_lib)
+  sloc_add_gtest(test_mapper_regression
+    test/test_mapper_regression.cpp
+    scan_localizer_core scan_localizer_sim_lib)
 
   if(SLOC_BUILD_ROS)
     sloc_add_gtest(test_localizer_node test/test_localizer_node.cpp
       localizer_node_component scan_localizer_sim_lib)
+    sloc_add_gtest(test_mapper_node test/test_mapper_node.cpp
+      mapper_node_component scan_localizer_sim_lib)
   endif()
 endif()
 

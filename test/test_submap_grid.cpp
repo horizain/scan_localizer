@@ -1,0 +1,124 @@
+// Copyright 2026 ruijianding
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <cmath>
+#include <random>
+
+#include "gtest/gtest.h"
+#include "scan_localizer/matchers.hpp"
+#include "scan_localizer/sim_world.hpp"
+#include "scan_localizer/submap_grid.hpp"
+
+using namespace sloc;  // NOLINT
+
+TEST(SubmapGridTest, DynamicGrowthAndDynamicObstacleErasure)
+{
+  SubmapConfig cfg;
+  cfg.resolution = 0.05;
+  SubmapGrid sm(0, Pose2{0.0, 0.0, 0.0}, cfg);
+
+  // 先在 (2.025, 0.025) 处打中一个临时障碍物
+  Scan transient;
+  transient.points.emplace_back(2.025, 0.025);
+  sm.insertScan(Pose2{0.0, 0.0, 0.0}, transient);
+  EXPECT_GT(sm.probabilityAtWorld(2.025, 0.025), 0.55);
+
+  // 随后连续多帧射线穿过 (2.025, 0.025) 击中后方 4.025m 墙面，应擦除临时障碍物
+  Scan wall;
+  wall.points.emplace_back(4.025, 0.025);
+  for (int i = 0; i < 6; ++i) {
+    sm.insertScan(Pose2{0.0, 0.0, 0.0}, wall);
+  }
+  EXPECT_LT(sm.probabilityAtWorld(2.025, 0.025), 0.45);
+  EXPECT_GT(sm.probabilityAtWorld(4.025, 0.025), 0.70);
+
+  // 负坐标方向动态扩容不丢失已有栅格
+  Scan neg_scan;
+  neg_scan.points.emplace_back(-2.975, -2.475);
+  sm.insertScan(Pose2{0.0, 0.0, 0.0}, neg_scan);
+  EXPECT_GT(sm.probabilityAtWorld(4.025, 0.025), 0.70);
+  EXPECT_GT(sm.probabilityAtWorld(-2.975, -2.475), 0.55);
+}
+
+TEST(SubmapGridTest, AnalyticalGradientMatchesFiniteDifference)
+{
+  const auto world = sim::make_warehouse(0.05);
+  std::mt19937 rng(42);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+
+  SubmapGrid sm(0, Pose2{5.0, 15.0, 0.0});
+  const Pose2 p{5.0, 15.0, 0.0};
+  const Scan scan = sim::make_scan(world, p, scfg, rng);
+  for (int i = 0; i < 3; ++i) {
+    sm.insertScan(p, scan);
+  }
+
+  // 在第一个击中点附近检验解析梯度与中心差分一致
+  const Vec2 hit = p.trans() + scan.points[10];
+  const double wx = hit.x() - 0.02;
+  const double wy = hit.y() + 0.015;
+  Eigen::Vector2d grad;
+  (void)sm.probabilityAtWorld(wx, wy, &grad);
+
+  constexpr double eps = 1e-4;
+  const double gx_num =
+    (sm.probabilityAtWorld(wx + eps, wy) - sm.probabilityAtWorld(wx - eps, wy)) / (2.0 * eps);
+  const double gy_num =
+    (sm.probabilityAtWorld(wx, wy + eps) - sm.probabilityAtWorld(wx, wy - eps)) / (2.0 * eps);
+
+  EXPECT_NEAR(grad.x(), gx_num, 1e-3);
+  EXPECT_NEAR(grad.y(), gy_num, 1e-3);
+}
+
+TEST(SubmapGridTest, MatchScanConvergesAndFreezeToMapField)
+{
+  const auto world = sim::make_warehouse(0.05);
+  std::mt19937 rng(123);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+
+  const Pose2 true_pose{6.0, 16.0, 0.25};
+  SubmapGrid sm(1, true_pose);
+  for (int i = 0; i < 4; ++i) {
+    const Pose2 p{true_pose.x + 0.1 * i, true_pose.y, true_pose.theta};
+    sm.insertScan(p, sim::make_scan(world, p, scfg, rng));
+  }
+
+  const Scan query = sim::make_scan(world, true_pose, scfg, rng);
+  const Pose2 perturbed{true_pose.x + 0.11, true_pose.y - 0.09, true_pose.theta + 0.08};
+  MatchOptions opt;
+  opt.window_lin = 0.20;
+  opt.window_ang = 0.15;
+  opt.step_lin = 0.04;
+  opt.step_ang = 0.02;
+
+  const MatchResult mr = sm.matchScan(perturbed, query, opt);
+  ASSERT_TRUE(mr.valid);
+  EXPECT_LT(std::hypot(mr.pose.x - true_pose.x, mr.pose.y - true_pose.y), 0.04);
+  EXPECT_LT(std::abs(wrap_angle(mr.pose.theta - true_pose.theta)), 0.02);
+
+  // 冻结为 MapField 后可被 ComposedMatcher（Correlative + Field-GN）直接匹配
+  auto field = sm.freezeToMapField(0.20);
+  ASSERT_NE(field, nullptr);
+  ASSERT_TRUE(field->valid());
+  EXPECT_TRUE(sm.finished());
+
+  auto composed = make_matcher("composed");
+  const MatchResult c_res = composed->match(*field, perturbed, query, opt);
+  ASSERT_TRUE(c_res.valid);
+  EXPECT_LT(std::hypot(c_res.pose.x - true_pose.x, c_res.pose.y - true_pose.y), 0.04);
+}

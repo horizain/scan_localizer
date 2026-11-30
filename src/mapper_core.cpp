@@ -1,0 +1,519 @@
+// Copyright 2026 ruijianding
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "scan_localizer/mapper_core.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <utility>
+
+namespace sloc
+{
+
+MapperCore::MapperCore(const MapperConfig & cfg)
+: cfg_(cfg)
+{
+  cfg_.submap_num_scans = std::max(6, cfg_.submap_num_scans);
+  cfg_.scan_subsample = std::max(1, cfg_.scan_subsample);
+  cfg_.imu_bias_alpha = std::clamp(cfg_.imu_bias_alpha, 0.001, 0.5);
+  cfg_.max_gyro_bias = std::max(0.05, cfg_.max_gyro_bias);
+  loop_matcher_ = std::make_shared<ComposedMatcher>(
+    std::make_shared<CorrelativeMatcher>(),
+    std::make_shared<FieldGnMatcher>());
+}
+
+void MapperCore::reset()
+{
+  current_pose_ = Pose2{};
+  last_kf_pose_ = Pose2{};
+  last_odom_pose_ = Pose2{};
+  initialized_ = false;
+  has_last_odom_ = false;
+  imu_dyaw_ = 0.0;
+  imu_dt_accum_ = 0.0;
+  has_imu_delta_ = false;
+  gyro_bias_ = 0.0;
+  next_submap_id_ = 0;
+  active_submaps_.clear();
+  finished_submaps_.clear();
+  keyframes_.clear();
+  graph_.clear();
+}
+
+void MapperCore::onImuGyro(double wz, double dt_s)
+{
+  if (!std::isfinite(wz) || !std::isfinite(dt_s) || dt_s <= 0.0 || dt_s > 1.0) {
+    return;
+  }
+  imu_dyaw_ += wz * dt_s;
+  imu_dt_accum_ += dt_s;
+  has_imu_delta_ = true;
+}
+
+Scan MapperCore::preprocessScan(const Scan & raw_scan) const
+{
+  Scan filtered = cfg_.scan_filter.active() ?
+    filter_scan(raw_scan, cfg_.scan_filter) :
+    raw_scan;
+
+  if (cfg_.scan_subsample <= 1 || filtered.points.size() <= 32) {
+    return filtered;
+  }
+
+  Scan sub;
+  const bool has_origins = (filtered.origins.size() == filtered.points.size());
+  sub.points.reserve(filtered.points.size() / static_cast<std::size_t>(cfg_.scan_subsample) + 1);
+  if (has_origins) {
+    sub.origins.reserve(sub.points.capacity());
+  }
+  for (std::size_t i = 0; i < filtered.points.size();
+    i += static_cast<std::size_t>(cfg_.scan_subsample))
+  {
+    sub.points.push_back(filtered.points[i]);
+    if (has_origins) {
+      sub.origins.push_back(filtered.origins[i]);
+    }
+  }
+  return sub;
+}
+
+bool MapperCore::shouldInsertKeyframe(const Pose2 & pose) const
+{
+  if (!initialized_) {
+    return true;
+  }
+  const double dist = std::hypot(pose.x - last_kf_pose_.x, pose.y - last_kf_pose_.y);
+  const double dang = std::abs(wrap_angle(pose.theta - last_kf_pose_.theta));
+  return dist >= cfg_.keyframe_dist_m || dang >= cfg_.keyframe_ang_rad;
+}
+
+Eigen::Matrix3d MapperCore::covarianceToInfo(const Cov3 & cov, double scale)
+{
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(0.5 * (cov + cov.transpose()));
+  if (eig.info() != Eigen::Success) {
+    return Eigen::Matrix3d::Identity() * 50.0 * scale;
+  }
+  Eigen::Vector3d inv_vals;
+  for (int k = 0; k < 3; ++k) {
+    const double v = std::clamp(eig.eigenvalues()(k), 1e-4, 25.0);
+    inv_vals(k) = scale / v;
+  }
+  return eig.eigenvectors() * inv_vals.asDiagonal() * eig.eigenvectors().transpose();
+}
+
+MapperUpdate MapperCore::processScan(
+  double stamp_s, const Scan & raw_scan, const Pose2 & odom_pose)
+{
+  Pose2 odom_delta{};
+  bool has_odom = false;
+  if (has_last_odom_) {
+    odom_delta = last_odom_pose_.inverse() * odom_pose;
+    has_odom = true;
+  }
+  last_odom_pose_ = odom_pose;
+  has_last_odom_ = true;
+  return processScanWithDelta(stamp_s, raw_scan, odom_delta, has_odom);
+}
+
+MapperUpdate MapperCore::processScanWithDelta(
+  double stamp_s,
+  const Scan & raw_scan,
+  const Pose2 & odom_delta,
+  bool has_odom)
+{
+  MapperUpdate out;
+  const Scan scan = preprocessScan(raw_scan);
+  if (scan.points.empty()) {
+    out.pose = current_pose_;
+    out.gyro_bias = gyro_bias_;
+    out.total_loop_closures = static_cast<int>(graph_.numLoopEdges());
+    out.num_finished_submaps = static_cast<int>(finished_submaps_.size());
+    return out;
+  }
+
+  // 首帧初始化：创建第 0 个关键帧与第 0 个活跃子图
+  if (!initialized_) {
+    imu_dyaw_ = 0.0;
+    imu_dt_accum_ = 0.0;
+    has_imu_delta_ = false;
+
+    current_pose_ = Pose2{0.0, 0.0, 0.0};
+    last_kf_pose_ = current_pose_;
+    const int kf_id = graph_.addNode(current_pose_, /*fixed=*/true);
+
+    SubmapRecord sm;
+    sm.id = next_submap_id_++;
+    sm.anchor_kf_id = kf_id;
+    sm.anchor_pose_at_creation = current_pose_;
+    sm.grid = std::make_shared<SubmapGrid>(sm.id, current_pose_, cfg_.submap);
+    sm.grid->insertScan(current_pose_, scan);
+    active_submaps_.push_back(std::move(sm));
+
+    keyframes_.push_back({kf_id, stamp_s, active_submaps_.front().id, scan});
+    initialized_ = true;
+
+    out.pose = current_pose_;
+    out.keyframe_inserted = true;
+    out.keyframe_id = kf_id;
+    out.match_score = 1.0;
+    out.gyro_bias = gyro_bias_;
+    return out;
+  }
+
+  // 1. 消费 IMU 航向增量并构建运动先验（启用 IMU 时以去零偏陀螺角增量替代轮式旋转）
+  const bool use_imu_step = cfg_.use_imu && has_imu_delta_ && imu_dt_accum_ > 1e-4;
+  const double step_imu_dyaw = imu_dyaw_;
+  const double step_imu_dt = imu_dt_accum_;
+  imu_dyaw_ = 0.0;
+  imu_dt_accum_ = 0.0;
+  has_imu_delta_ = false;
+
+  Pose2 pred_delta = has_odom ? odom_delta : Pose2{};
+  if (use_imu_step) {
+    pred_delta.theta = wrap_angle(step_imu_dyaw - gyro_bias_ * step_imu_dt);
+  }
+  const Pose2 prev_pose = current_pose_;
+  const Pose2 prior_world = prev_pose * pred_delta;
+
+  const auto & primary_sm = active_submaps_.front();
+
+  // 将当前世界先验映射到主活跃子图创建时的刚体坐标系
+  const Pose2 anchor_now = graph_.nodePose(primary_sm.anchor_kf_id);
+  const Pose2 world_to_sm = primary_sm.anchor_pose_at_creation * anchor_now.inverse();
+  const Pose2 sm_to_world = world_to_sm.inverse();
+  const Pose2 prior_in_sm = world_to_sm * prior_world;
+
+  MatchOptions mopt;
+  mopt.window_lin = cfg_.match_window_lin;
+  mopt.window_ang = cfg_.match_window_ang;
+  mopt.step_lin = cfg_.match_step_lin;
+  mopt.step_ang = cfg_.match_step_ang;
+  mopt.huber_delta = cfg_.match_huber_delta;
+  mopt.max_iterations = cfg_.match_max_iterations;
+
+  const MatchResult mr = primary_sm.grid->matchScan(prior_in_sm, scan, mopt);
+  Pose2 est_world = prior_world;
+  Cov3 match_cov = Cov3::Identity() * 0.04;
+  const bool match_ok = mr.valid && mr.score >= cfg_.min_match_score;
+  if (match_ok) {
+    const Pose2 obs_world = sm_to_world * mr.pose;
+    // 将子图系观测协方差旋转至世界系
+    const double rc = std::cos(sm_to_world.theta);
+    const double rs = std::sin(sm_to_world.theta);
+    Eigen::Matrix3d R_sm2w = Eigen::Matrix3d::Identity();
+    R_sm2w(0, 0) = rc;
+    R_sm2w(0, 1) = -rs;
+    R_sm2w(1, 0) = rs;
+    R_sm2w(1, 1) = rc;
+    const Cov3 R_world = R_sm2w * mr.covariance * R_sm2w.transpose();
+    match_cov = R_world;
+
+    if (cfg_.use_anisotropic_prior_fusion && has_odom) {
+      // 各向异性 MAP/EKF 融合：可观方向（如走廊侧墙法向）信任激光，
+      // 不可观退化方向（如长走廊沿轴 R≈12 m^2）自动保留里程计预测
+      const double ds = std::hypot(pred_delta.x, pred_delta.y);
+      const double dth = std::abs(pred_delta.theta);
+      Cov3 P_prior = Cov3::Zero();
+      P_prior(0, 0) = cfg_.prior_trans_var + 0.01 * ds * ds;
+      P_prior(1, 1) = cfg_.prior_trans_var + 0.01 * ds * ds;
+      P_prior(2, 2) = cfg_.prior_rot_var + 0.02 * dth * dth;
+
+      const Eigen::Vector3d innov(
+        obs_world.x - prior_world.x,
+        obs_world.y - prior_world.y,
+        wrap_angle(obs_world.theta - prior_world.theta));
+      const Cov3 S = P_prior + R_world;
+      const Eigen::Vector3d corr = P_prior * S.ldlt().solve(innov);
+      if (corr.allFinite()) {
+        est_world = Pose2(
+          prior_world.x + corr(0),
+          prior_world.y + corr(1),
+          wrap_angle(prior_world.theta + corr(2)));
+      } else {
+        est_world = obs_world;
+      }
+    } else {
+      est_world = obs_world;
+    }
+  }
+  out.match_score = mr.score;
+
+  // 在线陀螺零偏估计：用高质量激光匹配角增量校正 gyro_bias_
+  if (use_imu_step && match_ok && step_imu_dt >= 0.02) {
+    const double matched_dth = wrap_angle(est_world.theta - prev_pose.theta);
+    const double bias_meas = wrap_angle(step_imu_dyaw - matched_dth) / step_imu_dt;
+    if (std::isfinite(bias_meas) && std::abs(bias_meas - gyro_bias_) < 1.0) {
+      gyro_bias_ = std::clamp(
+        (1.0 - cfg_.imu_bias_alpha) * gyro_bias_ + cfg_.imu_bias_alpha * bias_meas,
+        -cfg_.max_gyro_bias,
+        cfg_.max_gyro_bias);
+    }
+  }
+
+  current_pose_ = est_world;
+  out.pose = current_pose_;
+  out.gyro_bias = gyro_bias_;
+
+  // 2. 关键帧门控：未达位移/转角门限则仅跟踪不插入
+  if (!shouldInsertKeyframe(current_pose_)) {
+    out.total_loop_closures = static_cast<int>(graph_.numLoopEdges());
+    out.num_finished_submaps = static_cast<int>(finished_submaps_.size());
+    return out;
+  }
+
+  // 3. 插入新关键帧与相邻位姿图边
+  const int prev_kf_id = keyframes_.back().id;
+  const Pose2 prev_kf_pose = graph_.nodePose(prev_kf_id);
+  const int kf_id = graph_.addNode(current_pose_, /*fixed=*/false);
+
+  PoseEdge2D odom_edge;
+  odom_edge.from_id = prev_kf_id;
+  odom_edge.to_id = kf_id;
+  odom_edge.measurement = prev_kf_pose.inverse() * current_pose_;
+  odom_edge.is_loop_closure = false;
+  Eigen::Matrix3d base_info = Eigen::Matrix3d::Zero();
+  base_info(0, 0) = cfg_.odom_info_xy;
+  base_info(1, 1) = cfg_.odom_info_xy;
+  base_info(2, 2) = cfg_.odom_info_theta;
+  odom_edge.information = base_info + covarianceToInfo(match_cov, 0.25);
+  graph_.addEdge(odom_edge);
+
+  // 4. 更新全部活跃子图（双活跃交叠机制）
+  for (auto & sm : active_submaps_) {
+    const Pose2 sm_anchor_now = graph_.nodePose(sm.anchor_kf_id);
+    const Pose2 pose_in_sm =
+      sm.anchor_pose_at_creation * (sm_anchor_now.inverse() * current_pose_);
+    sm.grid->insertScan(pose_in_sm, scan);
+  }
+
+  keyframes_.push_back({kf_id, stamp_s, active_submaps_.front().id, scan});
+  last_kf_pose_ = current_pose_;
+
+  // 当最新活跃子图过半时，派生下一个交叠活跃子图
+  if (active_submaps_.size() < 2 &&
+    active_submaps_.back().grid->numInserts() >= cfg_.submap_num_scans / 2)
+  {
+    SubmapRecord next_sm;
+    next_sm.id = next_submap_id_++;
+    next_sm.anchor_kf_id = kf_id;
+    next_sm.anchor_pose_at_creation = current_pose_;
+    next_sm.grid = std::make_shared<SubmapGrid>(next_sm.id, current_pose_, cfg_.submap);
+    next_sm.grid->insertScan(current_pose_, scan);
+    active_submaps_.push_back(std::move(next_sm));
+  }
+
+  // 当最老活跃子图满帧时冻结并构建 MapField（供后续闭环搜索）
+  if (active_submaps_.front().grid->numInserts() >= cfg_.submap_num_scans) {
+    SubmapRecord done = std::move(active_submaps_.front());
+    active_submaps_.pop_front();
+    done.field = done.grid->freezeToMapField(cfg_.map_field_sigma);
+    finished_submaps_.push_back(std::move(done));
+  }
+
+  // 5. 闭环检测：同步执行或标记由外层 AsyncLoopWorker 异步执行
+  int new_loops = 0;
+  const bool loop_due =
+    cfg_.enable_loop_closure &&
+    !finished_submaps_.empty() &&
+    (kf_id % std::max(1, cfg_.loop_check_every_n_keyframes) == 0);
+
+  if (loop_due) {
+    if (cfg_.async_loop_closure) {
+      out.loop_check_due = true;
+    } else {
+      new_loops = detectAndAddLoopClosures(kf_id, scan);
+      if (new_loops > 0) {
+        graph_.optimize(cfg_.graph_opt);
+        current_pose_ = graph_.nodePose(kf_id);
+        last_kf_pose_ = current_pose_;
+      }
+    }
+  }
+
+  out.pose = current_pose_;
+  out.keyframe_inserted = true;
+  out.keyframe_id = kf_id;
+  out.new_loop_closures = new_loops;
+  out.total_loop_closures = static_cast<int>(graph_.numLoopEdges());
+  out.num_finished_submaps = static_cast<int>(finished_submaps_.size());
+  return out;
+}
+
+bool MapperCore::buildLoopJob(int kf_id, LoopJob & out) const
+{
+  if (!cfg_.enable_loop_closure ||
+    finished_submaps_.empty() ||
+    active_submaps_.empty() ||
+    kf_id < 0 ||
+    static_cast<std::size_t>(kf_id) >= keyframes_.size())
+  {
+    return false;
+  }
+
+  const int cur_sm_id = active_submaps_.front().id;
+  const Pose2 cur_pose = graph_.nodePose(kf_id);
+
+  out = LoopJob{};
+  out.kf_id = kf_id;
+  out.scan = keyframes_[static_cast<std::size_t>(kf_id)].scan;
+  out.match_opt.window_lin = cfg_.loop_window_lin;
+  out.match_opt.window_ang = cfg_.loop_window_ang;
+  out.match_opt.step_lin = cfg_.loop_step_lin;
+  out.match_opt.step_ang = cfg_.loop_step_ang;
+  out.match_opt.correlative_two_stage = false;
+  out.match_opt.max_iterations = 20;
+  out.match_opt.huber_delta = 0.10;
+  out.match_opt.trim_dist = 0.40;
+  out.match_opt.inlier_gate = 0.12;
+  out.min_score = cfg_.loop_min_score;
+  out.min_inlier_ratio = cfg_.loop_min_inlier_ratio;
+  out.min_visibility = cfg_.loop_min_visibility;
+  out.max_cov_eig = cfg_.loop_max_cov_eig;
+  out.info_scale = cfg_.loop_info_scale;
+
+  for (const auto & sm : finished_submaps_) {
+    if (cur_sm_id - sm.id < cfg_.loop_min_submap_gap) {
+      continue;
+    }
+    if (!sm.field || !sm.field->valid()) {
+      continue;
+    }
+
+    const Pose2 sm_anchor_opt = graph_.nodePose(sm.anchor_kf_id);
+    const Pose2 sm_to_world = sm_anchor_opt * sm.anchor_pose_at_creation.inverse();
+    const Vec2 sm_center_local = sm.grid->centerWorld();
+    const double c = std::cos(sm_to_world.theta);
+    const double s = std::sin(sm_to_world.theta);
+    const Vec2 sm_center_world(
+      sm_to_world.x + c * sm_center_local.x() - s * sm_center_local.y(),
+      sm_to_world.y + s * sm_center_local.x() + c * sm_center_local.y());
+
+    if ((cur_pose.trans() - sm_center_world).norm() > cfg_.loop_search_radius_m) {
+      continue;
+    }
+
+    LoopCandidateSnapshot snap;
+    snap.submap_id = sm.id;
+    snap.anchor_kf_id = sm.anchor_kf_id;
+    snap.anchor_pose_at_creation = sm.anchor_pose_at_creation;
+    snap.prior_in_sm = sm.anchor_pose_at_creation * (sm_anchor_opt.inverse() * cur_pose);
+    snap.field = sm.field;
+    out.candidates.push_back(std::move(snap));
+  }
+
+  return !out.candidates.empty();
+}
+
+int MapperCore::applyLoopClosureEdges(const std::vector<PoseEdge2D> & edges)
+{
+  int added = 0;
+  for (const auto & e : edges) {
+    if (e.from_id >= 0 && e.to_id >= 0 &&
+      static_cast<std::size_t>(e.from_id) < graph_.numNodes() &&
+      static_cast<std::size_t>(e.to_id) < graph_.numNodes() &&
+      e.from_id != e.to_id)
+    {
+      graph_.addEdge(e);
+      ++added;
+    }
+  }
+  if (added > 0) {
+    (void)optimizeGraph();
+  }
+  return added;
+}
+
+int MapperCore::detectAndAddLoopClosures(int kf_id, const Scan & scan)
+{
+  LoopJob job;
+  if (!buildLoopJob(kf_id, job)) {
+    return 0;
+  }
+
+  int added = 0;
+  for (const auto & cand : job.candidates) {
+    const MatchResult mr = loop_matcher_->match(
+      *cand.field, cand.prior_in_sm, scan, job.match_opt);
+    if (!mr.valid ||
+      mr.score < job.min_score ||
+      mr.inlier_ratio < job.min_inlier_ratio)
+    {
+      continue;
+    }
+    const Eigen::Matrix2d cov_block = mr.covariance.topLeftCorner(2, 2);
+    const Eigen::Matrix2d cov_xy = 0.5 * (cov_block + cov_block.transpose());
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_cov(cov_xy);
+    if (eig_cov.info() != Eigen::Success) {
+      continue;
+    }
+    const double cov_min = std::max(1e-5, eig_cov.eigenvalues()(0));
+    const double cov_max = eig_cov.eigenvalues()(1);
+    if (cov_max > job.max_cov_eig || cov_max > 10.0 * cov_min) {
+        continue;
+    }
+
+    const BeamPhysicsStats bp = evaluate_beam_physics(
+      *cand.field, mr.pose, scan, job.match_opt.inlier_gate,
+      /*check_occupied=*/true);
+    if (bp.wall_visibility < job.min_visibility) {
+        continue;
+    }
+
+    PoseEdge2D loop_edge;
+    loop_edge.from_id = cand.anchor_kf_id;
+    loop_edge.to_id = kf_id;
+    loop_edge.measurement = cand.anchor_pose_at_creation.inverse() * mr.pose;
+    loop_edge.information = covarianceToInfo(mr.covariance, job.info_scale);
+    loop_edge.is_loop_closure = true;
+    graph_.addEdge(loop_edge);
+    ++added;
+    break;
+  }
+  return added;
+}
+
+PoseGraphStats MapperCore::optimizeGraph()
+{
+  const PoseGraphStats stats = graph_.optimize(cfg_.graph_opt);
+  if (!keyframes_.empty()) {
+    current_pose_ = graph_.nodePose(keyframes_.back().id);
+    last_kf_pose_ = current_pose_;
+  }
+  return stats;
+}
+
+OccupancyGrid MapperCore::buildGlobalMap() const
+{
+  if (keyframes_.empty()) {
+    return OccupancyGrid{};
+  }
+  SubmapGrid global_grid(-1, Pose2{}, cfg_.submap);
+  for (const auto & kf : keyframes_) {
+    global_grid.insertScan(graph_.nodePose(kf.id), kf.scan);
+  }
+  return global_grid.toOccupancyGrid();
+}
+
+bool MapperCore::saveMapYaml(const std::string & base_path, std::string & err)
+{
+  optimizeGraph();
+  const OccupancyGrid grid = buildGlobalMap();
+  if (grid.width <= 0 || grid.height <= 0) {
+    err = "MapperCore::saveMapYaml: empty global map";
+    return false;
+  }
+  return save_map_yaml(grid, base_path, err);
+}
+
+}  // namespace sloc

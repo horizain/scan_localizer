@@ -1,0 +1,137 @@
+// Copyright 2026 ruijianding
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#pragma once
+// ============================================================================
+// AsyncLoopWorker —— 后台异步闭环检测隔离工作线程（零 ROS 依赖）
+//
+// 面向 RK3399 / RPi4 等边缘平台设计（与 AsyncGlobalWorker 同构）：
+//   · 常驻单工作线程，消除频繁建/毁线程开销；
+//   · Latest-Only 单槽待处理队列：后端忙碌时覆盖旧请求，不阻塞建图前端；
+//   · 只消费前端冻结后的不可变子图快照（std::shared_ptr<const MapField>），
+//     与前端完全零共享可变状态，天然满足 ThreadSanitizer 零数据竞争；
+//   · 支持代际号 invalidate() 防止 reset() 后旧任务结果污染新会话。
+// ============================================================================
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "scan_localizer/map_field.hpp"
+#include "scan_localizer/matchers.hpp"
+#include "scan_localizer/pose_graph_2d.hpp"
+#include "scan_localizer/se2.hpp"
+
+namespace sloc
+{
+
+struct LoopWorkerConfig
+{
+  std::vector<int> cpu_affinity;  // Linux 绑核列表（空表示不绑核）
+  int nice_value{10};             // Linux 降权 nice 值（0 表示不调整）
+  std::size_t max_queued_results{64};
+};
+
+struct LoopCandidateSnapshot
+{
+  int submap_id{0};
+  int anchor_kf_id{0};
+  Pose2 anchor_pose_at_creation{};
+  Pose2 prior_in_sm{};
+  std::shared_ptr<const MapField> field;
+};
+
+struct LoopJob
+{
+  std::uint64_t request_id{0};
+  std::uint64_t epoch{0};
+  int kf_id{0};
+  Scan scan;
+  std::vector<LoopCandidateSnapshot> candidates;
+  MatchOptions match_opt{};
+  double min_score{0.58};
+  double min_inlier_ratio{0.55};
+  double min_visibility{0.65};
+  double max_cov_eig{0.50};
+  double info_scale{0.5};
+};
+
+struct LoopWorkerResult
+{
+  std::uint64_t request_id{0};
+  std::uint64_t epoch{0};
+  int kf_id{0};
+  bool found{false};
+  PoseEdge2D edge{};
+  double score{0.0};
+  double visibility{0.0};
+  double elapsed_ms{0.0};
+};
+
+class AsyncLoopWorker
+{
+public:
+  explicit AsyncLoopWorker(LoopWorkerConfig cfg = {});
+  ~AsyncLoopWorker();
+
+  AsyncLoopWorker(const AsyncLoopWorker &) = delete;
+  AsyncLoopWorker & operator=(const AsyncLoopWorker &) = delete;
+
+  // 前端线程提交异步闭环检测任务（Latest-Only 单槽覆盖）
+  std::uint64_t submit(LoopJob job);
+
+  // 前端线程非阻塞拉取全部已完成闭环结果（自动过滤陈旧 epoch）
+  std::vector<LoopWorkerResult> drain_results();
+
+  // 阻塞等待后台线程空闲（待处理槽为空且无正在执行任务），用于收尾保存地图与测试
+  bool wait_idle(int timeout_ms = 5000);
+
+  // 递增代际号并丢弃待执行与未消费结果（reset 时调用）
+  void invalidate();
+
+  bool is_busy() const {return busy_.load(std::memory_order_acquire);}
+  std::uint64_t dropped_count() const {return dropped_.load(std::memory_order_acquire);}
+  std::uint64_t completed_count() const {return completed_.load(std::memory_order_acquire);}
+  std::uint64_t found_count() const {return found_.load(std::memory_order_acquire);}
+
+private:
+  void apply_thread_isolation();
+  void worker_loop();
+  static Eigen::Matrix3d covarianceToInfo(const Cov3 & cov, double scale);
+
+  std::mutex mtx_;
+  std::condition_variable job_cv_;
+  std::condition_variable idle_cv_;
+
+  LoopWorkerConfig cfg_{};
+  bool stop_{false};
+  bool has_pending_{false};
+  bool running_{false};
+  LoopJob pending_job_{};
+  std::deque<LoopWorkerResult> results_;
+  std::uint64_t next_id_{1};
+  std::uint64_t epoch_{0};
+
+  std::atomic<bool> busy_{false};
+  std::atomic<std::uint64_t> dropped_{0};
+  std::atomic<std::uint64_t> completed_{0};
+  std::atomic<std::uint64_t> found_{0};
+  std::thread worker_;
+};
+
+}  // namespace sloc

@@ -1,0 +1,256 @@
+// Copyright 2026 ruijianding
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "scan_localizer/mapper_pipeline.hpp"
+
+#include <cmath>
+#include <utility>
+
+namespace sloc
+{
+
+MapperPipeline::MapperPipeline(MapperPipelineConfig cfg)
+: cfg_(std::move(cfg)),
+  core_(cfg_.core),
+  loop_worker_(cfg_.loop_worker)
+{
+}
+
+MapperPipeline::~MapperPipeline()
+{
+  loop_worker_.invalidate();
+}
+
+void MapperPipeline::push_odom(
+  double stamp_s, const Pose2 & odom_pose, double vx, double vy, double wz)
+{
+  std::lock_guard<std::mutex> lk(sensor_mtx_);
+  odom_sync_.push(stamp_s, odom_pose, vx, vy, wz);
+}
+
+bool MapperPipeline::push_imu_gyro(double stamp_s, double wz)
+{
+  if (!std::isfinite(stamp_s) || !std::isfinite(wz)) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lk(sensor_mtx_);
+  if (!has_last_imu_) {
+    has_last_imu_ = true;
+    last_imu_stamp_s_ = stamp_s;
+    last_imu_wz_ = wz;
+    return true;
+  }
+  const double dt = stamp_s - last_imu_stamp_s_;
+  last_imu_stamp_s_ = stamp_s;
+  last_imu_wz_ = wz;
+  if (dt <= 0.0 || dt > cfg_.max_imu_dt_s) {
+    return false;
+  }
+  pending_imu_dyaw_ += wz * dt;
+  pending_imu_dt_ += dt;
+  return true;
+}
+
+int MapperPipeline::drain_and_apply_async_loops_locked()
+{
+  const auto results = loop_worker_.drain_results();
+  if (results.empty()) {
+    return 0;
+  }
+  std::vector<PoseEdge2D> edges;
+  edges.reserve(results.size());
+  for (const auto & r : results) {
+    if (r.found) {
+      edges.push_back(r.edge);
+    }
+  }
+  if (edges.empty()) {
+    return 0;
+  }
+  const int applied = core_.applyLoopClosureEdges(edges);
+  if (applied > 0 && has_last_scan_odom_) {
+    map_to_odom_ = core_.currentPose() * last_scan_odom_.inverse();
+  }
+  return applied;
+}
+
+MapperUpdate MapperPipeline::process_scan(
+  double stamp_s,
+  const Scan & scan,
+  const std::vector<double> & rel_times_s)
+{
+  bool have_odom = false;
+  Pose2 odom_at_scan{};
+  double vx = 0.0;
+  double vy = 0.0;
+  double wz = 0.0;
+  {
+    std::lock_guard<std::mutex> lk(sensor_mtx_);
+    bool stale = false;
+    double age_s = 0.0;
+    if (odom_sync_.lookup(stamp_s, odom_at_scan, cfg_.odom_timeout_s, stale, age_s)) {
+      have_odom = !stale;
+    }
+    if (have_odom) {
+      (void)odom_sync_.estimate_twist(stamp_s, vx, vy, wz);
+    }
+    if (has_last_imu_ && std::abs(stamp_s - last_imu_stamp_s_) <= cfg_.max_imu_dt_s) {
+      wz = last_imu_wz_;
+    }
+  }
+
+  const Scan active_scan =
+    (!rel_times_s.empty() && rel_times_s.size() == scan.points.size()) ?
+    deskew_scan(scan, rel_times_s, vx, vy, wz) :
+    scan;
+
+  return process_scan_with_odom(stamp_s, active_scan, have_odom, odom_at_scan);
+}
+
+MapperUpdate MapperPipeline::process_scan_with_odom(
+  double stamp_s,
+  const Scan & scan,
+  bool have_odom,
+  const Pose2 & odom_at_scan)
+{
+  std::lock_guard<std::mutex> state_lk(state_mtx_);
+
+  // 1. 消费上一批后台异步闭环结果
+  const int async_applied = drain_and_apply_async_loops_locked();
+
+  // 2. 在严格锁序 state_mtx_ -> sensor_mtx_ 下提取自上一帧以来累积的 IMU 航向增量
+  double imu_dyaw = 0.0;
+  double imu_dt = 0.0;
+  {
+    std::lock_guard<std::mutex> sensor_lk(sensor_mtx_);
+    imu_dyaw = pending_imu_dyaw_;
+    imu_dt = pending_imu_dt_;
+    pending_imu_dyaw_ = 0.0;
+    pending_imu_dt_ = 0.0;
+  }
+  if (imu_dt > 1e-6) {
+    core_.onImuGyro(imu_dyaw / imu_dt, imu_dt);
+  }
+
+  // 3. 计算扫描间里程计增量并执行建图前端
+  Pose2 odom_delta{};
+  bool have_delta = false;
+  if (have_odom) {
+    if (has_last_scan_odom_) {
+      odom_delta = last_scan_odom_.inverse() * odom_at_scan;
+      have_delta = true;
+    }
+    last_scan_odom_ = odom_at_scan;
+    has_last_scan_odom_ = true;
+  }
+
+  MapperUpdate upd = core_.processScanWithDelta(stamp_s, scan, odom_delta, have_delta);
+  upd.new_loop_closures += async_applied;
+  upd.total_loop_closures = static_cast<int>(core_.numLoopClosures());
+
+  if (has_last_scan_odom_) {
+    map_to_odom_ = core_.currentPose() * last_scan_odom_.inverse();
+  }
+
+  // 4. 若达到闭环检测周期且处于异步模式，构造不可变快照提交后台线程
+  if (upd.loop_check_due && upd.keyframe_id >= 0) {
+    LoopJob job;
+    if (core_.buildLoopJob(upd.keyframe_id, job)) {
+      loop_worker_.submit(std::move(job));
+    }
+  }
+
+  return upd;
+}
+
+bool MapperPipeline::wait_async_idle(int timeout_ms)
+{
+  const bool idle = loop_worker_.wait_idle(timeout_ms);
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  (void)drain_and_apply_async_loops_locked();
+  return idle;
+}
+
+OccupancyGrid MapperPipeline::build_global_map() const
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  return core_.buildGlobalMap();
+}
+
+bool MapperPipeline::finalize_and_save_map(
+  const std::string & base_path, std::string & err, int wait_timeout_ms)
+{
+  (void)loop_worker_.wait_idle(wait_timeout_ms);
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  (void)drain_and_apply_async_loops_locked();
+  const bool ok = core_.saveMapYaml(base_path, err);
+  if (ok && has_last_scan_odom_) {
+    map_to_odom_ = core_.currentPose() * last_scan_odom_.inverse();
+  }
+  return ok;
+}
+
+void MapperPipeline::reset()
+{
+  loop_worker_.invalidate();
+  std::lock_guard<std::mutex> state_lk(state_mtx_);
+  std::lock_guard<std::mutex> sensor_lk(sensor_mtx_);
+  odom_sync_.clear();
+  has_last_imu_ = false;
+  last_imu_stamp_s_ = 0.0;
+  last_imu_wz_ = 0.0;
+  pending_imu_dyaw_ = 0.0;
+  pending_imu_dt_ = 0.0;
+  has_last_scan_odom_ = false;
+  last_scan_odom_ = Pose2{};
+  map_to_odom_ = Pose2{};
+  core_.reset();
+}
+
+Pose2 MapperPipeline::pose() const
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  return core_.currentPose();
+}
+
+Pose2 MapperPipeline::map_to_odom() const
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  return map_to_odom_;
+}
+
+double MapperPipeline::gyro_bias() const
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  return core_.gyroBias();
+}
+
+MapperPipelineDiagnostics MapperPipeline::diagnostics() const
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  MapperPipelineDiagnostics d;
+  d.pose = core_.currentPose();
+  d.map_to_odom = map_to_odom_;
+  d.gyro_bias = core_.gyroBias();
+  d.num_keyframes = core_.numKeyframes();
+  d.num_finished_submaps = core_.numFinishedSubmaps();
+  d.num_loop_closures = core_.numLoopClosures();
+  d.worker_busy = loop_worker_.is_busy();
+  d.worker_completed = loop_worker_.completed_count();
+  d.worker_dropped = loop_worker_.dropped_count();
+  d.worker_found = loop_worker_.found_count();
+  return d;
+}
+
+}  // namespace sloc

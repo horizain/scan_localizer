@@ -80,7 +80,7 @@ jobs:
           cmake --build /tmp/sloc_tsan -j"$(nproc)"
           TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" \
             setarch "$(uname -m)" -R ctest --test-dir /tmp/sloc_tsan \
-            -R "test_async_global_worker|test_blackbox_recorder|test_odom_sync_buffer|test_localizer_core|test_map_io" \
+            -R "test_async_global_worker|test_blackbox_recorder|test_odom_sync_buffer|test_localizer_core|test_map_io|test_mapper_pipeline" \
             --output-on-failure
 
   aarch64-cross-compile:
