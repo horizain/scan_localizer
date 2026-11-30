@@ -353,286 +353,285 @@ int main(int argc, char ** argv)
             << " frames, 360 beams, 1cm noise, 2% trans + 1.5% rot odom slip\n\n";
 
   if (!only_m7) {
-  // ================= M1 仓库 104m 环路建图 =================
-  std::cout << "== M1 warehouse 104m loop mapping (no-loop vs sync vs async) ==\n"
-            << std::left << std::setw(26) << "mode"
-            << std::right << std::setw(9) << "ate_mean"
-            << std::setw(9) << "ate_max"
-            << std::setw(10) << "yaw_med"
-            << std::setw(6) << "smaps"
-            << std::setw(6) << "loops"
-            << std::setw(9) << "ms_med"
-            << std::setw(9) << "ms_p90"
-            << std::setw(10) << "total_ms" << "\n";
+    // ================= M1 仓库 104m 环路建图 =================
+    std::cout << "== M1 warehouse 104m loop mapping (no-loop vs sync vs async) ==\n"
+              << std::left << std::setw(26) << "mode"
+              << std::right << std::setw(9) << "ate_mean"
+              << std::setw(9) << "ate_max"
+              << std::setw(10) << "yaw_med"
+              << std::setw(6) << "smaps"
+              << std::setw(6) << "loops"
+              << std::setw(9) << "ms_med"
+              << std::setw(9) << "ms_p90"
+              << std::setw(10) << "total_ms" << "\n";
 
-  print_row("raw_odom (drifted)", eval_raw_odom(wh_gt, wh_odom));
+    print_row("raw_odom (drifted)", eval_raw_odom(wh_gt, wh_odom));
 
-  MapperConfig base_cfg;
-  base_cfg.submap_num_scans = 35;
-  base_cfg.keyframe_dist_m = 0.25;
-  base_cfg.keyframe_ang_rad = 0.15;
-  base_cfg.match_window_lin = 0.20;
-  base_cfg.match_window_ang = 0.12;
-  base_cfg.loop_min_submap_gap = 2;
-  base_cfg.loop_search_radius_m = 8.0;
-  base_cfg.loop_check_every_n_keyframes = 3;
+    MapperConfig base_cfg;
+    base_cfg.submap_num_scans = 35;
+    base_cfg.keyframe_dist_m = 0.25;
+    base_cfg.keyframe_ang_rad = 0.15;
+    base_cfg.match_window_lin = 0.20;
+    base_cfg.match_window_ang = 0.12;
+    base_cfg.loop_min_submap_gap = 2;
+    base_cfg.loop_search_radius_m = 8.0;
+    base_cfg.loop_check_every_n_keyframes = 3;
 
-  {
-    MapperConfig no_loop = base_cfg;
-    no_loop.enable_loop_closure = false;
-    print_row("frontend_only (no loop)",
-      run_mapper_core_case(wh_gt, wh_odom, wh_scans, no_loop));
-  }
-
-  OccupancyGrid built_wh_map;
-  {
-    MapperConfig sync_cfg = base_cfg;
-    sync_cfg.enable_loop_closure = true;
-    sync_cfg.async_loop_closure = false;
-    print_row("sync_loop (MapperCore)",
-      run_mapper_core_case(wh_gt, wh_odom, wh_scans, sync_cfg, &built_wh_map));
-  }
-
-  {
-    MapperPipelineConfig async_pcfg;
-    async_pcfg.core = base_cfg;
-    async_pcfg.core.enable_loop_closure = true;
-    async_pcfg.core.async_loop_closure = true;
-    print_row("async_loop (Pipeline)",
-      run_mapper_pipeline_case(
-        wh_traj, wh_gt, wh_odom, wh_scans, async_pcfg, false, 0.0));
-  }
-
-  // ================= M2 长走廊往返退化建图 =================
-  std::cout << "\n== M2 corridor 50m roundtrip degeneracy (30x3m, 2% trans slip) ==\n";
-  const auto corr_map = sim::make_corridor(0.05);
-  const auto corr_traj = make_corridor_roundtrip_traj(quick ? 0.40 : 0.30);
-  const Pose2 corr_w2m = corr_traj.front().inverse();
-  std::vector<Pose2> corr_gt;
-  std::vector<Pose2> corr_odom;
-  std::vector<Scan> corr_scans;
-  Pose2 corr_o{0.0, 0.0, 0.0};
-  for (std::size_t i = 0; i < corr_traj.size(); ++i) {
-    if (i > 0) {
-      Pose2 d = corr_traj[i - 1].inverse() * corr_traj[i];
-      d.x *= 1.02;
-      corr_o = corr_o * d;
+    {
+      MapperConfig no_loop = base_cfg;
+      no_loop.enable_loop_closure = false;
+      print_row("frontend_only (no loop)",
+        run_mapper_core_case(wh_gt, wh_odom, wh_scans, no_loop));
     }
-    corr_gt.push_back(corr_w2m * corr_traj[i]);
-    corr_odom.push_back(corr_o);
-    corr_scans.push_back(sim::make_scan(corr_map, corr_traj[i], scfg360, rng));
-  }
 
-  auto eval_corridor = [&](const std::string & label, bool use_loop) {
-      MapperConfig ccfg = base_cfg;
-      ccfg.submap_num_scans = 30;
-      ccfg.enable_loop_closure = use_loop;
-      MapperCore mapper(ccfg);
-      std::vector<double> step_ms;
-      std::vector<std::size_t> kf_frame_idx;
-      for (std::size_t i = 0; i < corr_scans.size(); ++i) {
-        const auto t0 = Clock::now();
-        const auto upd = mapper.processScan(
-          static_cast<double>(i) * 0.1, corr_scans[i], corr_odom[i]);
-        step_ms.push_back(ms_since(t0));
-        if (upd.keyframe_inserted) {
-          kf_frame_idx.push_back(i);
+    OccupancyGrid built_wh_map;
+    {
+      MapperConfig sync_cfg = base_cfg;
+      sync_cfg.enable_loop_closure = true;
+      sync_cfg.async_loop_closure = false;
+      print_row("sync_loop (MapperCore)",
+        run_mapper_core_case(wh_gt, wh_odom, wh_scans, sync_cfg, &built_wh_map));
+    }
+
+    {
+      MapperPipelineConfig async_pcfg;
+      async_pcfg.core = base_cfg;
+      async_pcfg.core.enable_loop_closure = true;
+      async_pcfg.core.async_loop_closure = true;
+      print_row("async_loop (Pipeline)",
+        run_mapper_pipeline_case(
+          wh_traj, wh_gt, wh_odom, wh_scans, async_pcfg, false, 0.0));
+    }
+
+    // ================= M2 长走廊往返退化建图 =================
+    std::cout << "\n== M2 corridor 50m roundtrip degeneracy (30x3m, 2% trans slip) ==\n";
+    const auto corr_map = sim::make_corridor(0.05);
+    const auto corr_traj = make_corridor_roundtrip_traj(quick ? 0.40 : 0.30);
+    const Pose2 corr_w2m = corr_traj.front().inverse();
+    std::vector<Pose2> corr_gt;
+    std::vector<Pose2> corr_odom;
+    std::vector<Scan> corr_scans;
+    Pose2 corr_o{0.0, 0.0, 0.0};
+    for (std::size_t i = 0; i < corr_traj.size(); ++i) {
+      if (i > 0) {
+        Pose2 d = corr_traj[i - 1].inverse() * corr_traj[i];
+        d.x *= 1.02;
+        corr_o = corr_o * d;
+      }
+      corr_gt.push_back(corr_w2m * corr_traj[i]);
+      corr_odom.push_back(corr_o);
+      corr_scans.push_back(sim::make_scan(corr_map, corr_traj[i], scfg360, rng));
+    }
+
+    auto eval_corridor = [&](const std::string & label, bool use_loop) {
+        MapperConfig ccfg = base_cfg;
+        ccfg.submap_num_scans = 30;
+        ccfg.enable_loop_closure = use_loop;
+        MapperCore mapper(ccfg);
+        std::vector<double> step_ms;
+        std::vector<std::size_t> kf_frame_idx;
+        for (std::size_t i = 0; i < corr_scans.size(); ++i) {
+          const auto t0 = Clock::now();
+          const auto upd = mapper.processScan(
+            static_cast<double>(i) * 0.1, corr_scans[i], corr_odom[i]);
+          step_ms.push_back(ms_since(t0));
+          if (upd.keyframe_inserted) {
+            kf_frame_idx.push_back(i);
+          }
+        }
+        (void)mapper.optimizeGraph();
+        double max_along = 0.0;
+        double max_across = 0.0;
+        double sum_ate = 0.0;
+        const std::size_t n_kf = std::min(mapper.numKeyframes(), kf_frame_idx.size());
+        for (std::size_t k = 0; k < n_kf; ++k) {
+          const std::size_t idx = kf_frame_idx[k];
+          const Pose2 p = mapper.keyframePose(static_cast<int>(k));
+          const double ex = std::abs(p.x - corr_gt[idx].x);
+          const double ey = std::abs(p.y - corr_gt[idx].y);
+          max_along = std::max(max_along, ex);
+          max_across = std::max(max_across, ey);
+          sum_ate += std::hypot(ex, ey);
+        }
+        std::cout << std::left << std::setw(26) << label
+                  << std::right << std::fixed
+                  << " along_max " << std::setprecision(4) << max_along << " m"
+                  << "  across_max " << max_across << " m"
+                  << "  ate_mean " << (n_kf > 0 ? sum_ate / static_cast<double>(n_kf) : 0.0) << " m"
+                  << "  loops " << mapper.numLoopClosures()
+                  << "  ms_med " << std::setprecision(2) << calc_stats(step_ms).median << "\n";
+      };
+    {
+      double raw_along = 0.0;
+      double raw_across = 0.0;
+      for (std::size_t i = 0; i < corr_gt.size(); ++i) {
+        raw_along = std::max(raw_along, std::abs(corr_odom[i].x - corr_gt[i].x));
+        raw_across = std::max(raw_across, std::abs(corr_odom[i].y - corr_gt[i].y));
+      }
+      std::cout << std::left << std::setw(26) << "raw_odom (2% slip)"
+                << std::right << std::fixed
+                << " along_max " << std::setprecision(4) << raw_along << " m"
+                << "  across_max " << raw_across << " m\n";
+    }
+    eval_corridor("frontend_only", false);
+    eval_corridor("slam_with_loop", true);
+
+    // ================= M3 动态人群遮挡鲁棒性 =================
+    std::cout << "\n== M3 dynamic crowd obstacles (2x 0.7m boxes injected periodically) ==\n";
+    std::vector<Scan> dyn_scans;
+    dyn_scans.reserve(wh_traj.size());
+    std::vector<sim::DynBox> injected_boxes;
+    for (std::size_t i = 0; i < wh_traj.size(); ++i) {
+      std::vector<sim::DynBox> frame_dyn;
+      if (i > 5 && i % 5 == 0) {
+        const Pose2 & p = wh_traj[i];
+        const double c = std::cos(p.theta);
+        const double s = std::sin(p.theta);
+        frame_dyn.push_back({p.x + 2.0 * c - 0.6 * s, p.y + 2.0 * s + 0.6 * c, 0.35, 0.35});
+        frame_dyn.push_back({p.x + 2.5 * c + 0.8 * s, p.y + 2.5 * s - 0.8 * c, 0.35, 0.35});
+        if (i < wh_traj.size() / 2) {
+          injected_boxes.push_back(frame_dyn.front());
         }
       }
-      (void)mapper.optimizeGraph();
-      double max_along = 0.0;
-      double max_across = 0.0;
-      double sum_ate = 0.0;
-      const std::size_t n_kf = std::min(mapper.numKeyframes(), kf_frame_idx.size());
-      for (std::size_t k = 0; k < n_kf; ++k) {
-        const std::size_t idx = kf_frame_idx[k];
-        const Pose2 p = mapper.keyframePose(static_cast<int>(k));
-        const double ex = std::abs(p.x - corr_gt[idx].x);
-        const double ey = std::abs(p.y - corr_gt[idx].y);
-        max_along = std::max(max_along, ex);
-        max_across = std::max(max_across, ey);
-        sum_ate += std::hypot(ex, ey);
+      dyn_scans.push_back(sim::make_scan(wh_map, wh_traj[i], scfg360, rng, frame_dyn));
+    }
+
+    OccupancyGrid dyn_built_map;
+    const MappingMetrics m3 = run_mapper_core_case(
+      wh_gt, wh_odom, dyn_scans, base_cfg, &dyn_built_map);
+
+    // 统计第一圈动态箱中心在最终全局地图中被擦除（非占据）的比例
+    int ghost_cells = 0;
+    int checked_boxes = 0;
+    for (const auto & box : injected_boxes) {
+      const Pose2 bp = wh_w2m * Pose2(box.cx, box.cy, 0.0);
+      const Eigen::Vector2i idx = dyn_built_map.worldToGridIndex(bp.x, bp.y);
+      if (dyn_built_map.inside(idx.x(), idx.y())) {
+        ++checked_boxes;
+        if (dyn_built_map.occupied(idx.x(), idx.y())) {
+          ++ghost_cells;
+        }
       }
-      std::cout << std::left << std::setw(26) << label
+    }
+    const double ghost_pct =
+      (checked_boxes > 0) ? (100.0 * ghost_cells / checked_boxes) : 0.0;
+    std::cout << std::fixed
+              << "dynamic_warehouse         : ate_mean " << std::setprecision(4) << m3.ate_mean
+              << " m  ate_max " << m3.ate_max
+              << " m  loops " << m3.loops
+              << "  dyn_ghost " << std::setprecision(1) << ghost_pct << "% ("
+              << ghost_cells << "/" << checked_boxes << ")"
+              << "  ms_med " << std::setprecision(2) << m3.frame_ms.median << "\n";
+
+    // ================= M4 重度轮式旋转打滑 + IMU 陀螺零偏融合 =================
+    std::cout << "\n== M4 heavy wheel rotation slip (15%) + IMU gyro bias (+0.06 rad/s) ==\n";
+    std::vector<Pose2> slip_odom;
+    slip_odom.reserve(wh_traj.size());
+    Pose2 slip_acc{0.0, 0.0, 0.0};
+    for (std::size_t i = 0; i < wh_traj.size(); ++i) {
+      if (i > 0) {
+        Pose2 d = wh_traj[i - 1].inverse() * wh_traj[i];
+        d.x *= 1.02;
+        d.theta = wrap_angle(d.theta * 1.15);
+        slip_acc = slip_acc * d;
+      }
+      slip_odom.push_back(slip_acc);
+    }
+
+    {
+      MapperPipelineConfig wheel_only_cfg;
+      wheel_only_cfg.core = base_cfg;
+      wheel_only_cfg.core.use_imu = false;
+      wheel_only_cfg.core.async_loop_closure = true;
+      const auto mw = run_mapper_pipeline_case(
+        wh_traj, wh_gt, slip_odom, wh_scans, wheel_only_cfg, false, 0.0);
+
+      MapperPipelineConfig imu_cfg;
+      imu_cfg.core = base_cfg;
+      imu_cfg.core.use_imu = true;
+      imu_cfg.core.imu_bias_alpha = 0.08;
+      imu_cfg.core.async_loop_closure = true;
+      const auto mi = run_mapper_pipeline_case(
+        wh_traj, wh_gt, slip_odom, wh_scans, imu_cfg, true, 0.06);
+
+      std::cout << std::fixed
+                << "wheel_only (15% rot slip) : ate_mean " << std::setprecision(4) << mw.ate_mean
+                << " m  ate_max " << mw.ate_max
+                << " m  loops " << mw.loops
+                << "  ms_med " << std::setprecision(2) << mw.frame_ms.median << "\n"
+                << "imu_fused  (+0.06 rad/s)  : ate_mean " << std::setprecision(4) << mi.ate_mean
+                << " m  ate_max " << mi.ate_max
+                << " m  loops " << mi.loops
+                << "  est_bg " << std::setprecision(4) << mi.gyro_bias
+                << " (true 0.0600)  ms_med " << std::setprecision(2) << mi.frame_ms.median << "\n";
+    }
+
+    // ================= M5 扫描密度与前端单帧 CPU 耗时 =================
+    std::cout << "\n== M5 scan density vs frontend CPU latency (104m warehouse) ==\n"
+              << std::left << std::setw(12) << "beams"
+              << std::right << std::setw(10) << "ate_mean"
+              << std::setw(10) << "ate_max"
+              << std::setw(7) << "loops"
+              << std::setw(9) << "ms_med"
+              << std::setw(9) << "ms_p90"
+              << std::setw(9) << "ms_mean" << "\n";
+
+    std::vector<int> beam_counts = {720, 360, 180, 90};
+    if (quick) {
+      beam_counts = {360, 180};
+    }
+    for (int beams : beam_counts) {
+      sim::ScanSimConfig sc;
+      sc.beams = beams;
+      sc.range_max = 12.0;
+      sc.noise_std = 0.01;
+      std::vector<Scan> bscans;
+      bscans.reserve(wh_traj.size());
+      for (const auto & p : wh_traj) {
+        bscans.push_back(sim::make_scan(wh_map, p, sc, rng));
+      }
+      const auto mb = run_mapper_core_case(wh_gt, wh_odom, bscans, base_cfg);
+      std::cout << std::left << std::setw(12) << beams
                 << std::right << std::fixed
-                << " along_max " << std::setprecision(4) << max_along << " m"
-                << "  across_max " << max_across << " m"
-                << "  ate_mean " << (n_kf > 0 ? sum_ate / static_cast<double>(n_kf) : 0.0) << " m"
-                << "  loops " << mapper.numLoopClosures()
-                << "  ms_med " << std::setprecision(2) << calc_stats(step_ms).median << "\n";
-    };
-  {
-    double raw_along = 0.0;
-    double raw_across = 0.0;
-    for (std::size_t i = 0; i < corr_gt.size(); ++i) {
-      raw_along = std::max(raw_along, std::abs(corr_odom[i].x - corr_gt[i].x));
-      raw_across = std::max(raw_across, std::abs(corr_odom[i].y - corr_gt[i].y));
+                << std::setw(10) << std::setprecision(4) << mb.ate_mean
+                << std::setw(10) << std::setprecision(4) << mb.ate_max
+                << std::setw(7) << mb.loops
+                << std::setw(9) << std::setprecision(2) << mb.frame_ms.median
+                << std::setw(9) << std::setprecision(2) << mb.frame_ms.p90
+                << std::setw(9) << std::setprecision(2) << mb.frame_ms.mean << "\n";
     }
-    std::cout << std::left << std::setw(26) << "raw_odom (2% slip)"
-              << std::right << std::fixed
-              << " along_max " << std::setprecision(4) << raw_along << " m"
-              << "  across_max " << raw_across << " m\n";
-  }
-  eval_corridor("frontend_only", false);
-  eval_corridor("slam_with_loop", true);
 
-  // ================= M3 动态人群遮挡鲁棒性 =================
-  std::cout << "\n== M3 dynamic crowd obstacles (2x 0.7m boxes injected periodically) ==\n";
-  std::vector<Scan> dyn_scans;
-  dyn_scans.reserve(wh_traj.size());
-  std::vector<sim::DynBox> injected_boxes;
-  for (std::size_t i = 0; i < wh_traj.size(); ++i) {
-    std::vector<sim::DynBox> frame_dyn;
-    if (i > 5 && i % 5 == 0) {
-      const Pose2 & p = wh_traj[i];
-      const double c = std::cos(p.theta);
-      const double s = std::sin(p.theta);
-      frame_dyn.push_back({p.x + 2.0 * c - 0.6 * s, p.y + 2.0 * s + 0.6 * c, 0.35, 0.35});
-      frame_dyn.push_back({p.x + 2.5 * c + 0.8 * s, p.y + 2.5 * s - 0.8 * c, 0.35, 0.35});
-      if (i < wh_traj.size() / 2) {
-        injected_boxes.push_back(frame_dyn.front());
+    // ================= M6 端到端闭环交付（自建图 → scan_localizer 定位） =================
+    std::cout << "\n== M6 end-to-end SLAM handoff (built map -> LocalizerCore composed) ==\n";
+    auto built_field = std::make_shared<MapField>();
+    if (built_field->build(built_wh_map, 0.20)) {
+      CoreConfig lcfg;
+      lcfg.match_opt.window_lin = 0.20;
+      lcfg.match_opt.window_ang = 0.12;
+      LocalizerCore localizer(lcfg);
+      localizer.set_map(built_field);
+      localizer.set_matcher(make_matcher("composed"));
+      localizer.set_initial_pose(Pose2{0.0, 0.0, 0.0});
+      localizer.on_odom(Pose2{0.0, 0.0, 0.0});
+
+      int accepted = 0;
+      std::vector<double> loc_errs;
+      loc_errs.reserve(wh_traj.size());
+      for (std::size_t i = 1; i < wh_traj.size(); ++i) {
+        localizer.on_odom(wh_odom[i]);
+        const auto st = localizer.on_scan(wh_scans[i]);
+        if (st.accepted) {++accepted;}
+        loc_errs.push_back(std::hypot(st.pose.x - wh_gt[i].x, st.pose.y - wh_gt[i].y));
       }
+      const Stat ls = calc_stats(loc_errs);
+      const double acc_pct = 100.0 * accepted / static_cast<double>(wh_traj.size() - 1);
+      std::cout << std::fixed
+                << "self_built_map (" << built_wh_map.width << "x" << built_wh_map.height
+                << ") : accept " << std::setprecision(1) << acc_pct << "%"
+                << "  pos_mean " << std::setprecision(4) << ls.mean << " m"
+                << "  pos_p90 " << ls.p90 << " m"
+                << "  pos_max " << ls.max << " m\n";
     }
-    dyn_scans.push_back(sim::make_scan(wh_map, wh_traj[i], scfg360, rng, frame_dyn));
-  }
-
-  OccupancyGrid dyn_built_map;
-  const MappingMetrics m3 = run_mapper_core_case(
-    wh_gt, wh_odom, dyn_scans, base_cfg, &dyn_built_map);
-
-  // 统计第一圈动态箱中心在最终全局地图中被擦除（非占据）的比例
-  int ghost_cells = 0;
-  int checked_boxes = 0;
-  for (const auto & box : injected_boxes) {
-    const Pose2 bp = wh_w2m * Pose2(box.cx, box.cy, 0.0);
-    const Eigen::Vector2i idx = dyn_built_map.worldToGridIndex(bp.x, bp.y);
-    if (dyn_built_map.inside(idx.x(), idx.y())) {
-      ++checked_boxes;
-      if (dyn_built_map.occupied(idx.x(), idx.y())) {
-        ++ghost_cells;
-      }
-    }
-  }
-  const double ghost_pct =
-    (checked_boxes > 0) ? (100.0 * ghost_cells / checked_boxes) : 0.0;
-  std::cout << std::fixed
-            << "dynamic_warehouse         : ate_mean " << std::setprecision(4) << m3.ate_mean
-            << " m  ate_max " << m3.ate_max
-            << " m  loops " << m3.loops
-            << "  dyn_ghost " << std::setprecision(1) << ghost_pct << "% ("
-            << ghost_cells << "/" << checked_boxes << ")"
-            << "  ms_med " << std::setprecision(2) << m3.frame_ms.median << "\n";
-
-  // ================= M4 重度轮式旋转打滑 + IMU 陀螺零偏融合 =================
-  std::cout << "\n== M4 heavy wheel rotation slip (15%) + IMU gyro bias (+0.06 rad/s) ==\n";
-  std::vector<Pose2> slip_odom;
-  slip_odom.reserve(wh_traj.size());
-  Pose2 slip_acc{0.0, 0.0, 0.0};
-  for (std::size_t i = 0; i < wh_traj.size(); ++i) {
-    if (i > 0) {
-      Pose2 d = wh_traj[i - 1].inverse() * wh_traj[i];
-      d.x *= 1.02;
-      d.theta = wrap_angle(d.theta * 1.15);
-      slip_acc = slip_acc * d;
-    }
-    slip_odom.push_back(slip_acc);
-  }
-
-  {
-    MapperPipelineConfig wheel_only_cfg;
-    wheel_only_cfg.core = base_cfg;
-    wheel_only_cfg.core.use_imu = false;
-    wheel_only_cfg.core.async_loop_closure = true;
-    const auto mw = run_mapper_pipeline_case(
-      wh_traj, wh_gt, slip_odom, wh_scans, wheel_only_cfg, false, 0.0);
-
-    MapperPipelineConfig imu_cfg;
-    imu_cfg.core = base_cfg;
-    imu_cfg.core.use_imu = true;
-    imu_cfg.core.imu_bias_alpha = 0.08;
-    imu_cfg.core.async_loop_closure = true;
-    const auto mi = run_mapper_pipeline_case(
-      wh_traj, wh_gt, slip_odom, wh_scans, imu_cfg, true, 0.06);
-
-    std::cout << std::fixed
-              << "wheel_only (15% rot slip) : ate_mean " << std::setprecision(4) << mw.ate_mean
-              << " m  ate_max " << mw.ate_max
-              << " m  loops " << mw.loops
-              << "  ms_med " << std::setprecision(2) << mw.frame_ms.median << "\n"
-              << "imu_fused  (+0.06 rad/s)  : ate_mean " << std::setprecision(4) << mi.ate_mean
-              << " m  ate_max " << mi.ate_max
-              << " m  loops " << mi.loops
-              << "  est_bg " << std::setprecision(4) << mi.gyro_bias
-              << " (true 0.0600)  ms_med " << std::setprecision(2) << mi.frame_ms.median << "\n";
-  }
-
-  // ================= M5 扫描密度与前端单帧 CPU 耗时 =================
-  std::cout << "\n== M5 scan density vs frontend CPU latency (104m warehouse) ==\n"
-            << std::left << std::setw(12) << "beams"
-            << std::right << std::setw(10) << "ate_mean"
-            << std::setw(10) << "ate_max"
-            << std::setw(7) << "loops"
-            << std::setw(9) << "ms_med"
-            << std::setw(9) << "ms_p90"
-            << std::setw(9) << "ms_mean" << "\n";
-
-  std::vector<int> beam_counts = {720, 360, 180, 90};
-  if (quick) {
-    beam_counts = {360, 180};
-  }
-  for (int beams : beam_counts) {
-    sim::ScanSimConfig sc;
-    sc.beams = beams;
-    sc.range_max = 12.0;
-    sc.noise_std = 0.01;
-    std::vector<Scan> bscans;
-    bscans.reserve(wh_traj.size());
-    for (const auto & p : wh_traj) {
-      bscans.push_back(sim::make_scan(wh_map, p, sc, rng));
-    }
-    const auto mb = run_mapper_core_case(wh_gt, wh_odom, bscans, base_cfg);
-    std::cout << std::left << std::setw(12) << beams
-              << std::right << std::fixed
-              << std::setw(10) << std::setprecision(4) << mb.ate_mean
-              << std::setw(10) << std::setprecision(4) << mb.ate_max
-              << std::setw(7) << mb.loops
-              << std::setw(9) << std::setprecision(2) << mb.frame_ms.median
-              << std::setw(9) << std::setprecision(2) << mb.frame_ms.p90
-              << std::setw(9) << std::setprecision(2) << mb.frame_ms.mean << "\n";
-  }
-
-  // ================= M6 端到端闭环交付（自建图 → scan_localizer 定位） =================
-  std::cout << "\n== M6 end-to-end SLAM handoff (built map -> LocalizerCore composed) ==\n";
-  auto built_field = std::make_shared<MapField>();
-  if (built_field->build(built_wh_map, 0.20)) {
-    CoreConfig lcfg;
-    lcfg.match_opt.window_lin = 0.20;
-    lcfg.match_opt.window_ang = 0.12;
-    LocalizerCore localizer(lcfg);
-    localizer.set_map(built_field);
-    localizer.set_matcher(make_matcher("composed"));
-    localizer.set_initial_pose(Pose2{0.0, 0.0, 0.0});
-    localizer.on_odom(Pose2{0.0, 0.0, 0.0});
-
-    int accepted = 0;
-    std::vector<double> loc_errs;
-    loc_errs.reserve(wh_traj.size());
-    for (std::size_t i = 1; i < wh_traj.size(); ++i) {
-      localizer.on_odom(wh_odom[i]);
-      const auto st = localizer.on_scan(wh_scans[i]);
-      if (st.accepted) {++accepted;}
-      loc_errs.push_back(std::hypot(st.pose.x - wh_gt[i].x, st.pose.y - wh_gt[i].y));
-    }
-    const Stat ls = calc_stats(loc_errs);
-    const double acc_pct = 100.0 * accepted / static_cast<double>(wh_traj.size() - 1);
-    std::cout << std::fixed
-              << "self_built_map (" << built_wh_map.width << "x" << built_wh_map.height
-              << ") : accept " << std::setprecision(1) << acc_pct << "%"
-              << "  pos_mean " << std::setprecision(4) << ls.mean << " m"
-              << "  pos_p90 " << ls.p90 << " m"
-              << "  pos_max " << ls.max << " m\n";
-  }
-
   }  // if (!only_m7)
 
   // ================= M7 万平米大型多区仓库（5cm vs 2.5cm 高分基线） =================
