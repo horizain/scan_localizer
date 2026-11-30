@@ -1865,3 +1865,99 @@ TEST(LocalizerCoreTest, GlobalTimeoutEscalatesToLostAndPreservesGyroBias)
   EXPECT_EQ(rec_out.state, sloc::LocState::TRACKING);
   EXPECT_NEAR(core.gyro_bias(), learned_bias, 1e-9);
 }
+
+TEST(LocalizerCoreTest, TimedOutWeakGlobalCandidateDefersToHypotheses)
+{
+  class FixedScoreMatcher : public sloc::Matcher {
+public:
+    double score{0.78};
+    double inlier{0.62};
+
+    sloc::MatchResult match(
+      const sloc::MapField &, const sloc::Pose2 & prior,
+      const sloc::Scan &, const sloc::MatchOptions &) const override
+    {
+      sloc::MatchResult r;
+      r.valid = true;
+      r.pose = prior;
+      r.score = score;
+      r.inlier_ratio = inlier;
+      r.covariance = sloc::Cov3::Identity() * 1e-3;
+      return r;
+    }
+  };
+
+  const auto & wf = shared_warehouse();
+  auto sm = std::make_shared<FixedScoreMatcher>();
+  sloc::Scan dummy;
+  dummy.points.emplace_back(1.0, 0.0);
+
+  sloc::CoreConfig cfg;
+  cfg.use_visibility_check = false;
+  cfg.use_map_prior = false;
+  cfg.hyp_min_score = 0.70;
+  cfg.hyp_min_inlier = 0.65;
+  cfg.anomaly_window = 0;
+
+  // 1) timed_out=true 且内点率 0.62 < hyp_min_inlier(0.65)：不得直通 TRACKING
+  {
+    sloc::LocalizerCore core(cfg);
+    core.set_map(wf.field);
+    core.set_matcher(sm);
+    core.on_odom(sloc::Pose2(0.0, 0.0, 0.0));
+    ASSERT_TRUE(core.request_global(true));
+    core.set_global_multi_fn([](const sloc::Scan &) {
+        sloc::GlobalResult g;
+        g.valid = true;
+        g.timed_out = true;
+        g.pose = sloc::Pose2(6.7, -10.6, 1.55);
+        g.score = 0.78;
+        return g;
+      });
+    const auto out = core.on_scan(dummy);
+    EXPECT_FALSE(out.accepted);
+    EXPECT_EQ(out.state, sloc::LocState::GLOBAL);
+    EXPECT_FALSE(core.hypothesis_poses().empty());
+  }
+
+  // 2) timed_out=false（穷举完成）时，同样候选允许直接进入 TRACKING（不劣化遮挡场景）
+  {
+    sloc::LocalizerCore core(cfg);
+    core.set_map(wf.field);
+    core.set_matcher(sm);
+    core.on_odom(sloc::Pose2(0.0, 0.0, 0.0));
+    ASSERT_TRUE(core.request_global(true));
+    core.set_global_multi_fn([](const sloc::Scan &) {
+        sloc::GlobalResult g;
+        g.valid = true;
+        g.timed_out = false;
+        g.pose = sloc::Pose2(6.7, -10.6, 1.55);
+        g.score = 0.78;
+        return g;
+      });
+    const auto out = core.on_scan(dummy);
+    EXPECT_TRUE(out.accepted);
+    EXPECT_EQ(out.state, sloc::LocState::TRACKING);
+  }
+
+  // 3) timed_out=true 但高内点（0.81 >= 0.65）时，允许直接进入 TRACKING
+  {
+    sm->inlier = 0.81;
+    sloc::LocalizerCore core(cfg);
+    core.set_map(wf.field);
+    core.set_matcher(sm);
+    core.on_odom(sloc::Pose2(0.0, 0.0, 0.0));
+    ASSERT_TRUE(core.request_global(true));
+    core.set_global_multi_fn([](const sloc::Scan &) {
+        sloc::GlobalResult g;
+        g.valid = true;
+        g.timed_out = true;
+        g.pose = sloc::Pose2(6.6, -17.1, 1.50);
+        g.score = 0.79;
+        return g;
+      });
+    const auto out = core.on_scan(dummy);
+    EXPECT_TRUE(out.accepted);
+    EXPECT_EQ(out.state, sloc::LocState::TRACKING);
+  }
+}

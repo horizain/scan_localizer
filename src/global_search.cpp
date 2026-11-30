@@ -615,11 +615,15 @@ GlobalResult global_correlative(
     if (use_time_budget && expanded >= next_time_check) {
       next_time_check = expanded + 2048;
       const double el = elapsed_ms();
-      if ((!hyps.empty() && el >= 0.75 * max_time_ms) ||
+      const double refine_reserve_ms = std::clamp(
+        25.0 * static_cast<double>(hyps.size()),
+        60.0, 0.25 * max_time_ms);
+      const double coarse_limit_ms = std::max(0.0, max_time_ms - refine_reserve_ms);
+      if ((!hyps.empty() && el >= coarse_limit_ms) ||
         el >= max_time_ms)
       {
         timed_out = true;
-        break;  // 墙钟熔断：有候选时保留 25% 给精修；无候选时到总预算硬止损
+        break;  // 墙钟熔断：按候选数动态预留精修时间，避免大预算过早截断粗搜索
       }
     }
     if (expanded > 30000000LL) {break;}        // 防御性上限

@@ -192,6 +192,7 @@ private:
   double ndt_voxel_{0.5};
   bool use_global_search_{true};
   bool global_async_{true};
+  int global_beams_subsample_{3};
   double global_max_time_ms_{250.0};
   int global_worker_nice_{10};
   std::vector<int> global_worker_cpu_affinity_{};

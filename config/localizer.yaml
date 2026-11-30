@@ -90,6 +90,7 @@
     # --- 全局重定位（冷启动 / 绑架恢复） ---
     use_global_search: true
     global_async: true                # 异步隔离线程跑 B&B，不阻塞 TRACKING 回调
+    global_beams_subsample: 3         # 全局 B&B 粗搜索光束降采样步长（精修仍用全量点）
     global_max_time_ms: 250.0         # 全局搜索墙钟熔断预算 (ms)
     global_worker_nice: 10            # 后台线程 nice 降权值
     global_worker_cpu_affinity: []    # Linux 绑核列表（空=不绑核，如 RK3399 可设 [0, 1]）
