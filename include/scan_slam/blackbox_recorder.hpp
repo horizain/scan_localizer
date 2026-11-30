@@ -34,7 +34,7 @@
 #include <thread>
 #include <vector>
 
-#include "scan_localizer/localizer_core.hpp"
+#include "scan_slam/localizer_core.hpp"
 
 namespace sloc
 {

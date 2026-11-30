@@ -23,7 +23,7 @@
 #include <queue>
 #include <vector>
 
-#include "scan_localizer/matchers.hpp"
+#include "scan_slam/matchers.hpp"
 
 namespace sloc
 {

@@ -44,9 +44,9 @@
 #include <tf2_msgs/msg/tf_message.hpp>
 #include <tf2_ros/static_transform_broadcaster.hpp>
 
-#include "scan_localizer/localizer_node.hpp"
-#include "scan_localizer/map_io.hpp"
-#include "scan_localizer/sim_world.hpp"
+#include "scan_slam/localizer_node.hpp"
+#include "scan_slam/map_io.hpp"
+#include "scan_slam/sim_world.hpp"
 
 namespace
 {

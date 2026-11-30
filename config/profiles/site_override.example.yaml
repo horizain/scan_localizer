@@ -1,5 +1,5 @@
 # 现场交付 / 单机覆写层模板（仅需填写本机与基线/预设不同的 5~10 项参数）
-# 用法: ros2 launch scan_localizer localizer.launch.py profile:=prod override_params_file:=/path/to/site.yaml
+# 用法: ros2 launch scan_slam localizer.launch.py profile:=prod override_params_file:=/path/to/site.yaml
 /**:
   ros__parameters:
     map_yaml: "/maps/warehouse_f1.yaml"

@@ -16,7 +16,7 @@
 #include <vector>
 
 #include "gtest/gtest.h"
-#include "scan_localizer/pose_graph_2d.hpp"
+#include "scan_slam/pose_graph_2d.hpp"
 
 using namespace sloc;  // NOLINT
 

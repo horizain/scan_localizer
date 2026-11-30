@@ -23,7 +23,7 @@
 #include <vector>
 
 #include "localizer_core_internal.hpp"
-#include "scan_localizer/localizer_core.hpp"
+#include "scan_slam/localizer_core.hpp"
 
 namespace sloc
 {

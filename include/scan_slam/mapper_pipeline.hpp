@@ -29,10 +29,10 @@
 #include <string>
 #include <vector>
 
-#include "scan_localizer/async_loop_worker.hpp"
-#include "scan_localizer/mapper_core.hpp"
-#include "scan_localizer/odom_sync_buffer.hpp"
-#include "scan_localizer/se2.hpp"
+#include "scan_slam/async_loop_worker.hpp"
+#include "scan_slam/mapper_core.hpp"
+#include "scan_slam/odom_sync_buffer.hpp"
+#include "scan_slam/se2.hpp"
 
 namespace sloc
 {

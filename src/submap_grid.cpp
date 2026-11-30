@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "scan_localizer/submap_grid.hpp"
+#include "scan_slam/submap_grid.hpp"
 
 #include <algorithm>
 #include <cmath>

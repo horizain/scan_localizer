@@ -31,7 +31,7 @@ def generate_launch_description():
     save_map_path = LaunchConfiguration('save_map_path')
 
     default_params = PathJoinSubstitution([
-        FindPackageShare('scan_localizer'), 'config', 'mapper.yaml'
+        FindPackageShare('scan_slam'), 'config', 'mapper.yaml'
     ])
 
     declare_args = [
@@ -57,14 +57,14 @@ def generate_launch_description():
     }
 
     sim = Node(
-        package='scan_localizer',
-        executable='scan_localizer_sim',
-        name='scan_localizer_sim',
+        package='scan_slam',
+        executable='scan_slam_sim',
+        name='scan_slam_sim',
         output='screen',
     )
 
     composable_mapper = ComposableNode(
-        package='scan_localizer',
+        package='scan_slam',
         plugin='sloc::MapperNode',
         name='scan_mapper',
         namespace='',
@@ -83,7 +83,7 @@ def generate_launch_description():
     )
 
     standalone_mapper = Node(
-        package='scan_localizer',
+        package='scan_slam',
         executable='scan_mapper_node',
         name='scan_mapper',
         namespace='',

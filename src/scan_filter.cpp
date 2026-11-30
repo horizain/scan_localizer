@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "scan_localizer/scan_filter.hpp"
+#include "scan_slam/scan_filter.hpp"
 
 #include <algorithm>
 #include <cmath>

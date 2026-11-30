@@ -16,7 +16,7 @@
 // LocalizerCore 实现：4 状态 [x, y, theta, b_g] 各向异性 EKF 预测、门控与更新
 // （多假设序贯贝叶斯晋升与全局恢复已拆分至 src/hypothesis_tracker.cpp）
 // ============================================================================
-#include "scan_localizer/localizer_core.hpp"
+#include "scan_slam/localizer_core.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -24,7 +24,7 @@
 #include <utility>
 
 #include "localizer_core_internal.hpp"
-#include "scan_localizer/version.hpp"
+#include "scan_slam/version.hpp"
 
 namespace sloc
 {

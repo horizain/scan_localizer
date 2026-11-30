@@ -22,9 +22,9 @@
 #include <vector>
 
 #include "gtest/gtest.h"
-#include "scan_localizer/map_io.hpp"
-#include "scan_localizer/mapper_pipeline.hpp"
-#include "scan_localizer/sim_world.hpp"
+#include "scan_slam/map_io.hpp"
+#include "scan_slam/mapper_pipeline.hpp"
+#include "scan_slam/sim_world.hpp"
 
 using namespace sloc;  // NOLINT
 

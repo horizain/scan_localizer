@@ -33,7 +33,7 @@
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <tf2_ros/transform_broadcaster.hpp>
 
-#include "scan_localizer/sim_world.hpp"
+#include "scan_slam/sim_world.hpp"
 
 namespace sloc
 {

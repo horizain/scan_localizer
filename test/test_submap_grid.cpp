@@ -16,9 +16,9 @@
 #include <random>
 
 #include "gtest/gtest.h"
-#include "scan_localizer/matchers.hpp"
-#include "scan_localizer/sim_world.hpp"
-#include "scan_localizer/submap_grid.hpp"
+#include "scan_slam/matchers.hpp"
+#include "scan_slam/sim_world.hpp"
+#include "scan_slam/submap_grid.hpp"
 
 using namespace sloc;  // NOLINT
 

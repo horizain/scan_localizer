@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "scan_localizer/semantic_zone.hpp"
+#include "scan_slam/semantic_zone.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -26,7 +26,7 @@
 #include <utility>
 #include <vector>
 
-#include "scan_localizer/logging.hpp"
+#include "scan_slam/logging.hpp"
 
 namespace sloc
 {

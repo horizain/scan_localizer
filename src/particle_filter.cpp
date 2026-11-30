@@ -15,7 +15,7 @@
 // ============================================================================
 // 粒子滤波实现
 // ============================================================================
-#include "scan_localizer/particle_filter.hpp"
+#include "scan_slam/particle_filter.hpp"
 
 #include <algorithm>
 #include <cmath>

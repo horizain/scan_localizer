@@ -1,7 +1,7 @@
 # scan_localizer 量产安全差量层（叠加在 config/localizer.yaml 之上）
 # 使用方式:
-#   ros2 launch scan_localizer localizer.launch.py profile:=prod
-#   ros2 launch scan_localizer localizer.launch.py profile:=rk3399 override_params_file:=/etc/robot/localizer_site.yaml
+#   ros2 launch scan_slam localizer.launch.py profile:=prod
+#   ros2 launch scan_slam localizer.launch.py profile:=rk3399 override_params_file:=/etc/robot/localizer_site.yaml
 /**:
   ros__parameters:
     # 生命周期与 Nav2 bond 心跳（需编译期检测到 bondcpp）

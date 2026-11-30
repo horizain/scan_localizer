@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "scan_localizer/pose_graph_2d.hpp"
+#include "scan_slam/pose_graph_2d.hpp"
 
 #include <algorithm>
 #include <cmath>

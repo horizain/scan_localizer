@@ -21,11 +21,11 @@
 #include <string>
 #include <vector>
 
-#include "scan_localizer/localizer_core.hpp"
-#include "scan_localizer/version.hpp"
-#include "scan_localizer/map_field.hpp"
-#include "scan_localizer/matchers.hpp"
-#include "scan_localizer/sim_world.hpp"
+#include "scan_slam/localizer_core.hpp"
+#include "scan_slam/version.hpp"
+#include "scan_slam/map_field.hpp"
+#include "scan_slam/matchers.hpp"
+#include "scan_slam/sim_world.hpp"
 
 namespace
 {
