@@ -371,3 +371,107 @@ TEST(MapperRegressionTest, M4HeavyRotationSlipImuBiasAndM5Sparse180Beams)
     EXPECT_LT(max_ate, 0.35);
   }
 }
+
+TEST(MapperRegressionTest, M7LargeScale5cmAndHighRes25mmSanity)
+{
+  // 1) 万平米 100x100m 5cm 轻量抽样闭环回归（确保 CI/ASan 快速稳定）
+  {
+    const auto lg_map = sim::make_large_warehouse(0.05);
+    const auto lg_traj = sim::make_large_warehouse_trajectory(1, 1.0);
+    const Pose2 w2m = lg_traj.front().inverse();
+    std::mt19937 rng(2026);
+    sim::ScanSimConfig scfg;
+    scfg.beams = 180;
+    scfg.range_max = 18.0;
+    scfg.noise_std = 0.01;
+
+    MapperConfig cfg = make_default_regression_cfg();
+    cfg.submap.resolution = 0.05;
+    cfg.submap.max_ray_range = 20.0;
+    cfg.submap_num_scans = 45;
+    cfg.keyframe_dist_m = 0.80;
+    cfg.loop_search_radius_m = 10.0;
+    cfg.loop_check_every_n_keyframes = 4;
+
+    MapperCore mapper(cfg);
+    Pose2 odom_acc{0.0, 0.0, 0.0};
+    std::vector<std::size_t> kf_idx;
+    std::vector<Pose2> gt;
+    gt.reserve(lg_traj.size());
+    for (std::size_t i = 0; i < lg_traj.size(); ++i) {
+      if (i > 0) {
+        Pose2 d = lg_traj[i - 1].inverse() * lg_traj[i];
+        d.x *= 1.015;
+        d.y *= 1.015;
+        d.theta = wrap_angle(d.theta * 1.01);
+        odom_acc = odom_acc * d;
+      }
+      gt.push_back(w2m * lg_traj[i]);
+      const auto upd = mapper.processScan(
+        static_cast<double>(i) * 0.2,
+        sim::make_scan(lg_map, lg_traj[i], scfg, rng),
+        odom_acc);
+      if (upd.keyframe_inserted) {kf_idx.push_back(i);}
+    }
+    (void)mapper.optimizeGraph();
+
+    const std::size_t n_kf = std::min(mapper.numKeyframes(), kf_idx.size());
+    ASSERT_GT(n_kf, 200u);
+    double sum_ate = 0.0;
+    for (std::size_t k = 0; k < n_kf; ++k) {
+      const Pose2 est = mapper.keyframePose(static_cast<int>(k));
+      const Pose2 g = gt[kf_idx[k]];
+      sum_ate += std::hypot(est.x - g.x, est.y - g.y);
+    }
+    EXPECT_GE(mapper.numLoopClosures(), 3u);
+    EXPECT_LT(sum_ate / static_cast<double>(n_kf), 1.50);
+  }
+
+  // 2) 2.5cm 高分辨率建图回归（40x30m 仓库 1 圈）
+  {
+    const auto hi_map = sim::make_warehouse(0.025);
+    const auto hi_traj = sim::make_warehouse_trajectory(1, 0.35);
+    const Pose2 w2m = hi_traj.front().inverse();
+    std::mt19937 rng(2026);
+    sim::ScanSimConfig scfg;
+    scfg.beams = 240;
+    scfg.range_max = 12.0;
+    scfg.noise_std = 0.01;
+
+    MapperConfig cfg = make_default_regression_cfg();
+    cfg.submap.resolution = 0.025;
+    cfg.match_step_lin = 0.05;
+    MapperCore mapper(cfg);
+    Pose2 odom_acc{0.0, 0.0, 0.0};
+    std::vector<std::size_t> kf_idx;
+    std::vector<Pose2> gt;
+    gt.reserve(hi_traj.size());
+    for (std::size_t i = 0; i < hi_traj.size(); ++i) {
+      if (i > 0) {
+        Pose2 d = hi_traj[i - 1].inverse() * hi_traj[i];
+        d.x *= 1.02;
+        d.y *= 1.02;
+        d.theta = wrap_angle(d.theta * 1.015);
+        odom_acc = odom_acc * d;
+      }
+      gt.push_back(w2m * hi_traj[i]);
+      const auto upd = mapper.processScan(
+        static_cast<double>(i) * 0.1,
+        sim::make_scan(hi_map, hi_traj[i], scfg, rng),
+        odom_acc);
+      if (upd.keyframe_inserted) {kf_idx.push_back(i);}
+    }
+    (void)mapper.optimizeGraph();
+    const std::size_t n_kf = std::min(mapper.numKeyframes(), kf_idx.size());
+    ASSERT_GT(n_kf, 40u);
+    double sum_ate = 0.0;
+    for (std::size_t k = 0; k < n_kf; ++k) {
+      const Pose2 est = mapper.keyframePose(static_cast<int>(k));
+      const Pose2 g = gt[kf_idx[k]];
+      sum_ate += std::hypot(est.x - g.x, est.y - g.y);
+    }
+    const OccupancyGrid built = mapper.buildGlobalMap();
+    EXPECT_NEAR(built.resolution, 0.025, 1e-6);
+    EXPECT_LT(sum_ate / static_cast<double>(n_kf), 0.20);
+  }
+}

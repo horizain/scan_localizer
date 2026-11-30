@@ -45,6 +45,9 @@ OccupancyGrid make_cluttered_corridor(
 // 场景六：开阔展览大厅（36×28m，远超 12m 量程的稀疏柱阵与单边墙大面积漏射场景）
 OccupancyGrid make_open_hall(double resolution = 0.05);
 
+// 场景七：万平米大型多区物流仓（100×100m = 10,000 m²，四象限非对称货架/隔间/柱阵/交叉主通道）
+OccupancyGrid make_large_warehouse(double resolution = 0.05);
+
 // 动态障碍：矩形（世界系）
 struct DynBox { double cx, cy, hw, hh; };
 
@@ -92,5 +95,9 @@ std::vector<Pose2> random_free_poses(
 // 默认 2 圈共 104m（416 步 @ 0.25m）
 std::vector<Pose2> make_warehouse_trajectory(
   int laps = 2, double step_m = 0.25);
+
+// 万平米仓库多回环轨迹（外圈 360m + 十字主通道 360m = 每圈 720m，全 90° 转向无掉头）
+std::vector<Pose2> make_large_warehouse_trajectory(
+  int laps = 1, double step_m = 0.50);
 
 }  // namespace sloc::sim
