@@ -82,6 +82,10 @@ struct LoopJob
   double min_visibility{0.65};
   double max_cov_eig{0.50};
   double info_scale{0.5};
+  int max_local_candidates_eval{6};
+  int max_loop_edges_per_job{2};
+  double pairwise_consistency_lin_m{0.35};
+  double pairwise_consistency_ang_rad{0.15};
 
   // 大漂移无先验 B&B 全局闭环兜底参数（仅在局部宽窗未命中时触发）
   bool allow_global_fallback{false};
@@ -108,6 +112,7 @@ struct LoopWorkerResult
   bool found{false};
   bool used_global_fallback{false};
   PoseEdge2D edge{};
+  std::vector<PoseEdge2D> extra_edges;
   double score{0.0};
   double visibility{0.0};
   double elapsed_ms{0.0};

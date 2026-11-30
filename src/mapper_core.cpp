@@ -34,6 +34,7 @@ MapperCore::MapperCore(const MapperConfig & cfg)
   loop_matcher_ = std::make_shared<ComposedMatcher>(
     std::make_shared<CorrelativeMatcher>(),
     loop_fine_matcher_);
+  spatial_cell_size_m_ = std::max(4.0, cfg_.loop_search_radius_m);
   P4_ = Eigen::Matrix4d::Zero();
   P4_(0, 0) = 1e-4;
   P4_(1, 1) = 1e-4;
@@ -72,6 +73,7 @@ void MapperCore::reset()
   global_loop_closures_ = 0;
   active_submaps_.clear();
   finished_submaps_.clear();
+  submap_spatial_hash_.clear();
   keyframes_.clear();
   graph_.clear();
 }
@@ -383,6 +385,7 @@ MapperUpdate MapperCore::processScanWithDelta(
       done.field = done.grid->freezeToMapField(cfg_.map_field_sigma);
     }
     finished_submaps_.push_back(std::move(done));
+    indexFinishedSubmap(finished_submaps_.size() - 1u);
     submap_just_frozen = true;
   }
 
@@ -409,6 +412,7 @@ MapperUpdate MapperCore::processScanWithDelta(
         current_pose_ = graph_.nodePose(kf_id);
         last_kf_pose_ = current_pose_;
         resetPoseCovarianceKeepBias();
+        rebuildSubmapSpatialHash();
       }
     }
   }
@@ -420,6 +424,41 @@ MapperUpdate MapperCore::processScanWithDelta(
   out.total_loop_closures = static_cast<int>(graph_.numLoopEdges());
   out.num_finished_submaps = static_cast<int>(finished_submaps_.size());
   return out;
+}
+
+std::int64_t MapperCore::spatialBucketKey(int bx, int by)
+{
+  return (static_cast<std::int64_t>(bx) << 32) ^
+         static_cast<std::int64_t>(static_cast<std::uint32_t>(by));
+}
+
+Vec2 MapperCore::submapWorldCenter(std::size_t sm_idx) const
+{
+  const auto & sm = finished_submaps_[sm_idx];
+  const Pose2 sm_anchor_opt = graph_.nodePose(sm.anchor_kf_id);
+  const Pose2 sm_to_world = sm_anchor_opt * sm.anchor_pose_at_creation.inverse();
+  const Vec2 sm_center_local = sm.grid->centerWorld();
+  const double c = std::cos(sm_to_world.theta);
+  const double s = std::sin(sm_to_world.theta);
+  return Vec2(
+    sm_to_world.x + c * sm_center_local.x() - s * sm_center_local.y(),
+    sm_to_world.y + s * sm_center_local.x() + c * sm_center_local.y());
+}
+
+void MapperCore::indexFinishedSubmap(std::size_t sm_idx)
+{
+  const Vec2 cw = submapWorldCenter(sm_idx);
+  const int bx = static_cast<int>(std::floor(cw.x() / spatial_cell_size_m_));
+  const int by = static_cast<int>(std::floor(cw.y() / spatial_cell_size_m_));
+  submap_spatial_hash_[spatialBucketKey(bx, by)].push_back(sm_idx);
+}
+
+void MapperCore::rebuildSubmapSpatialHash()
+{
+  submap_spatial_hash_.clear();
+  for (std::size_t i = 0; i < finished_submaps_.size(); ++i) {
+    indexFinishedSubmap(i);
+  }
 }
 
 bool MapperCore::buildLoopJob(
@@ -455,6 +494,8 @@ bool MapperCore::buildLoopJob(
   out.min_visibility = cfg_.loop_min_visibility;
   out.max_cov_eig = cfg_.loop_max_cov_eig;
   out.info_scale = cfg_.loop_info_scale;
+  out.max_local_candidates_eval = cfg_.loop_max_local_candidates;
+  out.max_loop_edges_per_job = cfg_.loop_max_edges_per_check;
 
   out.allow_global_fallback = allow_global_fallback && cfg_.enable_global_loop_fallback;
   out.global_beams_subsample = cfg_.global_loop_beams_subsample;
@@ -472,13 +513,41 @@ bool MapperCore::buildLoopJob(
   };
   std::vector<DistCand> scored;
 
-  if (cfg_.async_loop_closure) {
-    out.run_async_opt = true;
+  if (cfg_.async_loop_closure || cfg_.loop_max_edges_per_check > 1) {
+    out.run_async_opt = cfg_.async_loop_closure;
     out.graph_snapshot = graph_;
     out.graph_opt = cfg_.graph_opt;
   }
 
-  for (const auto & sm : finished_submaps_) {
+  // 通过 2D 空间哈希按检索半径 O(1) 收集候选子图索引（仅在全局无界兜底时全表扫描）
+  std::vector<std::size_t> candidate_indices;
+  const bool need_full_scan =
+    out.allow_global_fallback && cfg_.global_loop_search_radius_m <= 0.0;
+  if (need_full_scan) {
+    candidate_indices.resize(finished_submaps_.size());
+    for (std::size_t i = 0; i < finished_submaps_.size(); ++i) {
+      candidate_indices[i] = i;
+    }
+  } else {
+    const double query_r = out.allow_global_fallback ?
+      std::max(cfg_.loop_search_radius_m, cfg_.global_loop_search_radius_m) :
+      cfg_.loop_search_radius_m;
+    const int r_cells = std::max(1, static_cast<int>(std::ceil(query_r / spatial_cell_size_m_)));
+    const int cx = static_cast<int>(std::floor(cur_pose.x / spatial_cell_size_m_));
+    const int cy = static_cast<int>(std::floor(cur_pose.y / spatial_cell_size_m_));
+    for (int dy = -r_cells; dy <= r_cells; ++dy) {
+      for (int dx = -r_cells; dx <= r_cells; ++dx) {
+        const auto it = submap_spatial_hash_.find(spatialBucketKey(cx + dx, cy + dy));
+        if (it != submap_spatial_hash_.end()) {
+          candidate_indices.insert(
+            candidate_indices.end(), it->second.begin(), it->second.end());
+        }
+      }
+    }
+  }
+
+  for (std::size_t sm_idx : candidate_indices) {
+    const auto & sm = finished_submaps_[sm_idx];
     if (cur_sm_id - sm.id < cfg_.loop_min_submap_gap) {
       continue;
     }
@@ -487,14 +556,7 @@ bool MapperCore::buildLoopJob(
     }
 
     const Pose2 sm_anchor_opt = graph_.nodePose(sm.anchor_kf_id);
-    const Pose2 sm_to_world = sm_anchor_opt * sm.anchor_pose_at_creation.inverse();
-    const Vec2 sm_center_local = sm.grid->centerWorld();
-    const double c = std::cos(sm_to_world.theta);
-    const double s = std::sin(sm_to_world.theta);
-    const Vec2 sm_center_world(
-      sm_to_world.x + c * sm_center_local.x() - s * sm_center_local.y(),
-      sm_to_world.y + s * sm_center_local.x() + c * sm_center_local.y());
-
+    const Vec2 sm_center_world = submapWorldCenter(sm_idx);
     const double dist = (cur_pose.trans() - sm_center_world).norm();
     const bool local_ok = (dist <= cfg_.loop_search_radius_m);
     const bool global_ok =
@@ -591,6 +653,16 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
       if (r.used_global_fallback) {
         ++global_loop_closures_;
       }
+      for (const auto & ex : r.extra_edges) {
+        if (ex.from_id >= 0 && ex.to_id >= 0 &&
+          static_cast<std::size_t>(ex.from_id) < graph_.numNodes() &&
+          static_cast<std::size_t>(ex.to_id) < graph_.numNodes() &&
+          ex.from_id != ex.to_id)
+        {
+          graph_.addEdge(ex);
+          ++added;
+        }
+      }
       if (!r.optimized_poses.empty() && r.optimized_poses.size() <= graph_.numNodes()) {
         latest_poses = &r.optimized_poses;
       }
@@ -618,6 +690,7 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
       last_kf_pose_ = graph_.nodePose(keyframes_.back().id);
       resetPoseCovarianceKeepBias();
     }
+    rebuildSubmapSpatialHash();
   } else {
     (void)optimizeGraph();
   }
@@ -637,10 +710,21 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, bool allow_global_fallback)
     return 0;
   }
   graph_.addEdge(res.edge);
+  int added = 1;
+  for (const auto & ex : res.extra_edges) {
+    if (ex.from_id >= 0 && ex.to_id >= 0 &&
+      static_cast<std::size_t>(ex.from_id) < graph_.numNodes() &&
+      static_cast<std::size_t>(ex.to_id) < graph_.numNodes() &&
+      ex.from_id != ex.to_id)
+    {
+      graph_.addEdge(ex);
+      ++added;
+    }
+  }
   if (res.used_global_fallback) {
     ++global_loop_closures_;
   }
-  return 1;
+  return added;
 }
 
 PoseGraphStats MapperCore::optimizeGraph()
@@ -651,6 +735,7 @@ PoseGraphStats MapperCore::optimizeGraph()
     last_kf_pose_ = current_pose_;
     resetPoseCovarianceKeepBias();
   }
+  rebuildSubmapSpatialHash();
   return stats;
 }
 

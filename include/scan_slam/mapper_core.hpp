@@ -26,7 +26,9 @@
 //            scan_localizer 加载定位。
 // ============================================================================
 #include <cstddef>
+#include <cstdint>
 #include <deque>
+#include <unordered_map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -88,6 +90,8 @@ struct MapperConfig
   double loop_min_visibility{0.65};  // beam_physics 穿墙一致性门限
   double loop_max_cov_eig{0.50};     // 闭环平移最大协方差特征值门限（拦截长走廊退化假闭环）
   int loop_check_every_n_keyframes{3};
+  int loop_max_local_candidates{6};  // 每次闭环最多评估的局部候选子图数（取最优非共线约束）
+  int loop_max_edges_per_check{2};   // 单次闭环最多添加的成对一致约束边数
   double map_field_sigma{0.20};      // 冻结子图 MapField 似然场尺度 (m)
 
   // 大漂移无先验 B&B 全局闭环兜底参数（仅在局部宽窗未命中时按周期触发）
@@ -198,6 +202,10 @@ private:
   Scan preprocessScan(const Scan & raw_scan) const;
   bool shouldInsertKeyframe(const Pose2 & pose) const;
   int detectAndAddLoopClosures(int kf_id, bool allow_global_fallback);
+  void rebuildSubmapSpatialHash();
+  void indexFinishedSubmap(std::size_t sm_idx);
+  Vec2 submapWorldCenter(std::size_t sm_idx) const;
+  static std::int64_t spatialBucketKey(int bx, int by);
   static Eigen::Matrix3d covarianceToInfo(const Cov3 & cov, double scale);
 
   MapperConfig cfg_{};
@@ -221,6 +229,8 @@ private:
   std::size_t global_loop_closures_{0};
   std::deque<SubmapRecord> active_submaps_;
   std::vector<SubmapRecord> finished_submaps_;
+  double spatial_cell_size_m_{8.0};
+  std::unordered_map<std::int64_t, std::vector<std::size_t>> submap_spatial_hash_;
   std::vector<Keyframe> keyframes_;
   PoseGraph2D graph_;
 
