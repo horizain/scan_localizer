@@ -70,6 +70,9 @@ public:
   // 查询整数格占据概率（未观测返回 0.5）
   double probabilityAtCell(int ix, int iy) const;
 
+  // 直接读取原始 1B/格量化概率缓存（0..254；255 表示未观测），供子图级拼图高速查表
+  const std::vector<std::uint8_t> & quantizedProbData() const {return prob_u8_;}
+
   // 查询世界系坐标 (wx, wy) 处的双线性插值占据概率与可选解析梯度 ∂P/∂(wx, wy)
   double probabilityAtWorld(
     double wx, double wy, Eigen::Vector2d * grad = nullptr) const;

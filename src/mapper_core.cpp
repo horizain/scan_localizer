@@ -15,6 +15,7 @@
 #include "scan_slam/mapper_core.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <utility>
 
@@ -771,23 +772,183 @@ PoseGraphStats MapperCore::optimizeGraph()
   return stats;
 }
 
-OccupancyGrid MapperCore::buildGlobalMap() const
+OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const
 {
   const ScopedThreadName scoped_name("smap_mapbuild");
   if (keyframes_.empty()) {
     return OccupancyGrid{};
   }
-  SubmapGrid global_grid(-1, Pose2{}, cfg_.submap);
-  for (const auto & kf : keyframes_) {
-    global_grid.insertScan(graph_.nodePose(kf.id), kf.scan);
+  if (force_reproject) {
+    SubmapGrid global_grid(-1, Pose2{}, cfg_.submap);
+    for (const auto & kf : keyframes_) {
+      global_grid.insertScan(graph_.nodePose(kf.id), kf.scan);
+    }
+    return global_grid.toOccupancyGrid();
   }
-  return global_grid.toOccupancyGrid();
+
+  // 子图级逆向双线性/最近邻 Log-Odds 拼图：按优化后锚点位姿将全部子图无空洞合成至全局栅格
+  struct StitchedSubmap
+  {
+    const SubmapGrid * grid{nullptr};
+    Pose2 w2sm{};
+    double min_wx{0.0}, min_wy{0.0}, max_wx{0.0}, max_wy{0.0};
+  };
+  std::vector<StitchedSubmap> items;
+  items.reserve(finished_submaps_.size() + active_submaps_.size());
+
+  double g_min_x = std::numeric_limits<double>::infinity();
+  double g_min_y = std::numeric_limits<double>::infinity();
+  double g_max_x = -std::numeric_limits<double>::infinity();
+  double g_max_y = -std::numeric_limits<double>::infinity();
+
+  auto collect_sm = [&](const SubmapRecord & sm) {
+      if (!sm.grid || sm.grid->empty()) {
+        return;
+      }
+      const Pose2 anchor_now = graph_.nodePose(sm.anchor_kf_id);
+      const Pose2 sm_to_w = anchor_now * sm.anchor_pose_at_creation.inverse();
+      const Pose2 w_to_sm = sm_to_w.inverse();
+      const double sx0 = sm.grid->originX();
+      const double sy0 = sm.grid->originY();
+      const double sx1 = sx0 + static_cast<double>(sm.grid->width()) * sm.grid->resolution();
+      const double sy1 = sy0 + static_cast<double>(sm.grid->height()) * sm.grid->resolution();
+      const double c = std::cos(sm_to_w.theta);
+      const double sn = std::sin(sm_to_w.theta);
+
+      const double cx_arr[4] = {sx0, sx1, sx0, sx1};
+      const double cy_arr[4] = {sy0, sy0, sy1, sy1};
+      StitchedSubmap item;
+      item.grid = sm.grid.get();
+      item.w2sm = w_to_sm;
+      item.min_wx = std::numeric_limits<double>::infinity();
+      item.min_wy = std::numeric_limits<double>::infinity();
+      item.max_wx = -std::numeric_limits<double>::infinity();
+      item.max_wy = -std::numeric_limits<double>::infinity();
+      for (int k = 0; k < 4; ++k) {
+        const double wx = sm_to_w.x + c * cx_arr[k] - sn * cy_arr[k];
+        const double wy = sm_to_w.y + sn * cx_arr[k] + c * cy_arr[k];
+        item.min_wx = std::min(item.min_wx, wx);
+        item.min_wy = std::min(item.min_wy, wy);
+        item.max_wx = std::max(item.max_wx, wx);
+        item.max_wy = std::max(item.max_wy, wy);
+      }
+      g_min_x = std::min(g_min_x, item.min_wx);
+      g_min_y = std::min(g_min_y, item.min_wy);
+      g_max_x = std::max(g_max_x, item.max_wx);
+      g_max_y = std::max(g_max_y, item.max_wy);
+      items.push_back(item);
+    };
+
+  for (const auto & sm : finished_submaps_) {
+    collect_sm(sm);
+  }
+  for (const auto & sm : active_submaps_) {
+    collect_sm(sm);
+  }
+  if (items.empty()) {
+    return OccupancyGrid{};
+  }
+
+  const double res = std::max(1e-3, cfg_.submap.resolution);
+  const double inv_res = 1.0 / res;
+  const int min_ix = static_cast<int>(std::floor(g_min_x * inv_res));
+  const int min_iy = static_cast<int>(std::floor(g_min_y * inv_res));
+  const int max_ix = static_cast<int>(std::ceil(g_max_x * inv_res));
+  const int max_iy = static_cast<int>(std::ceil(g_max_y * inv_res));
+  const int W = std::max(1, max_ix - min_ix + 1);
+  const int H = std::max(1, max_iy - min_iy + 1);
+  const double ox = static_cast<double>(min_ix) * res;
+  const double oy = static_cast<double>(min_iy) * res;
+
+  // 预计算 uint8 [0..254] -> Log-Odds 查表
+  std::array<float, 256> u8_to_lo{};
+  for (int v = 0; v <= 254; ++v) {
+    const double p = std::clamp(static_cast<double>(v) / 254.0, 1e-4, 1.0 - 1e-4);
+    u8_to_lo[static_cast<std::size_t>(v)] = static_cast<float>(std::log(p / (1.0 - p)));
+  }
+  u8_to_lo[255] = 0.0f;
+
+  const std::size_t n_cells = static_cast<std::size_t>(W) * static_cast<std::size_t>(H);
+  std::vector<float> sum_lo(n_cells, 0.0f);
+  std::vector<std::uint16_t> hit_cnt(n_cells, 0u);
+
+  for (const auto & it : items) {
+    const SubmapGrid & sg = *it.grid;
+    const int sw = sg.width();
+    const int sh = sg.height();
+    const double s_ox = sg.originX();
+    const double s_oy = sg.originY();
+    const double s_inv_res = 1.0 / sg.resolution();
+    const auto & p8 = sg.quantizedProbData();
+
+    const int gx0 = std::max(0, static_cast<int>(std::floor((it.min_wx - ox) * inv_res)));
+    const int gy0 = std::max(0, static_cast<int>(std::floor((it.min_wy - oy) * inv_res)));
+    const int gx1 = std::min(W - 1, static_cast<int>(std::ceil((it.max_wx - ox) * inv_res)));
+    const int gy1 = std::min(H - 1, static_cast<int>(std::ceil((it.max_wy - oy) * inv_res)));
+
+    const double c = std::cos(it.w2sm.theta);
+    const double sn = std::sin(it.w2sm.theta);
+    const double step_sx = c * res * s_inv_res;
+    const double step_sy = sn * res * s_inv_res;
+
+    for (int gy = gy0; gy <= gy1; ++gy) {
+      const double wy = oy + (static_cast<double>(gy) + 0.5) * res;
+      const double wx0 = ox + (static_cast<double>(gx0) + 0.5) * res;
+      double sx_f = (it.w2sm.x + c * wx0 - sn * wy - s_ox) * s_inv_res;
+      double sy_f = (it.w2sm.y + sn * wx0 + c * wy - s_oy) * s_inv_res;
+      const std::size_t dst_row = static_cast<std::size_t>(gy) * static_cast<std::size_t>(W);
+      for (int gx = gx0; gx <= gx1; ++gx) {
+        const int sx = static_cast<int>(std::floor(sx_f));
+        const int sy = static_cast<int>(std::floor(sy_f));
+        if (static_cast<unsigned>(sx) < static_cast<unsigned>(sw) &&
+          static_cast<unsigned>(sy) < static_cast<unsigned>(sh))
+        {
+          const std::uint8_t v =
+            p8[static_cast<std::size_t>(sy) * static_cast<std::size_t>(sw) + sx];
+          if (v != 255u) {
+            const std::size_t dst_idx = dst_row + static_cast<std::size_t>(gx);
+            sum_lo[dst_idx] += u8_to_lo[v];
+            ++hit_cnt[dst_idx];
+          }
+        }
+        sx_f += step_sx;
+        sy_f += step_sy;
+      }
+    }
+  }
+
+  OccupancyGrid grid;
+  grid.width = W;
+  grid.height = H;
+  grid.resolution = res;
+  grid.origin_x = ox;
+  grid.origin_y = oy;
+  grid.cells.assign(n_cells, static_cast<std::int8_t>(-1));
+
+  auto to_lo = [](double pr) {
+      const double c = std::clamp(pr, 1e-4, 1.0 - 1e-4);
+      return static_cast<float>(std::log(c / (1.0 - c)));
+    };
+  const float lo_occ = to_lo(cfg_.submap.occ_thresh);
+  const float lo_free = to_lo(cfg_.submap.free_thresh);
+  for (std::size_t i = 0; i < n_cells; ++i) {
+    if (hit_cnt[i] == 0u) {
+      continue;
+    }
+    const float avg_lo = sum_lo[i] / static_cast<float>(hit_cnt[i]);
+    if (avg_lo >= lo_occ) {
+      grid.cells[i] = 100;
+    } else if (avg_lo <= lo_free) {
+      grid.cells[i] = 0;
+    }
+  }
+  return grid;
 }
 
 bool MapperCore::saveMapYaml(const std::string & base_path, std::string & err)
 {
   optimizeGraph();
-  const OccupancyGrid grid = buildGlobalMap();
+  const OccupancyGrid grid = buildGlobalMap(cfg_.final_map_reproject);
   if (grid.width <= 0 || grid.height <= 0) {
     err = "MapperCore::saveMapYaml: empty global map";
     return false;
