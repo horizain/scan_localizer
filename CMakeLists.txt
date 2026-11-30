@@ -167,6 +167,29 @@ if(SLOC_BUILD_ROS)
     EXECUTABLE scan_localizer_node
   )
 
+  add_library(mapper_node_component SHARED
+    src/mapper_node.cpp
+  )
+  ament_target_dependencies(mapper_node_component PUBLIC
+    rclcpp
+    rclcpp_lifecycle
+    rclcpp_components
+    sensor_msgs
+    nav_msgs
+    geometry_msgs
+    diagnostic_msgs
+    lifecycle_msgs
+    std_msgs
+    std_srvs
+    tf2_ros
+  )
+  target_link_libraries(mapper_node_component PUBLIC scan_localizer_core)
+  target_compile_options(mapper_node_component PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
+  rclcpp_components_register_node(mapper_node_component
+    PLUGIN "sloc::MapperNode"
+    EXECUTABLE scan_mapper_node
+  )
+
   add_executable(scan_localizer_sim src/localizer_sim.cpp)
   ament_target_dependencies(scan_localizer_sim PUBLIC
     rclcpp
@@ -187,7 +210,7 @@ if(SLOC_BUILD_ROS)
     LIBRARY DESTINATION lib
     RUNTIME DESTINATION bin
   )
-  install(TARGETS localizer_node_component
+  install(TARGETS localizer_node_component mapper_node_component
     ARCHIVE DESTINATION lib
     LIBRARY DESTINATION lib
     RUNTIME DESTINATION bin
@@ -321,6 +344,8 @@ if(BUILD_TESTING)
   if(SLOC_BUILD_ROS)
     sloc_add_gtest(test_localizer_node test/test_localizer_node.cpp
       localizer_node_component scan_localizer_sim_lib)
+    sloc_add_gtest(test_mapper_node test/test_mapper_node.cpp
+      mapper_node_component scan_localizer_sim_lib)
   endif()
 endif()
 
