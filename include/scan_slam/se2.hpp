@@ -132,6 +132,32 @@ inline Vec2 deskew_point(
   };
 }
 
+// 将源扫描的点与射线原点一并按 SE(2) 相对位姿 delta 变换至目标参考时刻坐标系
+inline Scan transform_scan_with_origins(const Pose2 & delta, const Scan & src)
+{
+  Scan out;
+  out.points.reserve(src.points.size());
+  const bool has_origins = (src.origins.size() == src.points.size());
+  if (has_origins) {
+    out.origins.reserve(src.origins.size());
+  }
+  const double c = std::cos(delta.theta);
+  const double s = std::sin(delta.theta);
+  for (std::size_t i = 0; i < src.points.size(); ++i) {
+    const Vec2 & p = src.points[i];
+    out.points.emplace_back(
+      delta.x + c * p.x() - s * p.y(),
+      delta.y + s * p.x() + c * p.y());
+    if (has_origins) {
+      const Vec2 & o = src.origins[i];
+      out.origins.emplace_back(
+        delta.x + c * o.x() - s * o.y(),
+        delta.y + s * o.x() + c * o.y());
+    }
+  }
+  return out;
+}
+
 // 整帧扫描去畸变（rel_times_s 与 raw.points 等长；若为空或尺寸不匹配则原样返回）
 inline Scan deskew_scan(
   const Scan & raw, const std::vector<double> & rel_times_s,

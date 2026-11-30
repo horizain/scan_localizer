@@ -124,6 +124,27 @@ struct Keyframe
   Scan scan;
 };
 
+struct GlobalMapSubmapSlice
+{
+  std::shared_ptr<const SubmapGrid> immutable_grid;
+  std::vector<std::uint8_t> copied_prob_u8;
+  int width{0};
+  int height{0};
+  double origin_x{0.0};
+  double origin_y{0.0};
+  double resolution{0.05};
+  Pose2 sm_to_world{};
+};
+
+struct GlobalMapSnapshot
+{
+  std::uint64_t version{0};
+  double resolution{0.05};
+  double occ_thresh{0.65};
+  double free_thresh{0.25};
+  std::vector<GlobalMapSubmapSlice> slices;
+};
+
 struct MapperUpdate
 {
   Pose2 pose{};
@@ -178,6 +199,14 @@ public:
 
   // 合成全局 OccupancyGrid（默认子图级逆向 Log-Odds 拼图；force_reproject=true 时全关键帧重投影）
   OccupancyGrid buildGlobalMap(bool force_reproject = false) const;
+
+  // 锁内轻量抓取全局地图不可变快照（冻结子图零拷贝共享，活跃子图按值拷贝），供锁外无阻塞出图
+  GlobalMapSnapshot captureGlobalMapSnapshot() const;
+
+  // 纯只读、锁外从快照合成全局 OccupancyGrid
+  static OccupancyGrid buildGlobalMapFromSnapshot(const GlobalMapSnapshot & snap);
+
+  std::uint64_t mapVersion() const {return map_version_;}
 
   // 执行最终优化并将全局地图保存为 nav2/scan_slam 兼容的 YAML + PGM
   bool saveMapYaml(const std::string & base_path, std::string & err);
@@ -242,6 +271,7 @@ private:
   int next_submap_id_{0};
   int loop_check_counter_{0};
   std::size_t global_loop_closures_{0};
+  std::uint64_t map_version_{0};
   std::deque<SubmapRecord> active_submaps_;
   std::vector<SubmapRecord> finished_submaps_;
   std::deque<int> field_lru_order_;

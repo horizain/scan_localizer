@@ -339,3 +339,76 @@ TEST(MapperPipelineTest, SaveMapPreservesRelativePoseAfterLastKeyframe)
   std::filesystem::remove(out_base + ".yaml", ec);
   std::filesystem::remove(out_base + ".pgm", ec);
 }
+
+
+TEST(MapperPipelineTest, ConcurrentMapBuildSnapshotAndTfDeskewConsistency)
+{
+  const auto gt_map = sim::make_warehouse(0.05);
+  const auto traj = sim::make_warehouse_trajectory(/*laps=*/1, /*step_m=*/0.35);
+  ASSERT_GT(traj.size(), 40u);
+
+  std::mt19937 rng(777);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.005;
+
+  MapperPipelineConfig pcfg;
+  pcfg.core.submap_num_scans = 18;
+  pcfg.core.async_loop_closure = true;
+
+  MapperPipeline pipe_buf(pcfg);
+  MapperPipeline pipe_tf(pcfg);
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> map_builds{0};
+  std::thread map_pub_thr([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        const auto g = pipe_buf.build_global_map();
+        if (g.width > 0) {
+          map_builds.fetch_add(1, std::memory_order_relaxed);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    });
+
+  Pose2 odom{0.0, 0.0, 0.0};
+  const std::size_t n_frames = std::min<std::size_t>(traj.size(), 45);
+  for (std::size_t i = 0; i < n_frames; ++i) {
+    const double t = static_cast<double>(i) * 0.1;
+    if (i > 0) {
+      odom = odom * (traj[i - 1].inverse() * traj[i]);
+    }
+    Scan scan = sim::make_scan(gt_map, traj[i], scfg, rng);
+    scan.origins.assign(scan.points.size(), sloc::Vec2(0.20, 0.05));
+    std::vector<double> rel_times(scan.points.size());
+    for (std::size_t k = 0; k < rel_times.size(); ++k) {
+      rel_times[k] = static_cast<double>(k) * (0.08 / static_cast<double>(rel_times.size()));
+    }
+
+    pipe_buf.push_odom(t, odom);
+    (void)pipe_buf.process_scan(t, scan, rel_times);
+    (void)pipe_tf.process_scan_with_odom(t, scan, true, odom, rel_times);
+  }
+
+  stop.store(true, std::memory_order_release);
+  map_pub_thr.join();
+
+  ASSERT_TRUE(pipe_buf.wait_async_idle(5000));
+  ASSERT_TRUE(pipe_tf.wait_async_idle(5000));
+  EXPECT_GT(map_builds.load(), 0);
+
+  // 版本未变化时重复 build_global_map 命中缓存且结果一致
+  const auto g1 = pipe_buf.build_global_map();
+  const auto g2 = pipe_buf.build_global_map();
+  ASSERT_GT(g1.width, 0);
+  EXPECT_EQ(g1.width, g2.width);
+  EXPECT_EQ(g1.height, g2.height);
+  EXPECT_EQ(g1.cells, g2.cells);
+
+  // TF 路径与 Odom 缓冲路径统一去畸变与射线原点后最终位姿一致
+  const Pose2 p_buf = pipe_buf.pose();
+  const Pose2 p_tf = pipe_tf.pose();
+  EXPECT_LT(std::hypot(p_buf.x - p_tf.x, p_buf.y - p_tf.y), 0.10);
+  EXPECT_LT(std::abs(sloc::wrap_angle(p_buf.theta - p_tf.theta)), 0.08);
+}
