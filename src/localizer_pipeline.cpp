@@ -529,7 +529,7 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
     }
     if (out.state == LocState::TRACKING && out.accepted) {
       retry_gate_.reset();
-  global_timeout_streak_ = 0;
+      global_timeout_streak_ = 0;
     }
     calib_monitor_.update(
       out.pose, odom_at_scan,
