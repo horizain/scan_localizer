@@ -251,6 +251,8 @@ private:
   int global_fail_streak_{0};
   bool first_fix_{false};
   bool manual_global_{false};
+  bool has_mahal_soft_cand_{false};
+  Pose2 mahal_soft_cand_pose_{};
 
   std::vector<Hypothesis> hypotheses_;
   std::deque<bool> anomaly_window_;

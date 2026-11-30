@@ -37,6 +37,36 @@ using detail::is_finite_pose;
 using detail::is_valid_spd_cov3;
 using detail::ScanObservation;
 
+Pose2 propagate_pose_se2(const Pose2 & p, const Pose2 & delta)
+{
+  const double c = std::cos(p.theta);
+  const double s = std::sin(p.theta);
+  return Pose2(
+    p.x + c * delta.x - s * delta.y,
+    p.y + s * delta.x + c * delta.y,
+    wrap_angle(p.theta + delta.theta));
+}
+
+bool eval_mahal_ldlt(
+  const Cov3 & S_raw, const Eigen::Vector3d & innov,
+  Cov3 & S_out, Eigen::LDLT<Cov3> & ldlt, double & mahal_out)
+{
+  S_out = 0.5 * (S_raw + S_raw.transpose()) + Cov3::Identity() * 1e-9;
+  ldlt.compute(S_out);
+  if (ldlt.info() != Eigen::Success || !ldlt.isPositive()) {
+    return false;
+  }
+  const Eigen::Vector3d S_inv_innov = ldlt.solve(innov);
+  if (ldlt.info() != Eigen::Success || !S_inv_innov.allFinite()) {
+    return false;
+  }
+  const double mahal = innov.dot(S_inv_innov);
+  if (!std::isfinite(mahal) || mahal < 0.0) {
+    return false;
+  }
+  mahal_out = mahal;
+  return true;
+}
 
 }  // namespace
 
@@ -51,6 +81,7 @@ LocalizerCore::LocalizerCore(CoreConfig cfg)
 void LocalizerCore::set_map(std::shared_ptr<const MapField> f)
 {
   field_ = std::move(f);
+  has_mahal_soft_cand_ = false;
   clear_hypotheses();
   anomaly_window_.clear();
 }
@@ -87,6 +118,7 @@ void LocalizerCore::set_initial_pose(const Pose2 & p, const Cov3 & cov)
   manual_global_ = false;
   reject_streak_ = 0;
   stable_tracking_streak_ = 0;
+  has_mahal_soft_cand_ = false;
   gyro_bias_ = 0.0;
   P4_ = Cov4::Zero();
   if (is_valid_spd_cov3(cov)) {
@@ -126,6 +158,7 @@ bool LocalizerCore::request_global(bool manual)
   reject_streak_ = 0;
   global_fail_streak_ = 0;
   stable_tracking_streak_ = 0;
+  has_mahal_soft_cand_ = false;
   anomaly_window_.clear();
   return true;
 }
@@ -583,6 +616,9 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   if (!hypotheses_.empty() && first_fix_ && !odom_jump_fallback) {
     propagate_hypotheses(delta);
   }
+  if (has_mahal_soft_cand_ && first_fix_ && !odom_jump_fallback) {
+    mahal_soft_cand_pose_ = propagate_pose_se2(mahal_soft_cand_pose_, delta);
+  }
   const bool mr_finite = is_mr_finite(mr);
   // 正交观测评估：几何贴合、前景动态遮挡、硬穿墙矛盾、前沿覆盖度完全解耦
   if (mr_finite && !obs_evaluated) {
@@ -638,54 +674,37 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
       mr.pose.x - pred.x,
       mr.pose.y - pred.y,
       wrap_angle(mr.pose.theta - pred.theta));
-    const Cov3 S_raw = P4_pred.topLeftCorner<3, 3>() + R;
-    S = 0.5 * (S_raw + S_raw.transpose()) + Cov3::Identity() * 1e-9;
-    ldlt.compute(S);
-    if (ldlt.info() == Eigen::Success && ldlt.isPositive()) {
-      const Eigen::Vector3d S_inv_innov = ldlt.solve(innov);
-      if (ldlt.info() == Eigen::Success && S_inv_innov.allFinite()) {
-        const double mahal = innov.dot(S_inv_innov);
-        if (std::isfinite(mahal) && mahal >= 0.0) {
-          mahal_val = mahal;
-          gate_mahal = mahal < cfg_.mahal_gate;
-        }
-      }
+    if (eval_mahal_ldlt(P4_pred.topLeftCorner<3, 3>() + R, innov, S, ldlt, mahal_val)) {
+      gate_mahal = mahal_val < cfg_.mahal_gate;
     }
   }
 
   // 高几何置信度且非退化下的 kMahal 软门控：
   // 仅当其余四门全通过、几何贴合极佳且匹配非退化（排除对称走廊沿墙滑移），
-  // 在连续 >=1 帧确认同一局部吸引盆后软膨胀 P4_pred 放行，根治静止/高漂移误拒锁死
+  // 且连续两帧确认落入同一里程计外推局部吸引盆后，才软膨胀 P4_pred 放行，根治静止/高漂移误拒锁死
   const bool high_geom_conf = mr_finite && gate_wall && gate_inlier && gate_score &&
     gate_cov &&
     (track_score >= cfg_.mahal_soft_min_score) &&
     (track_inlier >= cfg_.mahal_soft_min_inlier) &&
     (obs.wall_visibility >= 0.99) &&
     (cov_cond <= cfg_.mahal_soft_max_cond);
-  const double max_local_xy = high_geom_conf ?
-    std::max(0.50, 3.0 * active_opt.window_lin) :
-    std::max(0.20, 1.5 * active_opt.window_lin);
-  const double max_local_th = high_geom_conf ?
-    std::max(0.35, 3.0 * active_opt.window_ang) :
-    std::max(0.15, 1.5 * active_opt.window_ang);
+  const double max_local_xy = std::min(0.75, std::max(0.50, 2.0 * active_opt.window_lin));
+  const double max_local_th = std::min(0.60, std::max(0.35, 2.0 * active_opt.window_ang));
+  constexpr double kSameBasinMaxXy = 0.15;
+  constexpr double kSameBasinMaxTh = 0.12;
+  const bool same_soft_basin = mr_finite && has_mahal_soft_cand_ &&
+    std::hypot(
+    mr.pose.x - mahal_soft_cand_pose_.x,
+    mr.pose.y - mahal_soft_cand_pose_.y) <= kSameBasinMaxXy &&
+    std::abs(wrap_angle(mr.pose.theta - mahal_soft_cand_pose_.theta)) <= kSameBasinMaxTh;
 
-  if (high_geom_conf && !gate_mahal && reject_streak_ >= 1) {
+  if (high_geom_conf && !gate_mahal && reject_streak_ >= 1 && same_soft_basin) {
     const double innov_xy = std::hypot(innov(0), innov(1));
     if (innov_xy <= max_local_xy && std::abs(innov(2)) <= max_local_th) {
       P4_pred.topLeftCorner<3, 3>() += innov * innov.transpose();
       P4_pred = 0.5 * (P4_pred + P4_pred.transpose());
-      const Cov3 S_soft = P4_pred.topLeftCorner<3, 3>() + R;
-      S = 0.5 * (S_soft + S_soft.transpose()) + Cov3::Identity() * 1e-9;
-      ldlt.compute(S);
-      if (ldlt.info() == Eigen::Success && ldlt.isPositive()) {
-        const Eigen::Vector3d S_inv_innov = ldlt.solve(innov);
-        if (ldlt.info() == Eigen::Success && S_inv_innov.allFinite()) {
-          const double mahal_soft = innov.dot(S_inv_innov);
-          if (std::isfinite(mahal_soft) && mahal_soft >= 0.0) {
-            mahal_val = mahal_soft;
-            gate_mahal = mahal_soft < cfg_.mahal_gate;
-          }
-        }
+      if (eval_mahal_ldlt(P4_pred.topLeftCorner<3, 3>() + R, innov, S, ldlt, mahal_val)) {
+        gate_mahal = mahal_val < cfg_.mahal_gate;
       }
     }
   }
@@ -771,6 +790,7 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
 
       reject_streak_ = 0;
       global_fail_streak_ = 0;
+      has_mahal_soft_cand_ = false;
       ++stable_tracking_streak_;
       if (state_ != LocState::DEGRADED ||
         stable_tracking_streak_ >= std::max(1, cfg_.recover_confirm_frames))
@@ -796,15 +816,16 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   last_pose_ = pred;
   P4_ = P4_pred;
   clamp_cov_upper_spd(P4_, cfg_);
-  // 局部吸引盆秩 1 经验贝叶斯松弛：仅当高分匹配落在本地跟踪窗邻域内却因短时滞后触发马氏拒绝时，
-  // 严格沿当前新息方向叠加有界秩 1 协方差；远距离对称假峰绝不触发任何协方差膨胀（替代旧 P*=2.5）
-  if (mr_finite && gate_wall && gate_inlier && gate_score && gate_cov && !gate_mahal) {
-    const double innov_xy = std::hypot(innov(0), innov(1));
-    if (innov_xy <= max_local_xy && std::abs(innov(2)) <= max_local_th) {
-      P4_.topLeftCorner<3, 3>() += 0.6 * (innov * innov.transpose());
-      P4_.topLeftCorner<3, 3>() =
-        0.5 * (P4_.topLeftCorner<3, 3>() + P4_.topLeftCorner<3, 3>().transpose());
-    }
+  // 仅记录高几何置信度且非退化的局部吸引盆候选，供下一帧同盆地确认后软放行；
+  // 绝不对低置信度/遮挡/退化 kMahal 拒帧执行无界秩 1 协方差膨胀，避免 P4_ 被错峰毒化导致单帧误跳
+  if (high_geom_conf && !gate_mahal &&
+    std::hypot(innov(0), innov(1)) <= max_local_xy &&
+    std::abs(innov(2)) <= max_local_th)
+  {
+    has_mahal_soft_cand_ = true;
+    mahal_soft_cand_pose_ = mr.pose;
+  } else {
+    has_mahal_soft_cand_ = false;
   }
   stable_tracking_streak_ = 0;
   ++reject_streak_;
@@ -818,6 +839,7 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
     state_ = LocState::LOST;
     manual_global_ = false;
     reject_streak_ = 0;
+    has_mahal_soft_cand_ = false;
   }
 
   // DEGRADED 阶段若存在候选假设，尝试多帧验证晋升
@@ -825,6 +847,7 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
     !hypotheses_.empty())
   {
     if (try_promote_hypotheses(*active_scan, delta, out)) {
+      has_mahal_soft_cand_ = false;
       first_fix_ = true;
       return out;
     }
@@ -838,6 +861,7 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
     manual_global_ = false;
     reject_streak_ = 0;
     global_fail_streak_ = 0;
+    has_mahal_soft_cand_ = false;
     anomaly_window_.clear();
   }
 
