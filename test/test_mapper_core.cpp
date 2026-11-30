@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <random>
 #include <string>
@@ -359,4 +360,78 @@ TEST(MapperCoreTest, SpatialHashAndMultiCandidatePairwiseLoopSelection)
     FieldGnMatcher());
   EXPECT_TRUE(res.found);
   EXPECT_LE(res.extra_edges.size(), 1u);
+}
+
+TEST(MapperCoreTest, SaveAndLoadSessionRoundtripAndMultiSessionResume)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  const auto traj = sim::make_warehouse_trajectory(/*laps=*/2, /*step_m=*/0.30);
+  ASSERT_GE(traj.size(), 90u);
+  std::mt19937 rng(123);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.01;
+
+  MapperConfig cfg;
+  cfg.submap_num_scans = 30;
+  cfg.enable_loop_closure = true;
+  cfg.final_map_reproject = false;
+
+  // 第一阶段建图：运行前半段轨迹
+  MapperCore session1(cfg);
+  const std::size_t split = traj.size() / 2u;
+  Pose2 odom1{0.0, 0.0, 0.0};
+  for (std::size_t i = 0; i < split; ++i) {
+    if (i > 0) {
+      odom1 = odom1 * (traj[i - 1].inverse() * traj[i]);
+    }
+    (void)session1.processScan(
+      static_cast<double>(i) * 0.1, sim::make_scan(wh, traj[i], scfg, rng), odom1);
+  }
+  ASSERT_GE(session1.numFinishedSubmaps(), 2u);
+  const Pose2 end_pose1 = session1.currentPose();
+  const std::size_t submaps_before = session1.numFinishedSubmaps();
+  const std::size_t kf_before = session1.numKeyframes();
+
+  const std::string ssmap_path = "/tmp/test_scan_slam_session.ssmap";
+  std::string err;
+  ASSERT_TRUE(session1.saveSession(ssmap_path, err)) << err;
+
+  // 第二阶段加载并验证无需扫描即可直接导出一致全局地图
+  MapperCore session2(cfg);
+  ASSERT_TRUE(session2.loadSession(ssmap_path, err, end_pose1, true)) << err;
+  EXPECT_GE(session2.numFinishedSubmaps(), submaps_before + 1u);
+  EXPECT_EQ(session2.poseGraph().numNodes(), kf_before);
+  EXPECT_NEAR(session2.currentPose().x, end_pose1.x, 1e-6);
+  EXPECT_NEAR(session2.currentPose().y, end_pose1.y, 1e-6);
+
+  const OccupancyGrid loaded_map = session2.buildGlobalMap();
+  EXPECT_GT(loaded_map.width, 0);
+  EXPECT_GT(loaded_map.height, 0);
+
+  // 继续执行后半段轨迹（多会话续建），验证新扫描接入并触发跨会话闭环
+  Pose2 odom2{0.0, 0.0, 0.0};
+  for (std::size_t i = split; i < traj.size(); ++i) {
+    if (i > split) {
+      odom2 = odom2 * (traj[i - 1].inverse() * traj[i]);
+    }
+    (void)session2.processScan(
+      static_cast<double>(i) * 0.1, sim::make_scan(wh, traj[i], scfg, rng), odom2);
+  }
+  EXPECT_GT(session2.numKeyframes(), 0u);
+  EXPECT_GT(session2.poseGraph().numNodes(), kf_before);
+  EXPECT_GE(session2.numLoopClosures(), 1u);
+
+  // 验证损坏文件被 FNV-1a 校验和拒绝
+  std::FILE * f = std::fopen(ssmap_path.c_str(), "r+b");
+  ASSERT_NE(f, nullptr);
+  ASSERT_EQ(std::fseek(f, 20, SEEK_SET), 0);
+  const unsigned char bad_byte = 0xFFu;
+  ASSERT_EQ(std::fwrite(&bad_byte, 1, 1, f), 1u);
+  std::fclose(f);
+
+  MapperCore session_bad(cfg);
+  EXPECT_FALSE(session_bad.loadSession(ssmap_path, err));
+  std::remove(ssmap_path.c_str());
 }

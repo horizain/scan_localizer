@@ -213,6 +213,48 @@ bool MapperPipeline::finalize_and_save_map(
   return ok;
 }
 
+bool MapperPipeline::save_session(
+  const std::string & ssmap_path, std::string & err, int wait_timeout_ms)
+{
+  (void)loop_worker_.wait_idle(wait_timeout_ms);
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  (void)drain_and_apply_async_loops_locked();
+  if (core_.numLoopClosures() > 0u) {
+    (void)core_.optimizeGraph();
+    if (has_last_scan_odom_) {
+      map_to_odom_ = core_.currentPose() * last_scan_odom_.inverse();
+    }
+  }
+  return core_.saveSession(ssmap_path, err);
+}
+
+bool MapperPipeline::load_session(
+  const std::string & ssmap_path,
+  std::string & err,
+  const Pose2 & resume_pose_hint,
+  bool has_resume_hint)
+{
+  loop_worker_.invalidate();
+  std::lock_guard<std::mutex> state_lk(state_mtx_);
+  std::lock_guard<std::mutex> sensor_lk(sensor_mtx_);
+  odom_sync_.clear();
+  has_last_imu_ = false;
+  last_imu_stamp_s_ = 0.0;
+  last_imu_wz_ = 0.0;
+  pending_imu_dyaw_ = 0.0;
+  pending_imu_dt_ = 0.0;
+  has_last_scan_odom_ = false;
+  last_scan_odom_ = Pose2{};
+  last_match_cpu_ms_ = 0.0;
+  last_mapbuild_cpu_us_.store(0u, std::memory_order_release);
+  if (!core_.loadSession(ssmap_path, err, resume_pose_hint, has_resume_hint)) {
+    map_to_odom_ = Pose2{};
+    return false;
+  }
+  map_to_odom_ = core_.currentPose();
+  return true;
+}
+
 void MapperPipeline::reset()
 {
   loop_worker_.invalidate();

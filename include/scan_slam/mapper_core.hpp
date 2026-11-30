@@ -182,6 +182,16 @@ public:
   // 执行最终优化并将全局地图保存为 nav2/scan_slam 兼容的 YAML + PGM
   bool saveMapYaml(const std::string & base_path, std::string & err);
 
+  // 将位姿图与全部 1B/格压缩子图保存为二进制 .ssmap（支持断电续建与多会话增量更新）
+  bool saveSession(const std::string & ssmap_path, std::string & err);
+
+  // 加载 .ssmap 二进制会话文件，恢复位姿图与历史子图并准备新会话续建
+  bool loadSession(
+    const std::string & ssmap_path,
+    std::string & err,
+    const Pose2 & resume_pose_hint = Pose2{},
+    bool has_resume_hint = false);
+
   const Pose2 & currentPose() const {return current_pose_;}
   double gyroBias() const {return gyro_bias_;}
   std::size_t numKeyframes() const {return keyframes_.size();}
@@ -217,6 +227,7 @@ private:
   Pose2 last_kf_pose_{};
   Pose2 last_odom_pose_{};
   bool initialized_{false};
+  bool resuming_session_{false};
   bool has_last_odom_{false};
 
   void resetPoseCovarianceKeepBias();

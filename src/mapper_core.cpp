@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
+#include <fstream>
 #include <utility>
 
 #include "scan_slam/thread_utils.hpp"
@@ -59,6 +61,7 @@ void MapperCore::reset()
   last_kf_pose_ = Pose2{};
   last_odom_pose_ = Pose2{};
   initialized_ = false;
+  resuming_session_ = false;
   has_last_odom_ = false;
   imu_dyaw_ = 0.0;
   imu_dt_accum_ = 0.0;
@@ -165,6 +168,37 @@ MapperUpdate MapperCore::processScanWithDelta(
   const Scan scan = preprocessScan(raw_scan);
   if (scan.points.empty()) {
     out.pose = current_pose_;
+    out.gyro_bias = gyro_bias_;
+    out.total_loop_closures = static_cast<int>(graph_.numLoopEdges());
+    out.num_finished_submaps = static_cast<int>(finished_submaps_.size());
+    return out;
+  }
+
+  // 多会话续建首帧：在历史图上派生新的活跃子图与关键帧，不清空已有历史子图与位姿图
+  if (resuming_session_) {
+    imu_dyaw_ = 0.0;
+    imu_dt_accum_ = 0.0;
+    has_imu_delta_ = false;
+    resuming_session_ = false;
+    initialized_ = true;
+
+    const int kf_id = graph_.addNode(current_pose_, /*fixed=*/false);
+    SubmapRecord sm;
+    sm.id = next_submap_id_++;
+    sm.anchor_kf_id = kf_id;
+    sm.anchor_pose_at_creation = current_pose_;
+    sm.grid = std::make_shared<SubmapGrid>(sm.id, current_pose_, cfg_.submap);
+    sm.grid->insertScan(current_pose_, scan);
+    active_submaps_.push_back(std::move(sm));
+
+    keyframes_.push_back({kf_id, stamp_s, active_submaps_.front().id, scan});
+    last_kf_pose_ = current_pose_;
+    resetPoseCovarianceKeepBias();
+
+    out.pose = current_pose_;
+    out.keyframe_inserted = true;
+    out.keyframe_id = kf_id;
+    out.match_score = 1.0;
     out.gyro_bias = gyro_bias_;
     out.total_loop_closures = static_cast<int>(graph_.numLoopEdges());
     out.num_finished_submaps = static_cast<int>(finished_submaps_.size());
@@ -775,7 +809,7 @@ PoseGraphStats MapperCore::optimizeGraph()
 OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const
 {
   const ScopedThreadName scoped_name("smap_mapbuild");
-  if (keyframes_.empty()) {
+  if (keyframes_.empty() && finished_submaps_.empty()) {
     return OccupancyGrid{};
   }
   if (force_reproject) {
@@ -954,6 +988,308 @@ bool MapperCore::saveMapYaml(const std::string & base_path, std::string & err)
     return false;
   }
   return save_map_yaml(grid, base_path, err);
+}
+
+namespace
+{
+
+constexpr char kSsmapMagic[8] = {'S', 'S', 'M', 'A', 'P', '0', '0', '1'};
+constexpr std::uint32_t kSsmapVersion = 1u;
+
+std::uint32_t fnv1a_update(std::uint32_t hash, const void * data, std::size_t n)
+{
+  const auto * bytes = static_cast<const std::uint8_t *>(data);
+  for (std::size_t i = 0; i < n; ++i) {
+    hash ^= static_cast<std::uint32_t>(bytes[i]);
+    hash *= 16777619u;
+  }
+  return hash;
+}
+
+template<typename T>
+bool write_pod(std::ostream & os, const T & v, std::uint32_t & crc)
+{
+  crc = fnv1a_update(crc, &v, sizeof(T));
+  return static_cast<bool>(os.write(reinterpret_cast<const char *>(&v), sizeof(T)));
+}
+
+template<typename T>
+bool read_pod(std::istream & is, T & v, std::uint32_t & crc)
+{
+  if (!is.read(reinterpret_cast<char *>(&v), sizeof(T))) {
+    return false;
+  }
+  crc = fnv1a_update(crc, &v, sizeof(T));
+  return true;
+}
+
+}  // namespace
+
+bool MapperCore::saveSession(const std::string & ssmap_path, std::string & err)
+{
+  if (ssmap_path.empty()) {
+    err = "MapperCore::saveSession: empty path";
+    return false;
+  }
+  optimizeGraph();
+
+  std::vector<const SubmapRecord *> all_sms;
+  all_sms.reserve(finished_submaps_.size() + active_submaps_.size());
+  for (const auto & sm : finished_submaps_) {
+    if (sm.grid && !sm.grid->empty()) {
+      all_sms.push_back(&sm);
+    }
+  }
+  for (const auto & sm : active_submaps_) {
+    if (sm.grid && !sm.grid->empty()) {
+      all_sms.push_back(&sm);
+    }
+  }
+  if (graph_.numNodes() == 0u || all_sms.empty()) {
+    err = "MapperCore::saveSession: empty graph or submaps";
+    return false;
+  }
+
+  std::ofstream ofs(ssmap_path, std::ios::binary | std::ios::trunc);
+  if (!ofs) {
+    err = "MapperCore::saveSession: cannot open file for writing";
+    return false;
+  }
+
+  std::uint32_t crc = 2166136261u;
+  ofs.write(kSsmapMagic, sizeof(kSsmapMagic));
+  crc = fnv1a_update(crc, kSsmapMagic, sizeof(kSsmapMagic));
+
+  const std::uint32_t ver = kSsmapVersion;
+  const double res = cfg_.submap.resolution;
+  const std::int32_t next_sm_id = next_submap_id_;
+  const std::uint32_t n_nodes = static_cast<std::uint32_t>(graph_.numNodes());
+  const std::uint32_t n_edges = static_cast<std::uint32_t>(graph_.numEdges());
+  const std::uint32_t n_sms = static_cast<std::uint32_t>(all_sms.size());
+
+  bool ok = write_pod(ofs, ver, crc) &&
+    write_pod(ofs, res, crc) &&
+    write_pod(ofs, next_sm_id, crc) &&
+    write_pod(ofs, n_nodes, crc) &&
+    write_pod(ofs, n_edges, crc) &&
+    write_pod(ofs, n_sms, crc);
+
+  for (std::uint32_t i = 0; i < n_nodes && ok; ++i) {
+    const Pose2 p = graph_.nodePose(static_cast<int>(i));
+    const std::uint8_t fixed = graph_.isNodeFixed(static_cast<int>(i)) ? 1u : 0u;
+    ok = write_pod(ofs, p.x, crc) &&
+      write_pod(ofs, p.y, crc) &&
+      write_pod(ofs, p.theta, crc) &&
+      write_pod(ofs, fixed, crc);
+  }
+
+  for (const auto & e : graph_.edges()) {
+    if (!ok) {break;}
+    const std::int32_t fid = e.from_id;
+    const std::int32_t tid = e.to_id;
+    const std::uint8_t is_loop = e.is_loop_closure ? 1u : 0u;
+    ok = write_pod(ofs, fid, crc) &&
+      write_pod(ofs, tid, crc) &&
+      write_pod(ofs, e.measurement.x, crc) &&
+      write_pod(ofs, e.measurement.y, crc) &&
+      write_pod(ofs, e.measurement.theta, crc);
+    for (int r = 0; r < 3 && ok; ++r) {
+      for (int c = 0; c < 3 && ok; ++c) {
+        const double v = e.information(r, c);
+        ok = write_pod(ofs, v, crc);
+      }
+    }
+    ok = ok && write_pod(ofs, is_loop, crc);
+  }
+
+  for (const SubmapRecord * sm : all_sms) {
+    if (!ok) {break;}
+    const SubmapGrid & sg = *sm->grid;
+    const std::int32_t sid = sm->id;
+    const std::int32_t akf = sm->anchor_kf_id;
+    const std::int32_t w = sg.width();
+    const std::int32_t h = sg.height();
+    const std::int32_t ni = sg.numInserts();
+    const double ox = sg.originX();
+    const double oy = sg.originY();
+    const double sres = sg.resolution();
+    const auto & p8 = sg.quantizedProbData();
+    ok = write_pod(ofs, sid, crc) &&
+      write_pod(ofs, akf, crc) &&
+      write_pod(ofs, w, crc) &&
+      write_pod(ofs, h, crc) &&
+      write_pod(ofs, ni, crc) &&
+      write_pod(ofs, sm->anchor_pose_at_creation.x, crc) &&
+      write_pod(ofs, sm->anchor_pose_at_creation.y, crc) &&
+      write_pod(ofs, sm->anchor_pose_at_creation.theta, crc) &&
+      write_pod(ofs, ox, crc) &&
+      write_pod(ofs, oy, crc) &&
+      write_pod(ofs, sres, crc);
+    if (ok && !p8.empty()) {
+      crc = fnv1a_update(crc, p8.data(), p8.size());
+      ok = static_cast<bool>(
+        ofs.write(reinterpret_cast<const char *>(p8.data()),
+          static_cast<std::streamsize>(p8.size())));
+    }
+  }
+
+  ok = ok && static_cast<bool>(ofs.write(reinterpret_cast<const char *>(&crc), sizeof(crc)));
+  ofs.flush();
+  if (!ok || !ofs.good()) {
+    err = "MapperCore::saveSession: write failed";
+    return false;
+  }
+  return true;
+}
+
+bool MapperCore::loadSession(
+  const std::string & ssmap_path,
+  std::string & err,
+  const Pose2 & resume_pose_hint,
+  bool has_resume_hint)
+{
+  std::ifstream ifs(ssmap_path, std::ios::binary);
+  if (!ifs) {
+    err = "MapperCore::loadSession: cannot open file";
+    return false;
+  }
+
+  char magic[8]{};
+  if (!ifs.read(magic, sizeof(magic)) || std::memcmp(magic, kSsmapMagic, sizeof(magic)) != 0) {
+    err = "MapperCore::loadSession: invalid magic header";
+    return false;
+  }
+  std::uint32_t crc = fnv1a_update(2166136261u, magic, sizeof(magic));
+
+  std::uint32_t ver = 0u;
+  double res = 0.05;
+  std::int32_t next_sm_id = 0;
+  std::uint32_t n_nodes = 0u;
+  std::uint32_t n_edges = 0u;
+  std::uint32_t n_sms = 0u;
+  if (!read_pod(ifs, ver, crc) || ver != kSsmapVersion ||
+    !read_pod(ifs, res, crc) || res <= 0.0 ||
+    !read_pod(ifs, next_sm_id, crc) ||
+    !read_pod(ifs, n_nodes, crc) || n_nodes == 0u ||
+    !read_pod(ifs, n_edges, crc) ||
+    !read_pod(ifs, n_sms, crc) || n_sms == 0u)
+  {
+    err = "MapperCore::loadSession: invalid header fields";
+    return false;
+  }
+
+  PoseGraph2D loaded_graph;
+  for (std::uint32_t i = 0; i < n_nodes; ++i) {
+    double x = 0.0, y = 0.0, th = 0.0;
+    std::uint8_t fixed = 0u;
+    if (!read_pod(ifs, x, crc) || !read_pod(ifs, y, crc) ||
+      !read_pod(ifs, th, crc) || !read_pod(ifs, fixed, crc))
+    {
+      err = "MapperCore::loadSession: truncated node data";
+      return false;
+    }
+    loaded_graph.addNode(Pose2{x, y, th}, fixed != 0u);
+  }
+
+  for (std::uint32_t i = 0; i < n_edges; ++i) {
+    std::int32_t fid = 0, tid = 0;
+    PoseEdge2D e;
+    std::uint8_t is_loop = 0u;
+    if (!read_pod(ifs, fid, crc) || !read_pod(ifs, tid, crc) ||
+      !read_pod(ifs, e.measurement.x, crc) ||
+      !read_pod(ifs, e.measurement.y, crc) ||
+      !read_pod(ifs, e.measurement.theta, crc))
+    {
+      err = "MapperCore::loadSession: truncated edge data";
+      return false;
+    }
+    e.from_id = fid;
+    e.to_id = tid;
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 3; ++c) {
+        double v = 0.0;
+        if (!read_pod(ifs, v, crc)) {
+          err = "MapperCore::loadSession: truncated edge info";
+          return false;
+        }
+        e.information(r, c) = v;
+      }
+    }
+    if (!read_pod(ifs, is_loop, crc)) {
+      err = "MapperCore::loadSession: truncated edge flag";
+      return false;
+    }
+    e.is_loop_closure = (is_loop != 0u);
+    loaded_graph.addEdge(e);
+  }
+
+  std::vector<SubmapRecord> loaded_sms;
+  loaded_sms.reserve(n_sms);
+  for (std::uint32_t i = 0; i < n_sms; ++i) {
+    std::int32_t sid = 0, akf = 0, w = 0, h = 0, ni = 0;
+    Pose2 ap{};
+    double ox = 0.0, oy = 0.0, sres = 0.05;
+    if (!read_pod(ifs, sid, crc) || !read_pod(ifs, akf, crc) ||
+      !read_pod(ifs, w, crc) || !read_pod(ifs, h, crc) ||
+      !read_pod(ifs, ni, crc) ||
+      !read_pod(ifs, ap.x, crc) || !read_pod(ifs, ap.y, crc) ||
+      !read_pod(ifs, ap.theta, crc) ||
+      !read_pod(ifs, ox, crc) || !read_pod(ifs, oy, crc) ||
+      !read_pod(ifs, sres, crc) || w <= 0 || h <= 0 || sres <= 0.0)
+    {
+      err = "MapperCore::loadSession: truncated submap header";
+      return false;
+    }
+    const std::size_t n_bytes = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+    std::vector<std::uint8_t> p8(n_bytes);
+    if (!ifs.read(reinterpret_cast<char *>(p8.data()), static_cast<std::streamsize>(n_bytes))) {
+      err = "MapperCore::loadSession: truncated submap payload";
+      return false;
+    }
+    crc = fnv1a_update(crc, p8.data(), p8.size());
+
+    SubmapConfig sc = cfg_.submap;
+    sc.resolution = sres;
+    SubmapRecord rec;
+    rec.id = sid;
+    rec.anchor_kf_id = akf;
+    rec.anchor_pose_at_creation = ap;
+    rec.grid = SubmapGrid::fromCompressed(sid, ap, sc, w, h, ox, oy, ni, std::move(p8));
+    if (!cfg_.async_loop_closure) {
+      rec.field = rec.grid->freezeToMapField(
+        cfg_.map_field_sigma, cfg_.loop_map_resolution_m);
+    }
+    loaded_sms.push_back(std::move(rec));
+  }
+
+  std::uint32_t stored_crc = 0u;
+  if (!ifs.read(reinterpret_cast<char *>(&stored_crc), sizeof(stored_crc)) ||
+    stored_crc != crc)
+  {
+    err = "MapperCore::loadSession: checksum mismatch";
+    return false;
+  }
+
+  reset();
+  cfg_.submap.resolution = res;
+  graph_ = std::move(loaded_graph);
+  finished_submaps_ = std::move(loaded_sms);
+  next_submap_id_ = std::max(next_sm_id, static_cast<int>(finished_submaps_.size()));
+  for (const auto & sm : finished_submaps_) {
+    if (sm.field && sm.field->valid()) {
+      field_lru_order_.push_back(sm.id);
+    }
+  }
+  enforceLoopFieldLru();
+  rebuildSubmapSpatialHash();
+
+  current_pose_ = has_resume_hint ?
+    resume_pose_hint :
+    graph_.nodePose(static_cast<int>(graph_.numNodes() - 1u));
+  last_kf_pose_ = current_pose_;
+  initialized_ = true;
+  resuming_session_ = true;
+  return true;
 }
 
 }  // namespace sloc
