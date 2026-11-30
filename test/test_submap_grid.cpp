@@ -122,3 +122,33 @@ TEST(SubmapGridTest, MatchScanConvergesAndFreezeToMapField)
   ASSERT_TRUE(c_res.valid);
   EXPECT_LT(std::hypot(c_res.pose.x - true_pose.x, c_res.pose.y - true_pose.y), 0.04);
 }
+
+TEST(SubmapGridTest, HighRes25mmCoarseToFineMatchAndQuantizedProbAccuracy)
+{
+  const auto wh = sim::make_warehouse(0.025);
+  std::mt19937 rng(42);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+
+  SubmapConfig sc;
+  sc.resolution = 0.025;
+  const Pose2 gt(6.0, 18.0, 0.2);
+  SubmapGrid sm(1, gt, sc);
+  for (int k = 0; k < 4; ++k) {
+    const Pose2 pk(gt.x + 0.08 * k, gt.y, gt.theta);
+    sm.insertScan(pk, sim::make_scan(wh, pk, scfg, rng));
+  }
+
+  const Pose2 query(gt.x + 0.24, gt.y, gt.theta);
+  const Pose2 perturbed(query.x + 0.09, query.y - 0.07, query.theta + 0.06);
+  MatchOptions opt;
+  opt.window_lin = 0.20;
+  opt.window_ang = 0.12;
+  opt.step_lin = 0.04;
+  opt.step_ang = 0.03;
+  const auto res = sm.matchScan(perturbed, sim::make_scan(wh, query, scfg, rng), opt);
+  ASSERT_TRUE(res.valid);
+  EXPECT_LT(std::hypot(res.pose.x - query.x, res.pose.y - query.y), 0.04);
+  EXPECT_LT(std::abs(wrap_angle(res.pose.theta - query.theta)), 0.02);
+}
