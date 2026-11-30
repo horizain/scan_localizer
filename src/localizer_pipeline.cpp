@@ -267,7 +267,7 @@ bool LocalizerPipeline::request_global(bool manual, double trigger_stamp_s)
     stable_tracking_count_ = 0;
     if (global_worker_) {global_worker_->invalidate();}
     retry_gate_.reset();
-  global_timeout_streak_ = 0;
+    global_timeout_streak_ = 0;
     calib_monitor_.break_continuity();
     if (blackbox_) {
       double stamp_s = trigger_stamp_s;
