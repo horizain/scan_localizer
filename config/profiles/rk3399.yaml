@@ -10,9 +10,9 @@
     scan_subsample: 2                 # 每 2 束取 1，单帧耗时减半且精度损失 <1mm
     global_worker_nice: 15            # 后台全局搜索强降权，避免与激光驱动/控制抢占调度
     global_worker_cpu_affinity: [0, 1]  # 绑定小核，避免抢占主定位跟踪大核
-    global_max_time_ms: 150.0         # 收紧单次全局重定位墙钟预算，压降长尾 CPU 峰值
+    global_max_time_ms: 3000.0        # 低优先级异步小核重定位预算（防大图首检即超时截断无候选）
     global_retry_cooldown_s: 1.5      # 最小重试间隔，防止失锁时死循环打满小核
     global_retry_move_m: 0.15         # 静止或微动时不重复触发全局重定位
-    map_max_pool_levels: 7            # 3.2m 根块 @5cm，进一步压降大图金字塔内存
+    map_max_pool_levels: 8            # 6.4m 根块 @5cm，将顶层播种块数压降为 1/4（额外内存仅 ~1~2MB）
     map_max_memory_mb: 384            # 2GB 板卡保守内存上限
     map_release_before_load: true     # 热切图前先释放旧场，规避 2x 内存峰值

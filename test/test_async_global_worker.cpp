@@ -190,4 +190,40 @@ TEST(AsyncGlobalWorkerTest, InvalidateDiscardsStaleResultsAndTracksBusyState)
   EXPECT_TRUE(out.result.valid);
 }
 
+TEST(AsyncGlobalWorkerTest, DfsDiveProducesValidCandidateUnderTightBudgetAndOverride)
+{
+  const auto grid = sloc::sim::make_warehouse(0.05);
+  auto field = std::make_shared<sloc::MapField>();
+  ASSERT_TRUE(field->build(grid, 0.20));
+
+  std::mt19937 rng(99);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.noise_std = 0.01;
+  const sloc::Pose2 gt(6.0, 5.0, 0.7);
+  const auto scan = sloc::sim::make_scan(grid, gt, scfg, rng);
+
+  // Even under an aggressive 1 ms budget, DFS dive seeds level-0 incumbents before B&B cutoff
+  const double ang_step = sloc::compute_adaptive_ang_step(*field, scan);
+  const auto tight_res = sloc::global_correlative(*field, scan, 3, ang_step, 6, 1.0);
+  EXPECT_TRUE(tight_res.valid);
+  EXPECT_GT(tight_res.score, 0.10);
+  EXPECT_GT(tight_res.expanded_nodes, 0);
+
+  // Per-submission budget override lets a worker configured with a tiny base budget recover cleanly
+  sloc::GlobalWorkerConfig cfg;
+  cfg.n_hypotheses = 6;
+  cfg.max_time_ms = 1.0;
+  sloc::AsyncGlobalWorker worker(cfg);
+
+  worker.submit(30.0, field, scan, 500.0);
+  sloc::GlobalWorkerResult out;
+  ASSERT_TRUE(worker.wait_result(out, 5000));
+  ASSERT_TRUE(out.result.valid);
+  EXPECT_FALSE(out.result.timed_out);
+  EXPECT_GT(out.result.expanded_nodes, 0);
+  EXPECT_LT(std::hypot(out.result.pose.x - gt.x, out.result.pose.y - gt.y), 0.30);
+  EXPECT_LT(std::abs(sloc::wrap_angle(out.result.pose.theta - gt.theta)), 0.20);
+}
+
 }  // namespace

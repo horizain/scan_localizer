@@ -289,6 +289,7 @@ GlobalResult global_correlative(
     bool operator<(const Node & o) const {return bound < o.bound;}
   };
   std::priority_queue<Node> pq;
+  std::vector<Node> dive_seeds;
 
     // 播种：顶层块（步长 2^K）覆盖自由空间边界框，并用 O(N) make_heap 建堆
   {
@@ -319,6 +320,36 @@ GlobalResult global_correlative(
               static_cast<std::int16_t>(a),
               static_cast<std::uint8_t>(K)});
         }
+      }
+    }
+    // 选取顶层得分最高且空间分散的若干根块供初始贪心下潜（DFS Dive），
+    // 在进入 Best-First 主循环前即快速产出 level-0 初始下界 worst_kept，激活剪枝并杜绝紧预算零候选。
+    if (K > 0 && !seed_buf.empty()) {
+      const std::size_t cand_pool = std::min<std::size_t>(seed_buf.size(), 128u);
+      const std::size_t max_dive =
+        std::min<std::size_t>(seed_buf.size(), static_cast<std::size_t>(std::max(8, topk * 2)));
+      std::vector<std::size_t> order(seed_buf.size());
+      for (std::size_t idx = 0; idx < seed_buf.size(); ++idx) {
+        order[idx] = idx;
+      }
+      std::partial_sort(
+        order.begin(), order.begin() + static_cast<std::ptrdiff_t>(cand_pool), order.end(),
+        [&](std::size_t a, std::size_t b) {return seed_buf[a].bound > seed_buf[b].bound;});
+      dive_seeds.reserve(max_dive);
+      for (std::size_t k = 0; k < cand_pool && dive_seeds.size() < max_dive; ++k) {
+        const Node & cand = seed_buf[order[k]];
+        int same_xy = 0;
+        for (const auto & kept : dive_seeds) {
+          if (kept.bx == cand.bx && kept.by == cand.by) {
+            ++same_xy;
+          }
+        }
+        if (same_xy < 2) {
+          dive_seeds.push_back(cand);
+        }
+      }
+      if (dive_seeds.empty()) {
+        dive_seeds.push_back(seed_buf[order[0]]);
       }
     }
     pq = std::priority_queue<Node>(std::less<Node>{}, std::move(seed_buf));
@@ -438,9 +469,61 @@ GlobalResult global_correlative(
       update_bounds();
     };
 
-    // B&B 主循环（level==1 直接在展开阶段求精确叶分并入榜，省去 level-0 入堆/出堆与二次重算）
+    // 初始贪心深度下潜（DFS Dive）：从顶层最优种子沿最优子块直达 level-0，
+    // 仅耗时数毫秒即可建立有效 worst_kept 下界，使后续 Best-First 立即启用早停与分支剪枝。
   std::int64_t expanded = 0;
-  std::int64_t next_time_check = 2048;
+  bool timed_out = false;
+  for (const auto & seed : dive_seeds) {
+    const auto & A = ang[static_cast<std::size_t>(seed.aidx)];
+    int cur_bx = seed.bx;
+    int cur_by = seed.by;
+    for (int lv = static_cast<int>(seed.level); lv >= 1; --lv) {
+      const int child_level = lv - 1;
+      const int h = 1 << child_level;
+      int best_cbx = -1;
+      int best_cby = -1;
+      double best_csc = -1.0;
+      for (int dy = 0; dy < 2; ++dy) {
+        const int by = cur_by + dy * h;
+        if (by > A.dy_max || by + h - 1 < A.dy_min) {continue;}
+        for (int dx = 0; dx < 2; ++dx) {
+          const int bx = cur_bx + dx * h;
+          if (bx > A.dx_max || bx + h - 1 < A.dx_min) {continue;}
+          if (child_level == 0) {
+            const int8_t origin_cell = grid->cells[
+              static_cast<std::size_t>(by) * static_cast<std::size_t>(W) +
+              static_cast<std::size_t>(bx)];
+            if (origin_cell < 0 || origin_cell > 65) {continue;}
+            const double sc = eval_block_bound(0, bx, by, A, std::max(0.10, worst_kept));
+            ++expanded;
+            if (sc > 0.10 && sc > worst_kept) {
+              try_insert_leaf(sc, bx, by, seed.aidx);
+            }
+          } else {
+            if (!field.hasFreeInBlock(bx, by, h)) {continue;}
+            const double sc = eval_block_bound(
+              child_level, bx, by, A, std::max(0.05, worst_kept));
+            ++expanded;
+            if (sc > best_csc) {
+              best_csc = sc;
+              best_cbx = bx;
+              best_cby = by;
+            }
+          }
+        }
+      }
+      if (child_level > 0) {
+        if (best_cbx < 0 || best_csc <= 0.05 || best_csc <= worst_kept) {
+          break;
+        }
+        cur_bx = best_cbx;
+        cur_by = best_cby;
+      }
+    }
+  }
+
+    // B&B 主循环（level==1 直接在展开阶段求精确叶分并入榜，省去 level-0 入堆/出堆与二次重算）
+  std::int64_t next_time_check = expanded + 2048;
   while (!pq.empty()) {
     const Node nd = pq.top();
     pq.pop();
@@ -502,11 +585,14 @@ GlobalResult global_correlative(
       if ((!hyps.empty() && el >= 0.75 * max_time_ms) ||
         el >= max_time_ms)
       {
+        timed_out = true;
         break;  // 墙钟熔断：有候选时保留 25% 给精修；无候选时到总预算硬止损
       }
     }
     if (expanded > 30000000LL) {break;}        // 防御性上限
   }
+  out.timed_out = timed_out;
+  out.expanded_nodes = expanded;
   if (hyps.empty()) {return out;}
 
     // 每个假设：连续小窗口细修 + GN 亚像素抛光 + 全点集重评分
@@ -524,9 +610,11 @@ GlobalResult global_correlative(
   gn_opt.max_iterations = 10;
   for (std::size_t hi = 0; hi < hyps.size(); ++hi) {
     if (use_time_budget && hi >= 1u && elapsed_ms() >= max_time_ms) {
+      out.timed_out = true;
       break;
     }
     if (use_time_budget && hi >= min_polish && elapsed_ms() >= 0.90 * max_time_ms) {
+      out.timed_out = true;
       break;
     }
     const auto & hyp = hyps[hi];
