@@ -316,3 +316,47 @@ TEST(MapperCoreTest, FourDimEkfImuBiasFastConvergence)
   // 4D EKF 应在 45 帧内快速精准收敛零偏（远快于旧一阶 EMA）
   EXPECT_NEAR(mapper.gyroBias(), kTrueBias, 0.008);
 }
+
+TEST(MapperCoreTest, SpatialHashAndMultiCandidatePairwiseLoopSelection)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  const auto traj = sim::make_warehouse_trajectory(/*laps=*/2, /*step_m=*/0.30);
+  std::mt19937 rng(99);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.01;
+
+  MapperConfig cfg;
+  cfg.submap_num_scans = 30;
+  cfg.enable_loop_closure = true;
+  cfg.loop_search_radius_m = 8.0;
+  cfg.loop_max_local_candidates = 6;
+  cfg.loop_max_edges_per_check = 2;
+
+  MapperCore mapper(cfg);
+  Pose2 odom{0.0, 0.0, 0.0};
+  for (std::size_t i = 0; i < traj.size(); ++i) {
+    if (i > 0) {
+      Pose2 d = traj[i - 1].inverse() * traj[i];
+      d.x *= 1.02;
+      d.y *= 1.02;
+      odom = odom * d;
+    }
+    (void)mapper.processScan(
+      static_cast<double>(i) * 0.1, sim::make_scan(wh, traj[i], scfg, rng), odom);
+  }
+  EXPECT_GE(mapper.numLoopClosures(), 10u);
+
+  LoopJob job;
+  ASSERT_TRUE(mapper.buildLoopJob(static_cast<int>(mapper.numKeyframes()) - 1, job, false));
+  for (const auto & c : job.candidates) {
+    EXPECT_LE(c.dist_to_prior, cfg.loop_search_radius_m + 1e-6);
+  }
+  const auto res = AsyncLoopWorker::evaluateJob(
+    job,
+    ComposedMatcher(std::make_shared<CorrelativeMatcher>(), std::make_shared<FieldGnMatcher>()),
+    FieldGnMatcher());
+  EXPECT_TRUE(res.found);
+  EXPECT_LE(res.extra_edges.size(), 1u);
+}
