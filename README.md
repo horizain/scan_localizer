@@ -1,4 +1,4 @@
-# scan_localizer —— 生产级 2D 激光已知地图定位
+# scan_slam —— 生产级 2D 激光定位与万平米级建图
 
 一套**实验驱动设计**、可直接产品化的室内移动机器人 2D 激光定位方案。面向 2D 激光雷达 + 嵌入式主控（RK3399/RK3588）场景，兼顾确定性高精度、退化安全性与可控算力预算。
 
@@ -25,7 +25,7 @@
 
 ## 一、实验结论：哪个组件用哪种算法
 
-所有数据来自 [docs/benchmark_results_x86.txt](docs/benchmark_results_x86.txt)（`ros2 run scan_localizer scan_localizer_benchmark` 可完整复现）。仓库仿真 40×30m（800×600 cells，5cm 分辨率，外墙/隔间/货架阵列/柱阵），720 束 12m 雷达，MapField 一次性构建耗时 **27.7 ms**。**所有匹配器共用同一张 SDF 似然场地图（σ=0.20m）并在配对试验上评测**。
+所有数据来自 [docs/benchmark_results_x86.txt](docs/benchmark_results_x86.txt)（`ros2 run scan_slam scan_slam_benchmark` 可完整复现）。仓库仿真 40×30m（800×600 cells，5cm 分辨率，外墙/隔间/货架阵列/柱阵），720 束 12m 雷达，MapField 一次性构建耗时 **27.7 ms**。**所有匹配器共用同一张 SDF 似然场地图（σ=0.20m）并在配对试验上评测**。
 
 ### E1 跟踪精度（先验误差 ~2cm/0.5°，无噪扫描，100 帧配对）
 
@@ -149,20 +149,20 @@ E9 中架构 A 放宽了搜索窗（`window_lin=0.25`）且未降采样（720 �
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-colcon build --packages-select scan_localizer --cmake-args -DCMAKE_BUILD_TYPE=Release
+colcon build --packages-select scan_slam --cmake-args -DCMAKE_BUILD_TYPE=Release
 source install/setup.bash
 
 # 运行全部 10 组 gtest（含单测、节点集成测试与基准回归测试）+ ament lint
-colcon test --packages-select scan_localizer --ctest-args --output-on-failure
-colcon test-result --all --test-result-base build/scan_localizer --verbose
+colcon test --packages-select scan_slam --ctest-args --output-on-failure
+colcon test-result --all --test-result-base build/scan_slam --verbose
 ```
 
 ### 端到端演示（自带仿真，无需硬件）
 
 ```bash
-ros2 launch scan_localizer demo.launch.py
+ros2 launch scan_slam demo.launch.py
 # 独立进程模式（关闭组件容器）：
-ros2 launch scan_localizer demo.launch.py use_composition:=false
+ros2 launch scan_slam demo.launch.py use_composition:=false
 
 # 另一终端观察：
 ros2 topic echo /localizer/status          # TRACKING / score / inlier_ratio / fine_mode
@@ -170,7 +170,7 @@ ros2 topic echo /localizer/pose            # PoseWithCovarianceStamped (map 系)
 ros2 run tf2_ros tf2_echo map odom         # 定位输出 TF
 ```
 
-仿真源 `scan_localizer_sim` 在 40×30m 仓库中运行 104m 矩形环路（2 圈 × 52m，带 2% 轮滑与 10 帧人群遮挡），同步发布 `/map`、`/odom`、`odom→base_link` TF、`/imu`、`/scan`，并订阅 `/localizer/pose` 在运行结束后打印定位误差统计。
+仿真源 `scan_slam_sim` 在 40×30m 仓库中运行 104m 矩形环路（2 圈 × 52m，带 2% 轮滑与 10 帧人群遮挡），同步发布 `/map`、`/odom`、`odom→base_link` TF、`/imu`、`/scan`，并订阅 `/localizer/pose` 在运行结束后打印定位误差统计。
 
 ### 接入真实机器人
 
@@ -191,8 +191,8 @@ ros2 run tf2_ros tf2_echo map odom         # 定位输出 TF
 
 ```bash
 # 真机启动（单机自启示例）：
-ros2 run scan_localizer scan_localizer_node --ros-args \
-  --params-file $(ros2 pkg prefix scan_localizer)/share/scan_localizer/config/localizer.yaml \
+ros2 run scan_slam scan_localizer_node --ros-args \
+  --params-file $(ros2 pkg prefix scan_slam)/share/scan_slam/config/localizer.yaml \
   -p autostart:=true
 
 # 切换精修模式：
@@ -209,11 +209,11 @@ ros2 topic pub --once /localizer/map_path std_msgs/msg/String "{data: '/maps/flo
 
 ```bash
 # 完整 E1–E10 基准（与 docs/benchmark_results_x86.txt 对应）
-ros2 run scan_localizer scan_localizer_benchmark
+ros2 run scan_slam scan_slam_benchmark
 # 快速冒烟（样本量 1/5）
-ros2 run scan_localizer scan_localizer_benchmark --quick
+ros2 run scan_slam scan_slam_benchmark --quick
 # 导出仿真地图（含 warehouse 与 corridor 全字段逐格 roundtrip 校验）
-ros2 run scan_localizer sim_map_export /tmp/maps
+ros2 run scan_slam sim_map_export /tmp/maps
 ```
 
 ---
@@ -223,8 +223,8 @@ ros2 run scan_localizer sim_map_export /tmp/maps
 ### 目录结构
 
 ```
-scan_localizer/
-├── include/scan_localizer/
+scan_slam/
+├── include/scan_slam/
 │   ├── se2.hpp               SE(2) 位姿代数、O(1) wrap_angle 与扫描数据结构
 │   ├── map_field.hpp         占据栅格（左下角原点）→ EDT/SDF/似然场/滑窗最大值栈
 │   ├── map_io.hpp            零外部依赖 YAML + P5/P2 PGM 地图读写
@@ -295,6 +295,29 @@ scan_localizer/
 - 无 `/odom` 模式下使用常值位置预测（配合可选 IMU 航向），要求机器人在扫描周期内的位移落在 `match_window_lin` 范围内。
 - 面向长走廊退化、半建图边界反朝向翻转与实车遮挡场景的算法改进与阈值权衡分析，详见 [docs/corridor_relocalization_notes.md](docs/corridor_relocalization_notes.md)。关于泛化架构的独立交叉审核意见与四阶段演进路线，详见 [docs/generalization_audit_and_roadmap.md](docs/generalization_audit_and_roadmap.md)。
 
+## 五、万平米级 2D 激光建图（`scan_mapper`）与硬件梯度配置
+
+`scan_slam` 内置纯 C++20 子图位姿图建图引擎 `scan_mapper`，支持 ≥10,000 m² 场景实时建图、4D EKF IMU 零偏融合、空间哈希多候选异步闭环、1 B/格冻结子图压缩、5 cm 闭环场解耦、子图级逆向 Log-Odds 快速拼图以及 `.ssmap` 二进制多会话续建（详见基准 [docs/mapper_benchmark_results_x86.txt](docs/mapper_benchmark_results_x86.txt)）。
+
+### 硬件 × 精度三档配置 Profile（叠加在 `config/mapper.yaml` 之上）
+
+| 档位 | 适用平台 | 配置文件 | 分辨率 | 激光采样 | 闭环场 LRU 上限 | 适用场景 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **L1 轻量级** | RK3399 / RPi4 | [config/profiles/rk3399_mapper.yaml](config/profiles/rk3399_mapper.yaml) | 5 cm | `scan_subsample: 2` | 16 | 中小场景实时建图、严格算力与内存预算 |
+| **L2 标准万平米级** | RK3588（4×A76） | [config/profiles/rk3588_mapper.yaml](config/profiles/rk3588_mapper.yaml) | 5 cm | `scan_subsample: 1` | 48 | ≥10,000 m² 仓库/园区标准高精度建图 |
+| **L3 高精万平米级** | x86_64 / Jetson Orin | [config/profiles/x86_highres_mapper.yaml](config/profiles/x86_highres_mapper.yaml) | 2.5 cm（闭环场 5 cm） | `scan_subsample: 1` | 64 | ≥10,000 m² 精细建图与高精度对接地图导出 |
+
+```bash
+# 运行 M1–M7 建图基准（含 100×100m 万平米 5cm / 2.5cm 压测）
+ros2 run scan_slam scan_mapper_benchmark
+
+# 按硬件档位启动建图节点（以 RK3588 万平米 5cm 档为例）
+ros2 run scan_slam scan_mapper_node --ros-args \
+  --params-file $(ros2 pkg prefix scan_slam)/share/scan_slam/config/mapper.yaml \
+  --params-file $(ros2 pkg prefix scan_slam)/share/scan_slam/config/profiles/rk3588_mapper.yaml \
+  -p autostart:=true
+```
+
 ## 许可
 
 Apache-2.0（与 `package.xml` 及全仓源码头一致）。算法参考并致谢：Olson 2009（correlative）、Cartographer（B&B / PrecomputationGrid 思路）、LaMa（连续似然场定位）、AMCL（粒子滤波基线）。
@@ -303,13 +326,13 @@ Apache-2.0（与 `package.xml` 及全仓源码头一致）。算法参考并致�
 
 ## 真实公开数据集基准与离线排障工具
 
-除上述仿真 E1–E10 外，`scan_localizer` 已在 3 套公开真实 2D 激光数据集上完成端到端实测：
+除上述仿真 E1–E10 外，`scan_slam` 定位模块已在 3 套公开真实 2D 激光数据集上完成端到端实测：
 
 | 公开真实数据集 | 测试重点 | 核心实测结论 | 完整报告 |
 | :--- | :--- | :--- | :--- |
-| 浙大玉泉 GP-SLAM-2D（曹光彪 46×46m / 永谦 27×28m） | 5 匹配器对比、异步全局恢复、3×绑架、对称走廊消歧 | 曹光彪默认参数 94.43% / 0.101 m ATE、绑架 3/3；永谦 ATE **4.729 m → 0.725 m (-84.7%)** | [gp_slam_2d_benchmark](../../docs/results/gp_slam_2d_benchmark/README.md) |
-| Cartographer MiR100（24×15m，360 s / 124.5 m） | 4D EKF 在线陀螺零偏估计、50% 打滑、无里程计 | 12 组全 **0 Lost**；`+0.08/+0.25 rad/s` 零偏 11.2/17.7 s 收敛（`<0.03°/s`）；50% 打滑 `kMahal` **-91.0%**；无里程计+陀螺 **99.98%** | [mir100_imu_4d_ekf_benchmark](../../docs/results/mir100_imu_4d_ekf_benchmark/README.md) |
-| Cartographer 德意志博物馆双包（53×44m，+22 天） | 跨 22 天环境变化 + 零轮式里程计冷启动压测 | 32.3% 动态变化下 **14.8 s** 冷启动锁定（`score=0.866`），明确 3D 背包俯仰晃动边界 | [deutsches_museum_crossday_benchmark](../../docs/results/deutsches_museum_crossday_benchmark/README.md) |
+| 浙大玉泉 GP-SLAM-2D（曹光彪 46×46m / 永谦 27×28m） | 5 匹配器对比、异步全局恢复、3×绑架、对称走廊消歧 | 曹光彪默认参数 94.43% / 0.101 m ATE、绑架 3/3；永谦 ATE **4.729 m → 0.725 m (-84.7%)** | `gp_slam_2d_benchmark`（见离线评测报告归档） |
+| Cartographer MiR100（24×15m，360 s / 124.5 m） | 4D EKF 在线陀螺零偏估计、50% 打滑、无里程计 | 12 组全 **0 Lost**；`+0.08/+0.25 rad/s` 零偏 11.2/17.7 s 收敛（`<0.03°/s`）；50% 打滑 `kMahal` **-91.0%**；无里程计+陀螺 **99.98%** | `mir100_imu_4d_ekf_benchmark`（见离线评测报告归档） |
+| Cartographer 德意志博物馆双包（53×44m，+22 天） | 跨 22 天环境变化 + 零轮式里程计冷启动压测 | 32.3% 动态变化下 **14.8 s** 冷启动锁定（`score=0.866`），明确 3D 背包俯仰晃动边界 | `deutsches_museum_crossday_benchmark`（见离线评测报告归档） |
 
 ### `.slocbb` 黑盒离线复盘与本地预检
 
@@ -320,6 +343,7 @@ python3 tools/inspect_blackbox.py /var/log/slamware/blackbox/fault.slocbb
 # 电脑端导出逐帧 CSV 并绘制 2x2 复盘图（含触发帧激光叠图）
 python3 tools/inspect_blackbox.py fault.slocbb --map map.yaml --csv diag.csv --plot diag.png
 
-# 提交 PR 前在仓库根目录一键本地预检
-./scripts/lint_scan_localizer.sh
+# 独立无 ROS 核心编译与单测（快速本地预检）
+cmake -S . -B build_core -DSLOC_BUILD_ROS=OFF -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build_core -j$(nproc) && ctest --test-dir build_core --output-on-failure
 ```

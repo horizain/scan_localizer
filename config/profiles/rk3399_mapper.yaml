@@ -1,13 +1,20 @@
-# RK3399 / RPi4 ARM64 嵌入式建图算力预算覆盖配置
-# 叠加在 config/mapper.yaml 之上：降采样至 ~360 束、降低地图重投影频率、
-# 将异步闭环线程隔离至大核/空闲核并降权，保证前端建图与底盘控制实时性。
+# L1 轻量级：RK3399 / RPi4 ARM64 嵌入式建图算力预算覆盖配置
+# 叠加在 config/mapper.yaml 之上：5cm 分辨率、降采样至 ~360 束、限制闭环候选与
+# MapField LRU 缓存上限（16 张）、关闭终态全帧重投影（改用子图级逆向 Log-Odds 拼图），
+# 并将异步闭环线程隔离至大核/空闲核并降权，保证前端建图与底盘控制实时性。
 
 scan_mapper:
   ros__parameters:
+    resolution: 0.05
     scan_subsample: 2
     map_publish_period_s: 3.0
     submap_num_scans: 40
     loop_check_every_n_keyframes: 4
+    loop_max_local_candidates: 4
+    loop_max_edges_per_check: 1
+    loop_map_resolution_m: 0.05
+    max_cached_loop_fields: 16
+    final_map_reproject: false
     async_loop_closure: true
     loop_worker_cpu_affinity: [4, 5]
     loop_worker_nice: 10

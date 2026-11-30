@@ -1,0 +1,19 @@
+# L3 高精万平米级：x86_64 / Jetson Orin 万平米 2.5cm 超高分辨率建图配置
+# 叠加在 config/mapper.yaml 之上：前端子图与最终导出地图采用 2.5cm 高分辨率，
+# 闭环匹配场解耦保持 5cm（loop_map_resolution_m: 0.05）并配合 1B/格冻结子图压缩与
+# 64 张 MapField LRU 缓存，兼顾 2.5cm 细节精度与万平米级实时内存/算力预算。
+
+scan_mapper:
+  ros__parameters:
+    resolution: 0.025
+    scan_subsample: 1
+    map_publish_period_s: 2.0
+    submap_num_scans: 50
+    loop_check_every_n_keyframes: 3
+    loop_max_local_candidates: 8
+    loop_max_edges_per_check: 2
+    loop_map_resolution_m: 0.05
+    max_cached_loop_fields: 64
+    final_map_reproject: false
+    async_loop_closure: true
+    loop_worker_nice: 0

@@ -59,5 +59,10 @@ scan_mapper:
     loop_min_visibility: 0.65
     loop_max_cov_eig: 0.50
     loop_check_every_n_keyframes: 3
+    loop_max_local_candidates: 6
+    loop_max_edges_per_check: 2
+    loop_map_resolution_m: 0.05
+    max_cached_loop_fields: 32
+    final_map_reproject: false
     loop_worker_cpu_affinity: []
     loop_worker_nice: 10
