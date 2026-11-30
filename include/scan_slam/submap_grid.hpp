@@ -110,6 +110,7 @@ private:
   double origin_x_{0.0};
   double origin_y_{0.0};
   std::vector<float> log_odds_;
+  std::vector<std::uint8_t> prob_u8_;  // 量化概率缓存 [0..255]（零 exp() 查表）
   std::vector<std::uint8_t> observed_;
   int num_inserts_{0};
 

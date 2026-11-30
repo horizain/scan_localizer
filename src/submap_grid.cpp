@@ -61,6 +61,7 @@ void SubmapGrid::ensureBounds(
     origin_y_ = static_cast<double>(min_iy) * res;
     const std::size_t n = static_cast<std::size_t>(width_) * height_;
     log_odds_.assign(n, 0.0f);
+    prob_u8_.assign(n, 128u);
     observed_.assign(n, 0);
     return;
   }
@@ -90,6 +91,7 @@ void SubmapGrid::ensureBounds(
 
   const std::size_t new_n = static_cast<std::size_t>(new_w) * new_h;
   std::vector<float> new_lo(new_n, 0.0f);
+  std::vector<std::uint8_t> new_p8(new_n, 128u);
   std::vector<std::uint8_t> new_obs(new_n, 0);
 
   for (int y = 0; y < height_; ++y) {
@@ -97,6 +99,7 @@ void SubmapGrid::ensureBounds(
     const std::size_t dst_row =
       static_cast<std::size_t>(y + shift_y) * new_w + static_cast<std::size_t>(shift_x);
     std::copy_n(log_odds_.data() + old_row, width_, new_lo.data() + dst_row);
+    std::copy_n(prob_u8_.data() + old_row, width_, new_p8.data() + dst_row);
     std::copy_n(observed_.data() + old_row, width_, new_obs.data() + dst_row);
   }
 
@@ -105,6 +108,7 @@ void SubmapGrid::ensureBounds(
   width_ = new_w;
   height_ = new_h;
   log_odds_.swap(new_lo);
+  prob_u8_.swap(new_p8);
   observed_.swap(new_obs);
 }
 
@@ -114,7 +118,10 @@ void SubmapGrid::updateCell(int ix, int iy, float delta_l)
     return;
   }
   const std::size_t idx = static_cast<std::size_t>(iy) * width_ + ix;
-  log_odds_[idx] = std::clamp(log_odds_[idx] + delta_l, l_min_, l_max_);
+  const float lo = std::clamp(log_odds_[idx] + delta_l, l_min_, l_max_);
+  log_odds_[idx] = lo;
+  const double p = logOddsToProb(lo);
+  prob_u8_[idx] = static_cast<std::uint8_t>(std::clamp(std::lround(p * 255.0), 0L, 255L));
   observed_[idx] = 1;
 }
 
@@ -211,10 +218,7 @@ double SubmapGrid::probabilityAtCell(int ix, int iy) const
     return 0.5;
   }
   const std::size_t idx = static_cast<std::size_t>(iy) * width_ + ix;
-  if (!observed_[idx]) {
-    return 0.5;
-  }
-  return logOddsToProb(log_odds_[idx]);
+  return static_cast<double>(prob_u8_[idx]) * (1.0 / 255.0);
 }
 
 double SubmapGrid::probabilityAtWorld(
@@ -263,47 +267,72 @@ MatchResult SubmapGrid::matchScan(
     return res;
   }
 
-  // Stage 1: 粗窗 Correlative 捕获（直接在 Log-Odds 概率栅格查表）
+  // Stage 1: 两级由粗到精 Correlative 捕获（uint8 零 exp() 查表，自动适配 5cm/2.5cm 高分栅格）
   Pose2 best_pose = prior;
   const double inv_res = 1.0 / cfg_.resolution;
-  const double step_lin = std::max(cfg_.resolution * 0.5, opt.step_lin);
-  const double step_ang = std::max(0.005, opt.step_ang);
-  const int nx = static_cast<int>(std::ceil(opt.window_lin / step_lin));
-  const int na = static_cast<int>(std::ceil(opt.window_ang / step_ang));
-
-  double best_score = -1.0;
+  const double coarse_lin = std::max(cfg_.resolution, opt.step_lin);
+  const double coarse_ang = std::max(0.005, opt.step_ang);
   std::vector<Vec2> rot_pts(scan.points.size());
+  const std::uint8_t * const p8 = prob_u8_.data();
+  const double inv_n255 = 1.0 / (255.0 * static_cast<double>(scan.points.size()));
 
-  for (int ia = -na; ia <= na; ++ia) {
-    const double th = wrap_angle(prior.theta + ia * step_ang);
-    const double c = std::cos(th);
-    const double s = std::sin(th);
-    for (std::size_t i = 0; i < scan.points.size(); ++i) {
-      const double px = scan.points[i].x();
-      const double py = scan.points[i].y();
-      rot_pts[i] = Vec2(c * px - s * py, s * px + c * py);
-    }
-
-    for (int iy = -nx; iy <= nx; ++iy) {
-      const double wy_base = prior.y + iy * step_lin;
-      for (int ix = -nx; ix <= nx; ++ix) {
-        const double wx_base = prior.x + ix * step_lin;
-        double sum_p = 0.0;
-        for (const auto & rp : rot_pts) {
-          const int gx = static_cast<int>(std::floor((wx_base + rp.x() - origin_x_) * inv_res));
-          const int gy = static_cast<int>(std::floor((wy_base + rp.y() - origin_y_) * inv_res));
-          sum_p += probabilityAtCell(gx, gy);
+  auto run_correlative_window = [&](
+    const Pose2 & center, double wlin, double wang, double slin, double sang, double pen_w) {
+      const int nx = static_cast<int>(std::ceil(wlin / slin));
+      const int na = static_cast<int>(std::ceil(wang / sang));
+      double best_score = -1.0;
+      Pose2 local_best = center;
+      for (int ia = -na; ia <= na; ++ia) {
+        const double th = wrap_angle(center.theta + ia * sang);
+        const double c = std::cos(th);
+        const double s = std::sin(th);
+        for (std::size_t i = 0; i < scan.points.size(); ++i) {
+          const double px = scan.points[i].x();
+          const double py = scan.points[i].y();
+          rot_pts[i] = Vec2(c * px - s * py, s * px + c * py);
         }
-        // 微弱先验惩罚，打破平坦区域平局
-        const double dist_pen = 1e-4 * (ix * ix + iy * iy + ia * ia);
-        const double avg_p = sum_p / static_cast<double>(rot_pts.size()) - dist_pen;
-        if (avg_p > best_score) {
-          best_score = avg_p;
-          best_pose = Pose2(wx_base, wy_base, th);
+        const double dth_p = wrap_angle(th - prior.theta);
+        for (int iy = -nx; iy <= nx; ++iy) {
+          const double wy_base = center.y + iy * slin;
+          const double dy_p = wy_base - prior.y;
+          for (int ix = -nx; ix <= nx; ++ix) {
+            const double wx_base = center.x + ix * slin;
+            const double dx_p = wx_base - prior.x;
+            std::uint32_t sum_u8 = 0u;
+            for (const auto & rp : rot_pts) {
+              const int gx = static_cast<int>(
+                std::floor((wx_base + rp.x() - origin_x_) * inv_res));
+              const int gy = static_cast<int>(
+                std::floor((wy_base + rp.y() - origin_y_) * inv_res));
+              if (static_cast<unsigned>(gx) < static_cast<unsigned>(width_) &&
+                static_cast<unsigned>(gy) < static_cast<unsigned>(height_))
+              {
+                sum_u8 += p8[static_cast<std::size_t>(gy) * width_ + gx];
+              } else {
+                sum_u8 += 128u;
+              }
+            }
+            const double dist_pen = pen_w * (
+              (dx_p * dx_p + dy_p * dy_p) / std::max(0.01, opt.window_lin * opt.window_lin) +
+              (dth_p * dth_p) / std::max(0.005, opt.window_ang * opt.window_ang));
+            const double avg_p = static_cast<double>(sum_u8) * inv_n255 - dist_pen;
+            if (avg_p > best_score) {
+              best_score = avg_p;
+              local_best = Pose2(wx_base, wy_base, th);
+            }
+          }
         }
       }
-    }
-  }
+      return local_best;
+    };
+
+  best_pose = run_correlative_window(
+    prior, opt.window_lin, opt.window_ang, coarse_lin, coarse_ang, 2.0e-3);
+  // 细搜轮：在粗最优 ±1 粗步长内以单格分辨率 & 1/3 角步长重扫，避免高分栅格漏掉单格薄墙
+  const double fine_lin = std::max(cfg_.resolution * 0.75, coarse_lin * 0.5);
+  const double fine_ang = std::max(0.004, coarse_ang / 3.0);
+  best_pose = run_correlative_window(
+    best_pose, coarse_lin, coarse_ang, fine_lin, fine_ang, 2.0e-3);
 
   // Stage 2: 连续概率场 Gauss-Newton 精修（残差 r_i = 1 - P(T * p_i)，Huber 鲁棒核）
   Pose2 cur = best_pose;
