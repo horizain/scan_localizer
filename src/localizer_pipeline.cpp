@@ -21,6 +21,7 @@
 #include <utility>
 
 #include "scan_slam/logging.hpp"
+#include "scan_slam/thread_utils.hpp"
 
 namespace sloc
 {
@@ -454,6 +455,7 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
   bool have_odom, const Pose2 & odom_at_scan,
   bool prefiltered_base_scan, double * scan_ms_out)
 {
+  const ScopedThreadName scoped_name("sloc_match");
   Scan active_scan = scan;
   CoreOutput out;
   bool should_persist = false;
@@ -571,6 +573,7 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
 bool LocalizerPipeline::nomotion_update(
   double stamp_s, CoreOutput & out, double * scan_ms_out)
 {
+  const ScopedThreadName scoped_name("sloc_match");
   std::lock_guard<std::mutex> lk(state_mtx_);
   if (!field_ || !has_last_scan_) {return false;}
   active_scan_stamp_s_ = stamp_s;

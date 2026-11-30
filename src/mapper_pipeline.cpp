@@ -17,6 +17,8 @@
 #include <cmath>
 #include <utility>
 
+#include "scan_slam/thread_utils.hpp"
+
 namespace sloc
 {
 
@@ -124,6 +126,7 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
   bool have_odom,
   const Pose2 & odom_at_scan)
 {
+  const ScopedThreadName scoped_name("smap_match");
   std::lock_guard<std::mutex> state_lk(state_mtx_);
 
   // 1. 消费上一批后台异步闭环结果

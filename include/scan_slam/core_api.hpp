@@ -39,4 +39,5 @@
 #include "scan_slam/se2.hpp"
 #include "scan_slam/semantic_zone.hpp"
 #include "scan_slam/submap_grid.hpp"
+#include "scan_slam/thread_utils.hpp"
 #include "scan_slam/version.hpp"

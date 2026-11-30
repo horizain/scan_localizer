@@ -18,6 +18,8 @@
 #include <cmath>
 #include <utility>
 
+#include "scan_slam/thread_utils.hpp"
+
 namespace sloc
 {
 
@@ -499,6 +501,7 @@ PoseGraphStats MapperCore::optimizeGraph()
 
 OccupancyGrid MapperCore::buildGlobalMap() const
 {
+  const ScopedThreadName scoped_name("smap_mapbuild");
   if (keyframes_.empty()) {
     return OccupancyGrid{};
   }

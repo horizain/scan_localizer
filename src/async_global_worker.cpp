@@ -22,6 +22,7 @@
 #include <utility>
 
 #include "scan_slam/logging.hpp"
+#include "scan_slam/thread_utils.hpp"
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -133,6 +134,9 @@ bool AsyncGlobalWorker::wait_result(GlobalWorkerResult & out, int timeout_ms)
 
 void AsyncGlobalWorker::apply_thread_isolation()
 {
+  if (!cfg_.thread_name.empty()) {
+    (void)set_current_thread_name(cfg_.thread_name);
+  }
 #if defined(__linux__)
   std::vector<int> cpus;
   int nice_val = 0;

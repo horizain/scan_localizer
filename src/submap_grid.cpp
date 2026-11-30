@@ -18,6 +18,8 @@
 #include <cmath>
 #include <limits>
 
+#include "scan_slam/thread_utils.hpp"
+
 namespace sloc
 {
 
@@ -476,6 +478,7 @@ OccupancyGrid SubmapGrid::toOccupancyGrid() const
 
 std::shared_ptr<MapField> SubmapGrid::freezeToMapField(double sigma_m)
 {
+  const ScopedThreadName scoped_name("smap_mapbuild");
   finished_ = true;
   if (frozen_field_ && frozen_field_->valid()) {
     return frozen_field_;

@@ -29,6 +29,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -45,6 +46,7 @@ struct LoopWorkerConfig
   std::vector<int> cpu_affinity;  // Linux 绑核列表（空表示不绑核）
   int nice_value{10};             // Linux 降权 nice 值（0 表示不调整）
   std::size_t max_queued_results{64};
+  std::string thread_name{"smap_loop"};  // OS 线程名（Linux 最长 15 字符）
 };
 
 struct LoopCandidateSnapshot

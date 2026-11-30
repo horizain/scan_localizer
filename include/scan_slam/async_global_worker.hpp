@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -44,6 +45,7 @@ struct GlobalWorkerConfig
   double max_time_ms{220.0};       // 墙钟熔断预算 (ms)，<=0 表示不限
   std::vector<int> cpu_affinity;   // Linux 绑核列表（例如 RK3399 可设 {5} 或 {2, 3}）
   int nice_value{10};              // Linux 调度 nice 降权值（越大优先级越低，0 表示不调整）
+  std::string thread_name{"sloc_global"};  // OS 线程名（Linux 最长 15 字符）
 };
 
 struct GlobalWorkerResult
