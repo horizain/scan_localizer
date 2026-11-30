@@ -84,8 +84,15 @@ public:
   // 导出 ROS 标准左下角原点 OccupancyGrid（-1 未知 / 0 空闲 / 100 占据）
   OccupancyGrid toOccupancyGrid() const;
 
-  // 冻结子图并构建完整 MapField（EDT/SDF/似然场/滑窗最大值栈），供 B&B 闭环搜索
-  std::shared_ptr<MapField> freezeToMapField(double sigma_m = 0.20);
+  // 导出降采样至 target_res 的闭环专用 OccupancyGrid（将 2.5cm 建图与 5cm 闭环场解耦）
+  OccupancyGrid toOccupancyGridForLoop(double target_res) const;
+
+  // 冻结压缩：释放 float log_odds_ 与 observed_，仅保留 1 B/格量化概率表（内存降 83%）
+  void compressOnFreeze();
+
+  // 冻结子图并构建完整 MapField（target_res <= 0 时沿用建图分辨率）
+  std::shared_ptr<MapField> freezeToMapField(
+    double sigma_m = 0.20, double target_res = 0.0);
   bool finished() const {return finished_;}
   std::shared_ptr<MapField> cachedMapField() const {return frozen_field_;}
 
@@ -110,8 +117,9 @@ private:
   double origin_x_{0.0};
   double origin_y_{0.0};
   std::vector<float> log_odds_;
-  std::vector<std::uint8_t> prob_u8_;  // 量化概率缓存 [0..255]（零 exp() 查表）
+  std::vector<std::uint8_t> prob_u8_;  // 量化概率缓存 [0..254]（255 表示未观测，冻结后唯一保留）
   std::vector<std::uint8_t> observed_;
+  bool compressed_{false};
   int num_inserts_{0};
 
   bool finished_{false};

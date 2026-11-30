@@ -93,6 +93,8 @@ struct MapperConfig
   int loop_max_local_candidates{6};  // 每次闭环最多评估的局部候选子图数（取最优非共线约束）
   int loop_max_edges_per_check{2};   // 单次闭环最多添加的成对一致约束边数
   double map_field_sigma{0.20};      // 冻结子图 MapField 似然场尺度 (m)
+  double loop_map_resolution_m{0.05};  // 闭环 MapField 分辨率（与 2.5cm 建图解耦，降内存提速 4×）
+  int max_cached_loop_fields{32};      // 冻结子图 MapField LRU 常驻上限（<=0 不限制）
 
   // 大漂移无先验 B&B 全局闭环兜底参数（仅在局部宽窗未命中时按周期触发）
   bool enable_global_loop_fallback{true};
@@ -202,6 +204,7 @@ private:
   Scan preprocessScan(const Scan & raw_scan) const;
   bool shouldInsertKeyframe(const Pose2 & pose) const;
   int detectAndAddLoopClosures(int kf_id, bool allow_global_fallback);
+  void enforceLoopFieldLru(int keep_submap_id = -1);
   void rebuildSubmapSpatialHash();
   void indexFinishedSubmap(std::size_t sm_idx);
   Vec2 submapWorldCenter(std::size_t sm_idx) const;
@@ -229,6 +232,7 @@ private:
   std::size_t global_loop_closures_{0};
   std::deque<SubmapRecord> active_submaps_;
   std::vector<SubmapRecord> finished_submaps_;
+  std::deque<int> field_lru_order_;
   double spatial_cell_size_m_{8.0};
   std::unordered_map<std::int64_t, std::vector<std::size_t>> submap_spatial_hash_;
   std::vector<Keyframe> keyframes_;

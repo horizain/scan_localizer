@@ -73,6 +73,7 @@ void MapperCore::reset()
   global_loop_closures_ = 0;
   active_submaps_.clear();
   finished_submaps_.clear();
+  field_lru_order_.clear();
   submap_spatial_hash_.clear();
   keyframes_.clear();
   graph_.clear();
@@ -381,10 +382,17 @@ MapperUpdate MapperCore::processScanWithDelta(
   if (active_submaps_.front().grid->numInserts() >= cfg_.submap_num_scans) {
     SubmapRecord done = std::move(active_submaps_.front());
     active_submaps_.pop_front();
+    done.grid->compressOnFreeze();
     if (!cfg_.async_loop_closure) {
-      done.field = done.grid->freezeToMapField(cfg_.map_field_sigma);
+      done.field = done.grid->freezeToMapField(
+        cfg_.map_field_sigma, cfg_.loop_map_resolution_m);
+      if (done.field && done.field->valid()) {
+        field_lru_order_.push_back(done.id);
+      }
     }
+    const int frozen_id = done.id;
     finished_submaps_.push_back(std::move(done));
+    enforceLoopFieldLru(frozen_id);
     indexFinishedSubmap(finished_submaps_.size() - 1u);
     submap_just_frozen = true;
   }
@@ -451,6 +459,28 @@ void MapperCore::indexFinishedSubmap(std::size_t sm_idx)
   const int bx = static_cast<int>(std::floor(cw.x() / spatial_cell_size_m_));
   const int by = static_cast<int>(std::floor(cw.y() / spatial_cell_size_m_));
   submap_spatial_hash_[spatialBucketKey(bx, by)].push_back(sm_idx);
+}
+
+void MapperCore::enforceLoopFieldLru(int keep_submap_id)
+{
+  if (cfg_.max_cached_loop_fields <= 0) {
+    return;
+  }
+  const std::size_t cap = static_cast<std::size_t>(cfg_.max_cached_loop_fields);
+  while (field_lru_order_.size() > cap) {
+    const int evict_id = field_lru_order_.front();
+    field_lru_order_.pop_front();
+    if (evict_id == keep_submap_id) {
+      field_lru_order_.push_back(evict_id);
+      break;
+    }
+    for (auto & sm : finished_submaps_) {
+      if (sm.id == evict_id) {
+        sm.field.reset();
+        break;
+      }
+    }
+  }
 }
 
 void MapperCore::rebuildSubmapSpatialHash()
@@ -612,7 +642,7 @@ std::vector<PendingSubmapBuild> MapperCore::takePendingSubmapBuilds()
       sm.grid && !sm.grid->empty())
     {
       sm.build_dispatched = true;
-      out.push_back({sm.id, cfg_.map_field_sigma, sm.grid});
+      out.push_back({sm.id, cfg_.map_field_sigma, cfg_.loop_map_resolution_m, sm.grid});
     }
   }
   return out;
@@ -629,6 +659,8 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
       for (auto & sm : finished_submaps_) {
         if (sm.id == bf.first) {
           sm.field = bf.second;
+          field_lru_order_.push_back(sm.id);
+          enforceLoopFieldLru(sm.id);
           break;
         }
       }

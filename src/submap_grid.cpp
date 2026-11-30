@@ -61,7 +61,7 @@ void SubmapGrid::ensureBounds(
     origin_y_ = static_cast<double>(min_iy) * res;
     const std::size_t n = static_cast<std::size_t>(width_) * height_;
     log_odds_.assign(n, 0.0f);
-    prob_u8_.assign(n, 128u);
+    prob_u8_.assign(n, 255u);
     observed_.assign(n, 0);
     return;
   }
@@ -91,7 +91,7 @@ void SubmapGrid::ensureBounds(
 
   const std::size_t new_n = static_cast<std::size_t>(new_w) * new_h;
   std::vector<float> new_lo(new_n, 0.0f);
-  std::vector<std::uint8_t> new_p8(new_n, 128u);
+  std::vector<std::uint8_t> new_p8(new_n, 255u);
   std::vector<std::uint8_t> new_obs(new_n, 0);
 
   for (int y = 0; y < height_; ++y) {
@@ -121,7 +121,7 @@ void SubmapGrid::updateCell(int ix, int iy, float delta_l)
   const float lo = std::clamp(log_odds_[idx] + delta_l, l_min_, l_max_);
   log_odds_[idx] = lo;
   const double p = logOddsToProb(lo);
-  prob_u8_[idx] = static_cast<std::uint8_t>(std::clamp(std::lround(p * 255.0), 0L, 255L));
+  prob_u8_[idx] = static_cast<std::uint8_t>(std::clamp(std::lround(p * 254.0), 0L, 254L));
   observed_[idx] = 1;
 }
 
@@ -218,7 +218,11 @@ double SubmapGrid::probabilityAtCell(int ix, int iy) const
     return 0.5;
   }
   const std::size_t idx = static_cast<std::size_t>(iy) * width_ + ix;
-  return static_cast<double>(prob_u8_[idx]) * (1.0 / 255.0);
+  const std::uint8_t v = prob_u8_[idx];
+  if (v == 255u) {
+    return 0.5;
+  }
+  return static_cast<double>(v) * (1.0 / 254.0);
 }
 
 double SubmapGrid::probabilityAtWorld(
@@ -307,9 +311,10 @@ MatchResult SubmapGrid::matchScan(
               if (static_cast<unsigned>(gx) < static_cast<unsigned>(width_) &&
                 static_cast<unsigned>(gy) < static_cast<unsigned>(height_))
               {
-                sum_u8 += p8[static_cast<std::size_t>(gy) * width_ + gx];
+                const std::uint8_t v = p8[static_cast<std::size_t>(gy) * width_ + gx];
+                sum_u8 += (v == 255u) ? 127u : v;
               } else {
-                sum_u8 += 128u;
+                sum_u8 += 127u;
               }
             }
             const double dist_pen = pen_w * (
@@ -492,10 +497,13 @@ OccupancyGrid SubmapGrid::toOccupancyGrid() const
   grid.cells.assign(n, static_cast<std::int8_t>(-1));
 
   for (std::size_t i = 0; i < n; ++i) {
-    if (!observed_[i]) {
+    const std::uint8_t v = prob_u8_[i];
+    if (v == 255u) {
       continue;
     }
-    const double p = logOddsToProb(log_odds_[i]);
+    const double p = compressed_ ?
+      (static_cast<double>(v) * (1.0 / 254.0)) :
+      logOddsToProb(log_odds_[i]);
     if (p >= cfg_.occ_thresh) {
       grid.cells[i] = 100;
     } else if (p <= cfg_.free_thresh) {
@@ -505,14 +513,78 @@ OccupancyGrid SubmapGrid::toOccupancyGrid() const
   return grid;
 }
 
-std::shared_ptr<MapField> SubmapGrid::freezeToMapField(double sigma_m)
+OccupancyGrid SubmapGrid::toOccupancyGridForLoop(double target_res) const
+{
+  if (empty() || target_res <= cfg_.resolution * 1.15) {
+    return toOccupancyGrid();
+  }
+  const int factor = std::max(1, static_cast<int>(std::lround(target_res / cfg_.resolution)));
+  if (factor <= 1) {
+    return toOccupancyGrid();
+  }
+  const OccupancyGrid fine = toOccupancyGrid();
+  OccupancyGrid coarse;
+  coarse.resolution = cfg_.resolution * static_cast<double>(factor);
+  coarse.origin_x = fine.origin_x;
+  coarse.origin_y = fine.origin_y;
+  coarse.width = (fine.width + factor - 1) / factor;
+  coarse.height = (fine.height + factor - 1) / factor;
+  coarse.cells.assign(
+    static_cast<std::size_t>(coarse.width) * coarse.height, static_cast<std::int8_t>(-1));
+
+  for (int cy = 0; cy < coarse.height; ++cy) {
+    for (int cx = 0; cx < coarse.width; ++cx) {
+      bool any_occ = false;
+      bool any_free = false;
+      const int y0 = cy * factor;
+      const int x0 = cx * factor;
+      const int y1 = std::min(fine.height, y0 + factor);
+      const int x1 = std::min(fine.width, x0 + factor);
+      for (int y = y0; y < y1 && !any_occ; ++y) {
+        const std::size_t row = static_cast<std::size_t>(y) * fine.width;
+        for (int x = x0; x < x1; ++x) {
+          const std::int8_t c = fine.cells[row + static_cast<std::size_t>(x)];
+          if (c == 100) {
+            any_occ = true;
+            break;
+          } else if (c == 0) {
+            any_free = true;
+          }
+        }
+      }
+      std::int8_t val = -1;
+      if (any_occ) {
+        val = 100;
+      } else if (any_free) {
+        val = 0;
+      }
+      coarse.cells[static_cast<std::size_t>(cy) * coarse.width + cx] = val;
+    }
+  }
+  return coarse;
+}
+
+void SubmapGrid::compressOnFreeze()
+{
+  finished_ = true;
+  if (compressed_) {
+    return;
+  }
+  compressed_ = true;
+  std::vector<float>().swap(log_odds_);
+  std::vector<std::uint8_t>().swap(observed_);
+}
+
+std::shared_ptr<MapField> SubmapGrid::freezeToMapField(
+  double sigma_m, double target_res)
 {
   const ScopedThreadName scoped_name("smap_mapbuild");
-  finished_ = true;
+  compressOnFreeze();
   if (frozen_field_ && frozen_field_->valid()) {
     return frozen_field_;
   }
-  auto grid_ptr = std::make_shared<OccupancyGrid>(toOccupancyGrid());
+  auto grid_ptr = std::make_shared<OccupancyGrid>(
+    (target_res > 0.0) ? toOccupancyGridForLoop(target_res) : toOccupancyGrid());
   auto field = std::make_shared<MapField>();
   if (field->build(grid_ptr, sigma_m)) {
     frozen_field_ = field;
