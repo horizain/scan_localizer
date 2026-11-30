@@ -28,9 +28,10 @@ MapperCore::MapperCore(const MapperConfig & cfg)
   cfg_.scan_subsample = std::max(1, cfg_.scan_subsample);
   cfg_.imu_bias_alpha = std::clamp(cfg_.imu_bias_alpha, 0.001, 0.5);
   cfg_.max_gyro_bias = std::max(0.05, cfg_.max_gyro_bias);
+  loop_fine_matcher_ = std::make_shared<FieldGnMatcher>();
   loop_matcher_ = std::make_shared<ComposedMatcher>(
     std::make_shared<CorrelativeMatcher>(),
-    std::make_shared<FieldGnMatcher>());
+    loop_fine_matcher_);
 }
 
 void MapperCore::reset()
@@ -45,6 +46,8 @@ void MapperCore::reset()
   has_imu_delta_ = false;
   gyro_bias_ = 0.0;
   next_submap_id_ = 0;
+  loop_check_counter_ = 0;
+  global_loop_closures_ = 0;
   active_submaps_.clear();
   finished_submaps_.clear();
   keyframes_.clear();
@@ -208,7 +211,6 @@ MapperUpdate MapperCore::processScanWithDelta(
   const bool match_ok = mr.valid && mr.score >= cfg_.min_match_score;
   if (match_ok) {
     const Pose2 obs_world = sm_to_world * mr.pose;
-    // 将子图系观测协方差旋转至世界系
     const double rc = std::cos(sm_to_world.theta);
     const double rs = std::sin(sm_to_world.theta);
     Eigen::Matrix3d R_sm2w = Eigen::Matrix3d::Identity();
@@ -220,8 +222,6 @@ MapperUpdate MapperCore::processScanWithDelta(
     match_cov = R_world;
 
     if (cfg_.use_anisotropic_prior_fusion && has_odom) {
-      // 各向异性 MAP/EKF 融合：可观方向（如走廊侧墙法向）信任激光，
-      // 不可观退化方向（如长走廊沿轴 R≈12 m^2）自动保留里程计预测
       const double ds = std::hypot(pred_delta.x, pred_delta.y);
       const double dth = std::abs(pred_delta.theta);
       Cov3 P_prior = Cov3::Zero();
@@ -329,10 +329,15 @@ MapperUpdate MapperCore::processScanWithDelta(
     (kf_id % std::max(1, cfg_.loop_check_every_n_keyframes) == 0);
 
   if (loop_due) {
+    ++loop_check_counter_;
+    const bool global_due =
+      cfg_.enable_global_loop_fallback &&
+      (loop_check_counter_ % std::max(1, cfg_.global_loop_every_n_checks) == 0);
     if (cfg_.async_loop_closure) {
       out.loop_check_due = true;
+      out.global_loop_check_due = global_due;
     } else {
-      new_loops = detectAndAddLoopClosures(kf_id, scan);
+      new_loops = detectAndAddLoopClosures(kf_id, global_due);
       if (new_loops > 0) {
         graph_.optimize(cfg_.graph_opt);
         current_pose_ = graph_.nodePose(kf_id);
@@ -350,7 +355,8 @@ MapperUpdate MapperCore::processScanWithDelta(
   return out;
 }
 
-bool MapperCore::buildLoopJob(int kf_id, LoopJob & out) const
+bool MapperCore::buildLoopJob(
+  int kf_id, LoopJob & out, bool allow_global_fallback) const
 {
   if (!cfg_.enable_loop_closure ||
     finished_submaps_.empty() ||
@@ -382,6 +388,22 @@ bool MapperCore::buildLoopJob(int kf_id, LoopJob & out) const
   out.max_cov_eig = cfg_.loop_max_cov_eig;
   out.info_scale = cfg_.loop_info_scale;
 
+  out.allow_global_fallback = allow_global_fallback && cfg_.enable_global_loop_fallback;
+  out.global_beams_subsample = cfg_.global_loop_beams_subsample;
+  out.global_max_time_ms = cfg_.global_loop_max_time_ms;
+  out.global_min_score = cfg_.global_loop_min_score;
+  out.global_min_inlier_ratio = cfg_.global_loop_min_inlier_ratio;
+  out.global_min_visibility = cfg_.global_loop_min_visibility;
+  out.global_min_peak_margin = cfg_.global_loop_min_peak_margin;
+  out.global_max_candidates = cfg_.global_loop_max_candidates;
+
+  struct DistCand
+  {
+    double dist;
+    LoopCandidateSnapshot snap;
+  };
+  std::vector<DistCand> scored;
+
   for (const auto & sm : finished_submaps_) {
     if (cur_sm_id - sm.id < cfg_.loop_min_submap_gap) {
       continue;
@@ -399,7 +421,13 @@ bool MapperCore::buildLoopJob(int kf_id, LoopJob & out) const
       sm_to_world.x + c * sm_center_local.x() - s * sm_center_local.y(),
       sm_to_world.y + s * sm_center_local.x() + c * sm_center_local.y());
 
-    if ((cur_pose.trans() - sm_center_world).norm() > cfg_.loop_search_radius_m) {
+    const double dist = (cur_pose.trans() - sm_center_world).norm();
+    const bool local_ok = (dist <= cfg_.loop_search_radius_m);
+    const bool global_ok =
+      out.allow_global_fallback &&
+      (cfg_.global_loop_search_radius_m <= 0.0 || dist <= cfg_.global_loop_search_radius_m);
+
+    if (!local_ok && !global_ok) {
       continue;
     }
 
@@ -408,10 +436,16 @@ bool MapperCore::buildLoopJob(int kf_id, LoopJob & out) const
     snap.anchor_kf_id = sm.anchor_kf_id;
     snap.anchor_pose_at_creation = sm.anchor_pose_at_creation;
     snap.prior_in_sm = sm.anchor_pose_at_creation * (sm_anchor_opt.inverse() * cur_pose);
+    snap.local_window_eligible = local_ok;
+    snap.dist_to_prior = dist;
     snap.field = sm.field;
-    out.candidates.push_back(std::move(snap));
+    scored.push_back({dist, std::move(snap)});
   }
 
+  out.candidates.reserve(scored.size());
+  for (auto & item : scored) {
+    out.candidates.push_back(std::move(item.snap));
+  }
   return !out.candidates.empty();
 }
 
@@ -434,53 +468,23 @@ int MapperCore::applyLoopClosureEdges(const std::vector<PoseEdge2D> & edges)
   return added;
 }
 
-int MapperCore::detectAndAddLoopClosures(int kf_id, const Scan & scan)
+int MapperCore::detectAndAddLoopClosures(int kf_id, bool allow_global_fallback)
 {
   LoopJob job;
-  if (!buildLoopJob(kf_id, job)) {
+  if (!buildLoopJob(kf_id, job, allow_global_fallback)) {
     return 0;
   }
 
-  int added = 0;
-  for (const auto & cand : job.candidates) {
-    const MatchResult mr = loop_matcher_->match(
-      *cand.field, cand.prior_in_sm, scan, job.match_opt);
-    if (!mr.valid ||
-      mr.score < job.min_score ||
-      mr.inlier_ratio < job.min_inlier_ratio)
-    {
-      continue;
-    }
-    const Eigen::Matrix2d cov_block = mr.covariance.topLeftCorner(2, 2);
-    const Eigen::Matrix2d cov_xy = 0.5 * (cov_block + cov_block.transpose());
-    Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_cov(cov_xy);
-    if (eig_cov.info() != Eigen::Success) {
-      continue;
-    }
-    const double cov_min = std::max(1e-5, eig_cov.eigenvalues()(0));
-    const double cov_max = eig_cov.eigenvalues()(1);
-    if (cov_max > job.max_cov_eig || cov_max > 10.0 * cov_min) {
-        continue;
-    }
-
-    const BeamPhysicsStats bp = evaluate_beam_physics(
-      *cand.field, mr.pose, scan, job.match_opt.inlier_gate,
-      /*check_occupied=*/true);
-    if (bp.wall_visibility < job.min_visibility) {
-        continue;
-    }
-
-    PoseEdge2D loop_edge;
-    loop_edge.from_id = cand.anchor_kf_id;
-    loop_edge.to_id = kf_id;
-    loop_edge.measurement = cand.anchor_pose_at_creation.inverse() * mr.pose;
-    loop_edge.information = covarianceToInfo(mr.covariance, job.info_scale);
-    loop_edge.is_loop_closure = true;
-    graph_.addEdge(loop_edge);
-    ++added;
-    break;
+  const LoopWorkerResult res =
+    AsyncLoopWorker::evaluateJob(job, *loop_matcher_, *loop_fine_matcher_);
+  if (!res.found) {
+    return 0;
   }
-  return added;
+  graph_.addEdge(res.edge);
+  if (res.used_global_fallback) {
+    ++global_loop_closures_;
+  }
+  return 1;
 }
 
 PoseGraphStats MapperCore::optimizeGraph()

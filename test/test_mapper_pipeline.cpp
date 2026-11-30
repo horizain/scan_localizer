@@ -221,3 +221,62 @@ TEST(MapperPipelineTest, ResetInvalidatesInFlightAsyncJobs)
   EXPECT_EQ(d.num_loop_closures, 0u);
   EXPECT_EQ(d.num_finished_submaps, 0u);
 }
+
+TEST(MapperPipelineTest, AsyncGlobalLoopFallbackRecoversLargeDrift)
+{
+  const auto gt_map = sim::make_warehouse(0.05);
+  const auto traj = sim::make_warehouse_trajectory(/*laps=*/1, /*step_m=*/0.35);
+  ASSERT_GT(traj.size(), 90u);
+
+  std::mt19937 rng(5678);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.01;
+
+  std::vector<Pose2> world_poses = traj;
+  for (std::size_t i = 0; i < 12; ++i) {
+    world_poses.push_back(traj[i]);
+  }
+
+  MapperPipelineConfig pcfg;
+  pcfg.core.submap_num_scans = 24;
+  pcfg.core.keyframe_dist_m = 0.25;
+  pcfg.core.enable_loop_closure = true;
+  pcfg.core.async_loop_closure = true;
+  pcfg.core.loop_min_submap_gap = 2;
+  pcfg.core.loop_search_radius_m = 3.0;
+  pcfg.core.loop_window_lin = 1.2;
+  pcfg.core.loop_window_ang = 0.35;
+  pcfg.core.loop_check_every_n_keyframes = 2;
+  pcfg.core.enable_global_loop_fallback = true;
+  pcfg.core.global_loop_search_radius_m = 25.0;
+  pcfg.core.global_loop_every_n_checks = 1;
+  pcfg.core.global_loop_max_time_ms = 120.0;
+  pcfg.core.global_loop_max_candidates = 4;
+
+  MapperPipeline pipeline(pcfg);
+  const std::size_t jump_idx = traj.size() - 8;
+  Pose2 odom{0.0, 0.0, 0.0};
+
+  for (std::size_t i = 0; i < world_poses.size(); ++i) {
+    const double t = static_cast<double>(i) * 0.1;
+    if (i > 0) {
+      Pose2 d = world_poses[i - 1].inverse() * world_poses[i];
+      if (i == jump_idx) {
+        d = Pose2{4.2, -2.8, 0.87};
+      }
+      odom = odom * d;
+    }
+    pipeline.push_odom(t, odom);
+    (void)pipeline.process_scan(t, sim::make_scan(gt_map, world_poses[i], scfg, rng));
+    if (i >= traj.size()) {
+      (void)pipeline.wait_async_idle(5000);
+    }
+  }
+
+  ASSERT_TRUE(pipeline.wait_async_idle(10000));
+  const auto diag = pipeline.diagnostics();
+  EXPECT_GE(diag.worker_global_found, 1u);
+  EXPECT_GE(diag.num_loop_closures, 1u);
+}
