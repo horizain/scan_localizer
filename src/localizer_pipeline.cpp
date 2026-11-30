@@ -447,8 +447,9 @@ CoreOutput LocalizerPipeline::process_scan(
   bool have_odom = false;
   {
     std::lock_guard<std::mutex> slk(sensor_mtx_);
-    have_odom = odom_sync_.lookup(
+    const bool found = odom_sync_.lookup(
       stamp_s, odom_at_scan, cfg_.odom_timeout_s, odom_stale, stale_age_s);
+    have_odom = found && !odom_stale;
   }
   return process_scan_with_odom(
     stamp_s, active_scan, have_odom, odom_at_scan, false, nullptr);
@@ -472,6 +473,8 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
     active_scan_stamp_s_ = stamp_s;
     if (have_odom) {
       core_->on_odom(odom_at_scan);
+    } else {
+      core_->on_odom_unavailable();
     }
     {
       std::lock_guard<std::mutex> slk(sensor_mtx_);

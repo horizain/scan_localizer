@@ -34,6 +34,15 @@
 namespace sloc
 {
 
+enum class OdomLookupStatus
+{
+  kEmpty,
+  kInterpolated,
+  kExtrapolated,
+  kTooOld,
+  kTooNew,
+};
+
 struct OdomSample
 {
   double stamp_s{0.0};
@@ -91,30 +100,38 @@ public:
     }
   }
 
-  // 查询指定时刻的 SE(2) 里程计位姿（线性位置 + 航向最短弧插值）
-  bool lookup(
+  // 查询指定时刻的 SE(2) 里程计位姿与覆盖状态（双端校验欠覆/超期）
+  OdomLookupStatus lookup_status(
     double stamp_s, Pose2 & out,
-    double timeout_s, bool & stale, double & stale_age_s) const
+    double timeout_s, double & age_s) const
   {
-    stale = false;
-    stale_age_s = 0.0;
+    age_s = 0.0;
     if (buf_.empty()) {
-      return false;
+      return OdomLookupStatus::kEmpty;
     }
-    if (stamp_s > 0.0 && timeout_s > 0.0) {
-      const double age = stamp_s - buf_.back().stamp_s;
-      if (age > timeout_s) {
-        stale = true;
-        stale_age_s = age;
-      }
-    }
-    if (buf_.size() == 1 || stamp_s <= buf_.front().stamp_s) {
-      out = buf_.front().pose;
-      return true;
-    }
-    if (stamp_s >= buf_.back().stamp_s) {
+    if (stamp_s <= 0.0) {
       out = buf_.back().pose;
-      return true;
+      return OdomLookupStatus::kExtrapolated;
+    }
+    if (stamp_s < buf_.front().stamp_s) {
+      out = buf_.front().pose;
+      age_s = buf_.front().stamp_s - stamp_s;
+      if (timeout_s > 0.0 && age_s > timeout_s) {
+        return OdomLookupStatus::kTooOld;
+      }
+      return OdomLookupStatus::kExtrapolated;
+    }
+    if (stamp_s > buf_.back().stamp_s) {
+      out = buf_.back().pose;
+      age_s = stamp_s - buf_.back().stamp_s;
+      if (timeout_s > 0.0 && age_s > timeout_s) {
+        return OdomLookupStatus::kTooNew;
+      }
+      return OdomLookupStatus::kExtrapolated;
+    }
+    if (buf_.size() == 1) {
+      out = buf_.front().pose;
+      return OdomLookupStatus::kInterpolated;
     }
     for (std::size_t i = 0; i + 1 < buf_.size(); ++i) {
       const auto & a = buf_[i];
@@ -127,10 +144,29 @@ public:
           a.pose.x + alpha * (b.pose.x - a.pose.x),
           a.pose.y + alpha * (b.pose.y - a.pose.y),
           wrap_angle(a.pose.theta + alpha * dth));
-        return true;
+        return OdomLookupStatus::kInterpolated;
       }
     }
     out = buf_.back().pose;
+    return OdomLookupStatus::kInterpolated;
+  }
+
+  // 查询指定时刻的 SE(2) 里程计位姿（线性位置 + 航向最短弧插值）
+  bool lookup(
+    double stamp_s, Pose2 & out,
+    double timeout_s, bool & stale, double & stale_age_s) const
+  {
+    stale = false;
+    stale_age_s = 0.0;
+    double age = 0.0;
+    const OdomLookupStatus st = lookup_status(stamp_s, out, timeout_s, age);
+    if (st == OdomLookupStatus::kEmpty) {
+      return false;
+    }
+    if (st == OdomLookupStatus::kTooOld || st == OdomLookupStatus::kTooNew) {
+      stale = true;
+      stale_age_s = age;
+    }
     return true;
   }
 

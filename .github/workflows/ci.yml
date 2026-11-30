@@ -31,9 +31,11 @@ jobs:
           cmake --build /tmp/sloc_ci -j"$(nproc)"
           ctest --test-dir /tmp/sloc_ci --output-on-failure
 
-      - name: Verify blackbox offline inspector
+      - name: Verify blackbox offline inspector & acceptance drill
         run: |
           python3 -B test/test_inspect_blackbox.py -v
+          SCAN_SLAM_BENCHMARK_BIN=/tmp/sloc_ci/scan_slam_benchmark \
+            python3 -B test/test_run_acceptance_drill.py -v
 
   core-asan-ubsan:
     name: Core Unit Tests (ASan + UBSan)

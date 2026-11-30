@@ -181,6 +181,7 @@ public:
 
   // odom：odom 系 base 位姿（消息时刻）
   void on_odom(const Pose2 & odom_pose);
+  void on_odom_unavailable();
 
   // IMU：陀螺积分 yaw（任意固定系；首帧双锚定杜绝跳变）
   void on_imu_yaw(double integrated_yaw);

@@ -285,3 +285,57 @@ TEST(MapperPipelineTest, AsyncGlobalLoopFallbackRecoversLargeDrift)
   EXPECT_GT(diag.loop_cpu_ms, 0.0);
   EXPECT_GT(diag.mapbuild_cpu_ms, 0.0);
 }
+
+TEST(MapperPipelineTest, SaveMapPreservesRelativePoseAfterLastKeyframe)
+{
+  const auto gt_map = sim::make_warehouse(0.05);
+  std::mt19937 rng(4242);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.005;
+
+  MapperPipelineConfig pcfg;
+  pcfg.core.keyframe_dist_m = 0.50;
+  pcfg.core.keyframe_ang_rad = 0.50;
+  pcfg.core.enable_loop_closure = false;
+  pcfg.core.async_loop_closure = false;
+
+  MapperPipeline pipeline(pcfg);
+  const Pose2 p0(5.0, 5.0, 0.0);
+  const Pose2 p1(5.60, 5.0, 0.0);
+  const Pose2 p2(5.72, 5.0, 0.0);
+
+  pipeline.push_odom(0.0, Pose2(0.0, 0.0, 0.0));
+  auto u0 = pipeline.process_scan(0.0, sim::make_scan(gt_map, p0, scfg, rng));
+  ASSERT_TRUE(u0.keyframe_inserted);
+
+  pipeline.push_odom(0.5, Pose2(0.60, 0.0, 0.0));
+  auto u1 = pipeline.process_scan(0.5, sim::make_scan(gt_map, p1, scfg, rng));
+  ASSERT_TRUE(u1.keyframe_inserted);
+
+  // 未触发新关键帧的增量移动
+  pipeline.push_odom(0.6, Pose2(0.72, 0.0, 0.0));
+  auto u2 = pipeline.process_scan(0.6, sim::make_scan(gt_map, p2, scfg, rng));
+  ASSERT_FALSE(u2.keyframe_inserted);
+  const Pose2 pose_before_save = pipeline.pose();
+  const Pose2 tf_before_save = pipeline.map_to_odom();
+
+  const auto out_base = (std::filesystem::temp_directory_path() / "sloc_save_no_jump").string();
+  std::string err;
+  bool async_idle = false;
+  ASSERT_TRUE(pipeline.finalize_and_save_map(out_base, err, 2000, &async_idle)) << err;
+  EXPECT_TRUE(async_idle);
+
+  const Pose2 pose_after_save = pipeline.pose();
+  const Pose2 tf_after_save = pipeline.map_to_odom();
+  EXPECT_NEAR(pose_after_save.x, pose_before_save.x, 1e-4);
+  EXPECT_NEAR(pose_after_save.y, pose_before_save.y, 1e-4);
+  EXPECT_NEAR(pose_after_save.theta, pose_before_save.theta, 1e-4);
+  EXPECT_NEAR(tf_after_save.x, tf_before_save.x, 1e-4);
+  EXPECT_NEAR(tf_after_save.y, tf_before_save.y, 1e-4);
+
+  std::error_code ec;
+  std::filesystem::remove(out_base + ".yaml", ec);
+  std::filesystem::remove(out_base + ".pgm", ec);
+}

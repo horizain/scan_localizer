@@ -117,4 +117,37 @@ TEST(OdomSyncBufferTest, ComputeDeltaRejectsStaleTruncatedStartStamp)
   EXPECT_NEAR(delta.x, 0.5, 1e-6);
 }
 
+TEST(OdomSyncBufferTest, DetectsUnderflowAndDistinguishesLookupStatus)
+{
+  sloc::OdomSyncBuffer buf(10);
+  buf.push(10.0, sloc::Pose2(1.0, 0.0, 0.0));
+  buf.push(11.0, sloc::Pose2(2.0, 0.0, 0.0));
+
+  sloc::Pose2 out{};
+  double age = 0.0;
+  bool stale = false;
+
+  // 左端欠覆超过 timeout 必须标记 stale=true 且状态为 kTooOld
+  EXPECT_EQ(buf.lookup_status(1.0, out, 1.0, age), sloc::OdomLookupStatus::kTooOld);
+  EXPECT_NEAR(age, 9.0, 1e-9);
+  ASSERT_TRUE(buf.lookup(1.0, out, 1.0, stale, age));
+  EXPECT_TRUE(stale);
+  EXPECT_NEAR(age, 9.0, 1e-9);
+
+  // 有限外推在 timeout 内允许通过但状态为 kExtrapolated
+  EXPECT_EQ(buf.lookup_status(9.5, out, 1.0, age), sloc::OdomLookupStatus::kExtrapolated);
+  ASSERT_TRUE(buf.lookup(9.5, out, 1.0, stale, age));
+  EXPECT_FALSE(stale);
+
+  // 区间内为 kInterpolated
+  EXPECT_EQ(buf.lookup_status(10.5, out, 1.0, age), sloc::OdomLookupStatus::kInterpolated);
+  EXPECT_NEAR(out.x, 1.5, 1e-9);
+
+  // 右端超期为 kTooNew
+  EXPECT_EQ(buf.lookup_status(20.0, out, 1.0, age), sloc::OdomLookupStatus::kTooNew);
+  ASSERT_TRUE(buf.lookup(20.0, out, 1.0, stale, age));
+  EXPECT_TRUE(stale);
+  EXPECT_NEAR(age, 9.0, 1e-9);
+}
+
 }  // namespace

@@ -707,8 +707,9 @@ bool LocalizerNode::lookupOdomAt(
   if (stale) {
     RCLCPP_WARN_THROTTLE(
       get_logger(), *get_clock(), 2000,
-      "odom is stale by %.3f s (timeout=%.2f s)",
+      "odom is stale/out-of-range by %.3f s (timeout=%.2f s); falling back to odomless",
       stale_age_s, timeout_s);
+    return false;
   }
   return true;
 }
