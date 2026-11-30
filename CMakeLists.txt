@@ -117,6 +117,13 @@ target_link_libraries(scan_localizer_benchmark PRIVATE
 )
 target_compile_options(scan_localizer_benchmark PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
 
+add_executable(scan_mapper_benchmark test/benchmark_mapper.cpp)
+target_link_libraries(scan_mapper_benchmark PRIVATE
+  scan_localizer_core
+  scan_localizer_sim_lib
+)
+target_compile_options(scan_mapper_benchmark PRIVATE ${SCAN_LOCALIZER_WARN_FLAGS})
+
 add_executable(sim_map_export src/sim_map_export.cpp)
 target_link_libraries(sim_map_export PRIVATE
   scan_localizer_core
@@ -185,7 +192,7 @@ if(SLOC_BUILD_ROS)
     LIBRARY DESTINATION lib
     RUNTIME DESTINATION bin
   )
-  install(TARGETS scan_localizer_benchmark scan_localizer_sim sim_map_export
+  install(TARGETS scan_localizer_benchmark scan_mapper_benchmark scan_localizer_sim sim_map_export
     DESTINATION lib/${PROJECT_NAME}
   )
   install(PROGRAMS tools/inspect_blackbox.py tools/analyze_map_zones.py
