@@ -90,16 +90,20 @@ struct BnBNode
 };
 
 
-template<typename AngVec, typename EvalFn>
+template<typename AngVec, typename EvalFn, typename ElapsedFn>
 std::vector<BnBNode> build_frontier_seeds(
   const MapField & field,
   int K, int n_ang,
   int free_xmin, int free_xmax, int free_ymin, int free_ymax,
   const AngVec & ang,
-  EvalFn && eval_block_bound)
+  EvalFn && eval_block_bound,
+  bool use_time_budget,
+  double max_time_ms,
+  ElapsedFn && elapsed_ms,
+  bool & timed_out)
 {
-  // 在判别力更强的 frontier 层（默认 min(K,5)，超大图自动抬高）直接播种，
-  // 跳过顶层粗块大量 1.0 并列上界，再按上界降序执行深度优先 B&B。
+  // 在判别力更强的 frontier 层（默认 min(K,5)，总播种规模超限自动抬高）直接播种，
+  // 跳过顶层粗块大量 1.0 并列上界，并严格受墙钟预算约束防止慢平台播种阶段超时。
   int frontier_lv = std::min(K, 5);
   std::vector<std::pair<int, int>> active_blocks;
   while (true) {
@@ -116,7 +120,9 @@ std::vector<BnBNode> build_frontier_seeds(
         }
       }
     }
-    if (frontier_lv >= K || active_blocks.size() <= 512u) {
+    const std::size_t total_seeds =
+      static_cast<std::size_t>(n_ang) * active_blocks.size();
+    if (frontier_lv >= K || (active_blocks.size() <= 256u && total_seeds <= 32768u)) {
       break;
     }
     ++frontier_lv;
@@ -136,6 +142,10 @@ std::vector<BnBNode> build_frontier_seeds(
             static_cast<std::int16_t>(a),
             static_cast<std::uint8_t>(frontier_lv)});
       }
+    }
+    if (use_time_budget && ((a & 7) == 7) && elapsed_ms() >= 0.65 * max_time_ms) {
+      timed_out = true;
+      break;
     }
   }
 
@@ -358,10 +368,14 @@ GlobalResult global_correlative(
     };
 
   using Node = BnBNode;
+  bool timed_out = false;
   std::vector<Node> stack = build_frontier_seeds(
     field, K, n_ang, free_xmin, free_xmax, free_ymin, free_ymax,
-    ang, eval_block_bound);
-  if (stack.empty()) {return out;}
+    ang, eval_block_bound, use_time_budget, max_time_ms, elapsed_ms, timed_out);
+  if (stack.empty()) {
+    out.timed_out = timed_out;
+    return out;
+  }
 
     // NMS 判定阈值（用于区分多峰假设，防止同一峰相邻像素占满 top-K）
   constexpr double kNmsLinM = 0.50;
@@ -470,7 +484,6 @@ GlobalResult global_correlative(
 
     // 有序深度优先分支定界（零堆开销、强缓存局部性、紧预算下极早直达 L0）
   std::int64_t expanded = 0;
-  bool timed_out = false;
   std::int64_t next_time_check = 2048;
 
   stack.reserve(stack.size() + 64u);
