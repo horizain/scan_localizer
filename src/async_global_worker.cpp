@@ -83,7 +83,8 @@ void AsyncGlobalWorker::invalidate()
 }
 
 std::uint64_t AsyncGlobalWorker::submit(
-  double stamp_s, std::shared_ptr<const MapField> field, Scan scan)
+  double stamp_s, std::shared_ptr<const MapField> field, Scan scan,
+  double max_time_ms_override)
 {
   std::uint64_t id = 0;
   {
@@ -95,6 +96,7 @@ std::uint64_t AsyncGlobalWorker::submit(
     pending_job_.request_id = id;
     pending_job_.epoch = epoch_;
     pending_job_.stamp_s = stamp_s;
+    pending_job_.max_time_ms_override = max_time_ms_override;
     pending_job_.field = std::move(field);
     pending_job_.scan = std::move(scan);
     has_pending_ = true;
@@ -214,12 +216,15 @@ void AsyncGlobalWorker::worker_loop()
         (std::isfinite(local_cfg.ang_step) && local_cfg.ang_step > 0.0) ?
         local_cfg.ang_step :
         compute_adaptive_ang_step(*job.field, job.scan);
+      const double eff_max_time_ms =
+        (std::isfinite(job.max_time_ms_override) && job.max_time_ms_override >= 0.0) ?
+        job.max_time_ms_override : local_cfg.max_time_ms;
       gres = global_correlative(
         *job.field, job.scan,
         local_cfg.beams_subsample,
         ang_step,
         local_cfg.n_hypotheses,
-        local_cfg.max_time_ms);
+        eff_max_time_ms);
     }
     const auto t1 = std::chrono::steady_clock::now();
     const double elapsed_ms =

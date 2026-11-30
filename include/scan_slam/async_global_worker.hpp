@@ -62,9 +62,11 @@ public:
   AsyncGlobalWorker(const AsyncGlobalWorker &) = delete;
   AsyncGlobalWorker & operator=(const AsyncGlobalWorker &) = delete;
 
-  // 实时线程调用：提交全局重定位请求（若前一待处理槽尚未开始，直接覆盖防积压）
+  // 实时线程调用：提交全局重定位请求（若前一待处理槽尚未开始，直接覆盖防积压；
+  // max_time_ms_override >= 0 时仅对本次任务覆写墙钟预算，用于超时退避重试）
   std::uint64_t submit(
-    double stamp_s, std::shared_ptr<const MapField> field, Scan scan);
+    double stamp_s, std::shared_ptr<const MapField> field, Scan scan,
+    double max_time_ms_override = -1.0);
 
   // 实时线程调用：非阻塞拉取最新完成的重定位结果
   bool poll_result(GlobalWorkerResult & out);
@@ -88,6 +90,7 @@ private:
     std::uint64_t request_id{0};
     std::uint64_t epoch{0};
     double stamp_s{0.0};
+    double max_time_ms_override{-1.0};
     std::shared_ptr<const MapField> field;
     Scan scan;
   };

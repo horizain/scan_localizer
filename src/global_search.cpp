@@ -82,6 +82,117 @@ double compute_range_p90(const std::vector<Vec2> & valid_pts)
   return std::max(1.5, ranges[idx90]);
 }
 
+struct BnBNode
+{
+  float bound;
+  std::int16_t bx, by, aidx;
+  std::uint8_t level;
+  bool operator<(const BnBNode & o) const {return bound < o.bound;}
+};
+
+std::vector<BnBNode> select_dive_seeds(
+  const std::vector<BnBNode> & seed_buf, int topk)
+{
+  std::vector<BnBNode> dive_seeds;
+  if (seed_buf.empty()) {
+    return dive_seeds;
+  }
+  const std::size_t cand_pool = std::min<std::size_t>(seed_buf.size(), 128u);
+  const std::size_t max_dive = std::min<std::size_t>(
+    seed_buf.size(), static_cast<std::size_t>(std::max(8, topk * 2)));
+  std::vector<std::size_t> order(seed_buf.size());
+  for (std::size_t idx = 0; idx < seed_buf.size(); ++idx) {
+    order[idx] = idx;
+  }
+  std::partial_sort(
+    order.begin(),
+    order.begin() + static_cast<std::ptrdiff_t>(cand_pool),
+    order.end(),
+    [&](std::size_t a, std::size_t b) {
+      return seed_buf[a].bound > seed_buf[b].bound;
+    });
+  dive_seeds.reserve(max_dive);
+  for (std::size_t k = 0; k < cand_pool && dive_seeds.size() < max_dive; ++k) {
+    const BnBNode & cand = seed_buf[order[k]];
+    int same_xy = 0;
+    for (const auto & kept : dive_seeds) {
+      if (kept.bx == cand.bx && kept.by == cand.by) {
+        ++same_xy;
+      }
+    }
+    if (same_xy < 2) {
+      dive_seeds.push_back(cand);
+    }
+  }
+  if (dive_seeds.empty()) {
+    dive_seeds.push_back(seed_buf[order[0]]);
+  }
+  return dive_seeds;
+}
+
+template<typename AngVec, typename EvalFn, typename InsertFn>
+void run_dfs_dive(
+  const MapField & field,
+  const OccupancyGrid & grid,
+  const AngVec & ang,
+  const std::vector<BnBNode> & dive_seeds,
+  double & worst_kept,
+  std::int64_t & expanded,
+  EvalFn && eval_block_bound,
+  InsertFn && try_insert_leaf)
+{
+  const int W = grid.width;
+  for (const auto & seed : dive_seeds) {
+    const auto & A = ang[static_cast<std::size_t>(seed.aidx)];
+    int cur_bx = seed.bx;
+    int cur_by = seed.by;
+    for (int lv = static_cast<int>(seed.level); lv >= 1; --lv) {
+      const int child_level = lv - 1;
+      const int h = 1 << child_level;
+      int best_cbx = -1;
+      int best_cby = -1;
+      double best_csc = -1.0;
+      for (int dy = 0; dy < 2; ++dy) {
+        const int by = cur_by + dy * h;
+        if (by > A.dy_max || by + h - 1 < A.dy_min) {continue;}
+        for (int dx = 0; dx < 2; ++dx) {
+          const int bx = cur_bx + dx * h;
+          if (bx > A.dx_max || bx + h - 1 < A.dx_min) {continue;}
+          if (child_level == 0) {
+            const int8_t origin_cell = grid.cells[
+              static_cast<std::size_t>(by) * static_cast<std::size_t>(W) +
+              static_cast<std::size_t>(bx)];
+            if (origin_cell < 0 || origin_cell > 65) {continue;}
+            const double sc = eval_block_bound(
+              0, bx, by, A, std::max(0.10, worst_kept));
+            ++expanded;
+            if (sc > 0.10 && sc > worst_kept) {
+              try_insert_leaf(sc, bx, by, seed.aidx);
+            }
+          } else {
+            if (!field.hasFreeInBlock(bx, by, h)) {continue;}
+            const double sc = eval_block_bound(
+              child_level, bx, by, A, std::max(0.05, worst_kept));
+            ++expanded;
+            if (sc > best_csc) {
+              best_csc = sc;
+              best_cbx = bx;
+              best_cby = by;
+            }
+          }
+        }
+      }
+      if (child_level > 0) {
+        if (best_cbx < 0 || best_csc <= 0.05 || best_csc <= worst_kept) {
+          break;
+        }
+        cur_bx = best_cbx;
+        cur_by = best_cby;
+      }
+    }
+  }
+}
+
 }  // namespace
 
 // ============================================================================
@@ -281,14 +392,9 @@ GlobalResult global_correlative(
       return sc / n;
     };
 
-  struct Node
-  {
-    float bound;
-    std::int16_t bx, by, aidx;
-    std::uint8_t level;
-    bool operator<(const Node & o) const {return bound < o.bound;}
-  };
+  using Node = BnBNode;
   std::priority_queue<Node> pq;
+  std::vector<Node> dive_seeds;
 
     // 播种：顶层块（步长 2^K）覆盖自由空间边界框，并用 O(N) make_heap 建堆
   {
@@ -320,6 +426,10 @@ GlobalResult global_correlative(
               static_cast<std::uint8_t>(K)});
         }
       }
+    }
+    // 选取高分且空间分散的根块供初始 DFS Dive，提前建立 worst_kept 下界
+    if (K > 0) {
+      dive_seeds = select_dive_seeds(seed_buf, topk);
     }
     pq = std::priority_queue<Node>(std::less<Node>{}, std::move(seed_buf));
   }
@@ -438,9 +548,15 @@ GlobalResult global_correlative(
       update_bounds();
     };
 
-    // B&B 主循环（level==1 直接在展开阶段求精确叶分并入榜，省去 level-0 入堆/出堆与二次重算）
+    // 初始贪心深度下潜（DFS Dive）：提前产出 level-0 候选以激活剪枝与早停
   std::int64_t expanded = 0;
-  std::int64_t next_time_check = 2048;
+  bool timed_out = false;
+  run_dfs_dive(
+    field, *grid, ang, dive_seeds, worst_kept, expanded,
+    eval_block_bound, try_insert_leaf);
+
+    // B&B 主循环（level==1 直接在展开阶段求精确叶分并入榜，省去 level-0 入堆/出堆与二次重算）
+  std::int64_t next_time_check = expanded + 2048;
   while (!pq.empty()) {
     const Node nd = pq.top();
     pq.pop();
@@ -502,11 +618,14 @@ GlobalResult global_correlative(
       if ((!hyps.empty() && el >= 0.75 * max_time_ms) ||
         el >= max_time_ms)
       {
+        timed_out = true;
         break;  // 墙钟熔断：有候选时保留 25% 给精修；无候选时到总预算硬止损
       }
     }
     if (expanded > 30000000LL) {break;}        // 防御性上限
   }
+  out.timed_out = timed_out;
+  out.expanded_nodes = expanded;
   if (hyps.empty()) {return out;}
 
     // 每个假设：连续小窗口细修 + GN 亚像素抛光 + 全点集重评分
@@ -524,9 +643,11 @@ GlobalResult global_correlative(
   gn_opt.max_iterations = 10;
   for (std::size_t hi = 0; hi < hyps.size(); ++hi) {
     if (use_time_budget && hi >= 1u && elapsed_ms() >= max_time_ms) {
+      out.timed_out = true;
       break;
     }
     if (use_time_budget && hi >= min_polish && elapsed_ms() >= 0.90 * max_time_ms) {
+      out.timed_out = true;
       break;
     }
     const auto & hyp = hyps[hi];

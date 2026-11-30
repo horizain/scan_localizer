@@ -182,6 +182,7 @@ bool LocalizerPipeline::load_map(
   stable_tracking_count_ = 0;
   if (global_worker_) {global_worker_->invalidate();}
   retry_gate_.reset();
+  global_timeout_streak_ = 0;
   calib_monitor_.break_continuity();
   core_->set_map(field_);
   core_->set_matcher(matcher_);
@@ -232,6 +233,7 @@ void LocalizerPipeline::set_initial_pose(const Pose2 & pose, const Cov3 & cov)
   std::lock_guard<std::mutex> lk(state_mtx_);
   if (global_worker_) {global_worker_->invalidate();}
   retry_gate_.reset();
+  global_timeout_streak_ = 0;
   calib_monitor_.break_continuity();
   pending_hypotheses_.clear();
   global_alternates_.clear();
@@ -265,6 +267,7 @@ bool LocalizerPipeline::request_global(bool manual, double trigger_stamp_s)
     stable_tracking_count_ = 0;
     if (global_worker_) {global_worker_->invalidate();}
     retry_gate_.reset();
+    global_timeout_streak_ = 0;
     calib_monitor_.break_continuity();
     if (blackbox_) {
       double stamp_s = trigger_stamp_s;
@@ -323,6 +326,7 @@ void LocalizerPipeline::update_global_worker(const GlobalWorkerConfig & wcfg)
 {
   std::lock_guard<std::mutex> lk(state_mtx_);
   cfg_.global_worker = wcfg;
+  global_timeout_streak_ = 0;
   if (global_worker_) {
     global_worker_->update_config(wcfg);
   }
@@ -525,6 +529,7 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
     }
     if (out.state == LocState::TRACKING && out.accepted) {
       retry_gate_.reset();
+      global_timeout_streak_ = 0;
     }
     calib_monitor_.update(
       out.pose, odom_at_scan,
@@ -636,18 +641,40 @@ GlobalResult LocalizerPipeline::run_global_locked(
   GlobalResult g;
   if (cfg_.global_async && global_worker_) {
     GlobalWorkerResult wres;
-    if (global_worker_->poll_result(wres) && wres.result.valid) {
-      g = std::move(wres.result);
-      Pose2 odom_delta{};
-      bool has_delta = false;
-      {
-        std::lock_guard<std::mutex> slk(sensor_mtx_);
-        has_delta = odom_sync_.compute_delta(wres.stamp_s, cur_stamp_s, odom_delta);
+    if (global_worker_->poll_result(wres)) {
+      if (wres.result.valid) {
+        global_timeout_streak_ = 0;
+        g = std::move(wres.result);
+        Pose2 odom_delta{};
+        bool has_delta = false;
+        {
+          std::lock_guard<std::mutex> slk(sensor_mtx_);
+          has_delta = odom_sync_.compute_delta(wres.stamp_s, cur_stamp_s, odom_delta);
+        }
+        if (has_delta) {
+          OdomSyncBuffer::extrapolate_global_result(g, odom_delta);
+        }
+      } else {
+        if (wres.result.timed_out) {
+          global_timeout_streak_ = std::min(global_timeout_streak_ + 1, 4);
+        }
+        const double next_budget_ms = effective_global_budget_ms_locked();
+        if (cur_stamp_s < last_global_fail_log_s_ ||
+          (cur_stamp_s - last_global_fail_log_s_) >= 1.0)
+        {
+          last_global_fail_log_s_ = cur_stamp_s;
+          log_message(
+            LogLevel::kWarn, "LocalizerPipeline",
+            "async global search returned invalid result (elapsed_ms=" +
+            std::to_string(wres.elapsed_ms) +
+            ", timed_out=" + std::string(wres.result.timed_out ? "true" : "false") +
+            ", expanded=" + std::to_string(wres.result.expanded_nodes) +
+            ", timeout_streak=" + std::to_string(global_timeout_streak_) +
+            ", next_budget_ms=" + std::to_string(next_budget_ms) + ")");
+        }
       }
-      if (has_delta) {
-        OdomSyncBuffer::extrapolate_global_result(g, odom_delta);
-      }
-    } else {
+    }
+    if (!g.valid) {
       Pose2 cur_odom{};
       bool has_cur = false;
       {
@@ -658,7 +685,8 @@ GlobalResult LocalizerPipeline::run_global_locked(
           cur_stamp_s, has_cur, cur_odom, global_worker_->is_busy(),
           cfg_.global_retry_cooldown_s, cfg_.global_retry_move_m))
       {
-        global_worker_->submit(cur_stamp_s, field_, scan);
+        global_worker_->submit(
+          cur_stamp_s, field_, scan, effective_global_budget_ms_locked());
         retry_gate_.mark_submitted(cur_stamp_s, has_cur, cur_odom);
       }
       return out;
@@ -666,7 +694,12 @@ GlobalResult LocalizerPipeline::run_global_locked(
   } else {
     const double ang_step = compute_adaptive_ang_step(*field_, scan);
     g = global_correlative(
-      *field_, scan, 3, ang_step, 8, cfg_.global_worker.max_time_ms);
+      *field_, scan, 3, ang_step, 8, effective_global_budget_ms_locked());
+    if (g.valid) {
+      global_timeout_streak_ = 0;
+    } else if (g.timed_out) {
+      global_timeout_streak_ = std::min(global_timeout_streak_ + 1, 4);
+    }
   }
   if (!g.valid) {return out;}
 
@@ -678,6 +711,17 @@ GlobalResult LocalizerPipeline::run_global_locked(
     }
   }
   return g;
+}
+
+double LocalizerPipeline::effective_global_budget_ms_locked() const
+{
+  const double base = cfg_.global_worker.max_time_ms;
+  if (!std::isfinite(base) || base <= 0.0 || global_timeout_streak_ <= 0) {
+    return base;
+  }
+  const double mult = static_cast<double>(1 << std::min(global_timeout_streak_, 4));
+  const double cap = std::max(6000.0, base * 4.0);
+  return std::min(base * mult, cap);
 }
 
 void LocalizerPipeline::sync_effective_config_locked()

@@ -155,4 +155,41 @@ TEST(LocalizerPipelineTest, ConcurrentOdomImuAndScanNoDataRace)
   sensor_thr.join();
 }
 
+TEST(LocalizerPipelineTest, AsyncGlobalRecoversUnderTightInitialBudget)
+{
+  const auto grid = sloc::sim::make_warehouse(0.05);
+  sloc::PipelineConfig cfg;
+  cfg.global_async = true;
+  cfg.global_worker.max_time_ms = 5.0;
+  cfg.global_worker.n_hypotheses = 6;
+  cfg.global_retry_cooldown_s = 0.05;
+
+  sloc::LocalizerPipeline pipe(cfg);
+  ASSERT_TRUE(pipe.load_map(grid));
+  ASSERT_TRUE(pipe.request_global(true, 1.0));
+
+  std::mt19937 rng(73);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.noise_std = 0.01;
+  const sloc::Pose2 gt(6.0, 5.0, 0.7);
+  const auto scan = sloc::sim::make_scan(grid, gt, scfg, rng);
+
+  bool recovered = false;
+  sloc::CoreOutput last_out;
+  for (int i = 0; i < 60; ++i) {
+    const double t = 1.0 + 0.05 * static_cast<double>(i);
+    pipe.push_odom(t, sloc::Pose2(0.0, 0.0, 0.0));
+    last_out = pipe.process_scan(t, scan);
+    if (last_out.state == sloc::LocState::TRACKING && last_out.accepted) {
+      recovered = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  ASSERT_TRUE(recovered);
+  EXPECT_LT(std::hypot(last_out.pose.x - gt.x, last_out.pose.y - gt.y), 0.35);
+  EXPECT_LT(std::abs(sloc::wrap_angle(last_out.pose.theta - gt.theta)), 0.25);
+}
+
 }  // namespace

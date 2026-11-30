@@ -161,6 +161,7 @@ public:
 
 private:
   GlobalResult run_global_locked(const Scan & scan, double cur_stamp_s);
+  double effective_global_budget_ms_locked() const;
   void sync_effective_config_locked();
 
   PipelineConfig cfg_;
@@ -202,6 +203,8 @@ private:
   bool last_zone_manual_global_{false};
   double last_pose_persist_s_{-1e18};
   double active_scan_stamp_s_{0.0};
+  int global_timeout_streak_{0};
+  double last_global_fail_log_s_{-1e18};
 };
 
 }  // namespace sloc

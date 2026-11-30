@@ -23,6 +23,7 @@
 //   ComposedMatcher         Correlative(捕获) → FieldGn(精修)：两级流水线
 //   GlobalCorrelative       金字塔 max-pool 全局搜索（冷启动重定位）
 // ============================================================================
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -142,6 +143,8 @@ struct GlobalResult
   Pose2 pose;
   double score{0.0};
   bool valid{false};
+  bool timed_out{false};
+  std::int64_t expanded_nodes{0};
     // 重复结构环境（货架阵列等）会给出多个高分假设：交给后续帧确认
   std::vector<Pose2> alternates;
 };
