@@ -66,6 +66,7 @@ struct PendingSubmapBuild
 {
   int submap_id{0};
   double sigma_m{0.20};
+  double target_res{0.05};
   std::shared_ptr<const SubmapGrid> grid;
 };
 

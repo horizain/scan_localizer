@@ -151,7 +151,10 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
     if (!pb.grid || pb.grid->empty()) {
       continue;
     }
-    auto occ = std::make_shared<OccupancyGrid>(pb.grid->toOccupancyGrid());
+    auto occ = std::make_shared<OccupancyGrid>(
+          (pb.target_res > 0.0) ?
+          pb.grid->toOccupancyGridForLoop(pb.target_res) :
+          pb.grid->toOccupancyGrid());
     auto field = std::make_shared<MapField>();
     if (field->build(occ, pb.sigma_m)) {
       res.built_fields.emplace_back(pb.submap_id, std::move(field));

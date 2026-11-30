@@ -152,3 +152,35 @@ TEST(SubmapGridTest, HighRes25mmCoarseToFineMatchAndQuantizedProbAccuracy)
   EXPECT_LT(std::hypot(res.pose.x - query.x, res.pose.y - query.y), 0.04);
   EXPECT_LT(std::abs(wrap_angle(res.pose.theta - query.theta)), 0.02);
 }
+
+TEST(SubmapGridTest, FreezeCompressionAndLoopResolutionDecoupling)
+{
+  const auto wh = sim::make_warehouse(0.025);
+  std::mt19937 rng(19);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+
+  SubmapConfig sc;
+  sc.resolution = 0.025;
+  SubmapGrid sm(1, Pose2{6.0, 18.0, 0.0}, sc);
+  for (int k = 0; k < 5; ++k) {
+    const Pose2 pk(6.0 + 0.1 * k, 18.0, 0.0);
+    sm.insertScan(pk, sim::make_scan(wh, pk, scfg, rng));
+  }
+
+  const OccupancyGrid before = sm.toOccupancyGrid();
+  const auto field = sm.freezeToMapField(0.20, 0.05);
+  ASSERT_TRUE(field && field->valid());
+  EXPECT_NEAR(field->grid().resolution, 0.05, 1e-6);
+
+  const OccupancyGrid after = sm.toOccupancyGrid();
+  ASSERT_EQ(before.cells.size(), after.cells.size());
+  int mismatch = 0;
+  for (std::size_t i = 0; i < before.cells.size(); ++i) {
+    if (before.cells[i] != after.cells[i]) {
+      ++mismatch;
+    }
+  }
+  EXPECT_EQ(mismatch, 0);
+}
