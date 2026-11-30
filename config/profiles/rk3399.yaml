@@ -10,6 +10,7 @@
     scan_subsample: 2                 # 每 2 束取 1，单帧耗时减半且精度损失 <1mm
     global_worker_nice: 15            # 后台全局搜索强降权，避免与激光驱动/控制抢占调度
     global_worker_cpu_affinity: [0, 1]  # 绑定小核，避免抢占主定位跟踪大核
+    global_beams_subsample: 5         # RK3399 小核专属：高密激光粗搜降采样，提升大图 B&B 展开吞吐
     global_max_time_ms: 3000.0        # 低优先级异步小核重定位预算（防大图首检即超时截断无候选）
     global_retry_cooldown_s: 1.5      # 最小重试间隔，防止失锁时死循环打满小核
     global_retry_move_m: 0.15         # 静止或微动时不重复触发全局重定位

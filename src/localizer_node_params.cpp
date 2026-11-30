@@ -108,6 +108,7 @@ void LocalizerNode::declareParameters()
   declare_parameter<double>("ndt_voxel", ndt_voxel_);
   declare_parameter<bool>("use_global_search", use_global_search_);
   declare_parameter<bool>("global_async", global_async_);
+  declare_parameter<int>("global_beams_subsample", global_beams_subsample_);
   declare_parameter<double>("global_max_time_ms", global_max_time_ms_);
   declare_parameter<int>("global_worker_nice", global_worker_nice_);
   declare_parameter<std::vector<int64_t>>(
@@ -239,6 +240,8 @@ bool LocalizerNode::readAndValidateParameters()
   const double ndt_voxel = get_parameter("ndt_voxel").as_double();
   const bool use_global_search = get_parameter("use_global_search").as_bool();
   const bool global_async = get_parameter("global_async").as_bool();
+  const int global_beams_subsample =
+    static_cast<int>(get_parameter("global_beams_subsample").as_int());
   const double global_max_time_ms =
     get_parameter("global_max_time_ms").as_double();
   const int global_worker_nice =
@@ -359,6 +362,7 @@ bool LocalizerNode::readAndValidateParameters()
     !isFiniteNonNegative(scan_self_crop_radius) ||
     !isFiniteNonNegative(scan_outlier_radius) ||
     !isFiniteNonNegative(pose_persist_interval_s) ||
+    global_beams_subsample < 1 ||
     !isFiniteNonNegative(global_max_time_ms) ||
     !isFinitePositive(max_imu_dt) || !isFinitePositive(odom_timeout) ||
     !isFiniteNonNegative(scan_timeout) ||
@@ -429,6 +433,7 @@ bool LocalizerNode::readAndValidateParameters()
   ndt_voxel_ = ndt_voxel;
   use_global_search_ = use_global_search;
   global_async_ = global_async;
+  global_beams_subsample_ = global_beams_subsample;
   global_max_time_ms_ = global_max_time_ms;
   global_worker_nice_ = global_worker_nice;
   global_worker_cpu_affinity_ = std::move(global_worker_cpu_affinity);
@@ -480,6 +485,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   std::lock_guard<std::mutex> lk(state_mtx_);
   CoreConfig next_cfg = core_cfg_;
   bool next_use_global = use_global_search_;
+  int next_global_beams_subsample = global_beams_subsample_;
   double next_global_max_time_ms = global_max_time_ms_;
   int next_global_worker_nice = global_worker_nice_;
   std::vector<int> next_cpu_affinity = global_worker_cpu_affinity_;
@@ -691,6 +697,13 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
       next_tf_lookup_timeout = v;
     } else if (name == "use_global_search") {
       next_use_global = p.as_bool();
+    } else if (name == "global_beams_subsample") {
+      const int v = static_cast<int>(p.as_int());
+      if (v < 1) {
+        return reject("global_beams_subsample must be >= 1");
+      }
+      next_global_beams_subsample = v;
+      worker_changed = true;
     } else if (name == "global_max_time_ms") {
       const double v = p.as_double();
       if (!isFiniteNonNegative(v)) {
@@ -904,6 +917,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
   matcher_name_ = next_matcher;
   core_cfg_ = next_cfg;
   use_global_search_ = next_use_global;
+  global_beams_subsample_ = next_global_beams_subsample;
   global_max_time_ms_ = next_global_max_time_ms;
   global_worker_nice_ = next_global_worker_nice;
   global_worker_cpu_affinity_ = std::move(next_cpu_affinity);
@@ -941,7 +955,7 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
       odom_timeout_, pose_persist_interval_s_, semantic_zones_strict_hash_);
     if (worker_changed) {
       GlobalWorkerConfig wcfg;
-      wcfg.beams_subsample = 3;
+      wcfg.beams_subsample = global_beams_subsample_;
       wcfg.ang_step = 0.0;
       wcfg.n_hypotheses = 8;
       wcfg.max_time_ms = global_max_time_ms_;

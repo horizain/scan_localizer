@@ -705,7 +705,8 @@ GlobalResult LocalizerPipeline::run_global_locked(
     const ThreadCpuTimer global_cpu;
     const double ang_step = compute_adaptive_ang_step(*field_, scan);
     g = global_correlative(
-      *field_, scan, 3, ang_step, 8, effective_global_budget_ms_locked());
+      *field_, scan, std::max(1, cfg_.global_worker.beams_subsample),
+      ang_step, 8, effective_global_budget_ms_locked());
     last_sync_global_cpu_ms_ = global_cpu.elapsed_ms();
     if (g.valid) {
       global_timeout_streak_ = 0;

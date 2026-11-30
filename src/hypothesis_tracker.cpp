@@ -736,8 +736,12 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
         }
         const bool ambiguous = competing_eff >= 0.0 &&
           (best.eff_score - competing_eff) < cfg_.hyp_ambiguity_margin;
+        // 搜索中途超时（未穷举全图）且最优候选未达高置信度门槛时，
+        // 转入多假设队列待后续观测或重试确认，防止半途截断的弱假峰直接锁定 TRACKING。
+        const bool timed_out_weak = gres.timed_out &&
+          (best.eff_score < cfg_.hyp_min_score || best.inlier < cfg_.hyp_min_inlier);
 
-        if (ambiguous) {
+        if (ambiguous || timed_out_weak) {
           clear_hypotheses();
           const double p_bg = std::clamp(cfg_.min_score, 0.10, 0.60);
           const double keep_floor = std::max(cfg_.min_score, best.eff_score - 0.20);

@@ -113,7 +113,7 @@ PipelineConfig LocalizerNode::buildPipelineConfigLocked() const
   pcfg.map_release_before_load = map_release_before_load_;
   pcfg.use_global_search = use_global_search_;
   pcfg.global_async = global_async_;
-  pcfg.global_worker.beams_subsample = 3;
+  pcfg.global_worker.beams_subsample = global_beams_subsample_;
   pcfg.global_worker.ang_step = 0.0;
   pcfg.global_worker.n_hypotheses = 8;
   pcfg.global_worker.max_time_ms = global_max_time_ms_;
