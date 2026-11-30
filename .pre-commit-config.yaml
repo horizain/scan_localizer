@@ -1,0 +1,18 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-xml
+
+  - repo: local
+    hooks:
+      - id: scan-slam-ament-lint
+        name: scan_slam ament lint checks
+        entry: tools/check_lint.sh
+        language: script
+        pass_filenames: false
+        always_run: false
+        files: '\.(cpp|hpp|h|py|xml)$|CMakeLists\.txt$'
