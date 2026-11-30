@@ -152,7 +152,7 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
       continue;
     }
     auto occ = std::make_shared<OccupancyGrid>(
-          (pb.target_res > 0.0) ?
+      (pb.target_res > 0.0) ?
           pb.grid->toOccupancyGridForLoop(pb.target_res) :
           pb.grid->toOccupancyGrid());
     auto field = std::make_shared<MapField>();
