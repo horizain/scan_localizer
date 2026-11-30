@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include "scan_slam/localizer_pipeline.hpp"
-#include "global_retry_budget.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -22,6 +21,7 @@
 #include <sstream>
 #include <utility>
 
+#include "global_retry_budget.hpp"
 #include "scan_slam/logging.hpp"
 #include "scan_slam/thread_utils.hpp"
 
@@ -681,14 +681,14 @@ GlobalResult LocalizerPipeline::run_global_locked(
         }
         std::ostringstream result_log;
         result_log << "id=" << wres.request_id << " timed_out=" << g.timed_out
-          << " expanded=" << g.expanded_nodes << " raw_score=" << g.score
-          << " raw_pose=" << raw_pose.x << "," << raw_pose.y << "," << raw_pose.theta
-          << " odom_ok=" << has_delta << " odom_delta=" << odom_delta.x << ","
-          << odom_delta.y << "," << odom_delta.theta << " pose=" << g.pose.x << ","
-          << g.pose.y << "," << g.pose.theta << " alternates=" << g.alternates.size()
-          << " age_s=" << cur_stamp_s - wres.stamp_s
-          << " timeout_streak=" << global_timeout_streak_
-          << " next_budget_ms=" << effective_global_budget_ms_locked();
+                   << " expanded=" << g.expanded_nodes << " raw_score=" << g.score
+                   << " raw_pose=" << raw_pose.x << "," << raw_pose.y << "," << raw_pose.theta
+                   << " odom_ok=" << has_delta << " odom_delta=" << odom_delta.x << ","
+                   << odom_delta.y << "," << odom_delta.theta << " pose=" << g.pose.x << ","
+                   << g.pose.y << "," << g.pose.theta << " alternates=" << g.alternates.size()
+                   << " age_s=" << cur_stamp_s - wres.stamp_s
+                   << " timeout_streak=" << global_timeout_streak_
+                   << " next_budget_ms=" << effective_global_budget_ms_locked();
         log_message(LogLevel::kInfo, "GLOBAL_RESULT", result_log.str());
       } else {
         const double next_budget_ms = effective_global_budget_ms_locked();

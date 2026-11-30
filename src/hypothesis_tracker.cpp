@@ -20,13 +20,12 @@
 #include <cmath>
 #include <limits>
 #include <sstream>
-
-#include "scan_slam/logging.hpp"
 #include <utility>
 #include <vector>
 
 #include "localizer_core_internal.hpp"
 #include "scan_slam/localizer_core.hpp"
+#include "scan_slam/logging.hpp"
 
 namespace sloc
 {
