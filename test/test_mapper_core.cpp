@@ -280,3 +280,39 @@ TEST(MapperCoreTest, GlobalBnbFallbackRecoversLargeOdometryDrift)
   EXPECT_GE(mapper_global.numGlobalLoopClosures(), 1u);
   EXPECT_GE(mapper_global.numLoopClosures(), 1u);
 }
+
+TEST(MapperCoreTest, FourDimEkfImuBiasFastConvergence)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  const auto traj = sim::make_warehouse_trajectory(1, 0.30);
+  std::mt19937 rng(42);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.01;
+
+  MapperConfig cfg;
+  cfg.use_imu = true;
+  cfg.enable_loop_closure = false;
+  cfg.submap_num_scans = 40;
+  MapperCore mapper(cfg);
+
+  constexpr double kDt = 0.10;
+  constexpr double kTrueBias = 0.08;
+  Pose2 odom{0.0, 0.0, 0.0};
+  for (std::size_t i = 0; i < std::min<std::size_t>(traj.size(), 45u); ++i) {
+    Pose2 delta{};
+    if (i > 0) {
+      delta = traj[i - 1].inverse() * traj[i];
+      const double true_wz = delta.theta / kDt;
+      mapper.onImuGyro(true_wz + kTrueBias, kDt);
+      // 模拟 15% 轮式旋转打滑
+      delta.theta = wrap_angle(delta.theta * 1.15);
+      odom = odom * delta;
+    }
+    const auto scan = sim::make_scan(wh, traj[i], scfg, rng);
+    (void)mapper.processScan(static_cast<double>(i) * kDt, scan, odom);
+  }
+  // 4D EKF 应在 45 帧内快速精准收敛零偏（远快于旧一阶 EMA）
+  EXPECT_NEAR(mapper.gyroBias(), kTrueBias, 0.008);
+}

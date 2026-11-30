@@ -34,6 +34,21 @@ MapperCore::MapperCore(const MapperConfig & cfg)
   loop_matcher_ = std::make_shared<ComposedMatcher>(
     std::make_shared<CorrelativeMatcher>(),
     loop_fine_matcher_);
+  P4_ = Eigen::Matrix4d::Zero();
+  P4_(0, 0) = 1e-4;
+  P4_(1, 1) = 1e-4;
+  P4_(2, 2) = 1e-4;
+  P4_(3, 3) = std::max(1e-6, cfg_.gyro_bias_init_var);
+}
+
+void MapperCore::resetPoseCovarianceKeepBias()
+{
+  const double bg_var = std::max(1e-9, P4_(3, 3));
+  P4_ = Eigen::Matrix4d::Zero();
+  P4_(0, 0) = 1e-4;
+  P4_(1, 1) = 1e-4;
+  P4_(2, 2) = 1e-4;
+  P4_(3, 3) = bg_var;
 }
 
 void MapperCore::reset()
@@ -47,6 +62,11 @@ void MapperCore::reset()
   imu_dt_accum_ = 0.0;
   has_imu_delta_ = false;
   gyro_bias_ = 0.0;
+  P4_ = Eigen::Matrix4d::Zero();
+  P4_(0, 0) = 1e-4;
+  P4_(1, 1) = 1e-4;
+  P4_(2, 2) = 1e-4;
+  P4_(3, 3) = std::max(1e-6, cfg_.gyro_bias_init_var);
   next_submap_id_ = 0;
   loop_check_counter_ = 0;
   global_loop_closures_ = 0;
@@ -207,6 +227,31 @@ MapperUpdate MapperCore::processScanWithDelta(
   mopt.huber_delta = cfg_.match_huber_delta;
   mopt.max_iterations = cfg_.match_max_iterations;
 
+  // 增量位姿 + 陀螺零偏 4D 各向异性 EKF 预测 [x, y, theta, b_g]
+  // 位姿块采用单步增量先验避免长走廊跨帧 y-theta 虚假耦合，b_g 块持续跨帧传播并经 -dt 耦合至航向
+  const double ds = std::hypot(pred_delta.x, pred_delta.y);
+  const double dth = std::abs(pred_delta.theta);
+  const double q_trans = has_odom ?
+    (cfg_.prior_trans_var + 0.01 * ds * ds) : 0.04;
+  const double q_rot = use_imu_step ?
+    (cfg_.imu_rot_var_per_rad * (dth + step_imu_dt)) :
+    (has_odom ? (cfg_.prior_rot_var + 0.02 * dth * dth) : 0.04);
+
+  const double bg_var_pred = std::clamp(
+    P4_(3, 3) + (use_imu_step ? std::max(0.0, cfg_.gyro_bias_rw_var_per_s) * step_imu_dt : 0.0),
+    1e-7, 0.25);
+
+  Eigen::Matrix4d P4_pred = Eigen::Matrix4d::Zero();
+  P4_pred(0, 0) = q_trans;
+  P4_pred(1, 1) = q_trans;
+  P4_pred(2, 2) = q_rot;
+  P4_pred(3, 3) = bg_var_pred;
+  if (use_imu_step) {
+    P4_pred(2, 2) += step_imu_dt * step_imu_dt * bg_var_pred;
+    P4_pred(2, 3) = -step_imu_dt * bg_var_pred;
+    P4_pred(3, 2) = -step_imu_dt * bg_var_pred;
+  }
+
   const MatchResult mr = primary_sm.grid->matchScan(prior_in_sm, scan, mopt);
   Pose2 est_world = prior_world;
   Cov3 match_cov = Cov3::Identity() * 0.04;
@@ -220,48 +265,62 @@ MapperUpdate MapperCore::processScanWithDelta(
     R_sm2w(0, 1) = -rs;
     R_sm2w(1, 0) = rs;
     R_sm2w(1, 1) = rc;
-    const Cov3 R_world = R_sm2w * mr.covariance * R_sm2w.transpose();
+    const Cov3 R_world = 0.5 * (
+      R_sm2w * mr.covariance * R_sm2w.transpose() +
+      (R_sm2w * mr.covariance * R_sm2w.transpose()).transpose());
     match_cov = R_world;
 
-    if (cfg_.use_anisotropic_prior_fusion && has_odom) {
-      const double ds = std::hypot(pred_delta.x, pred_delta.y);
-      const double dth = std::abs(pred_delta.theta);
-      Cov3 P_prior = Cov3::Zero();
-      P_prior(0, 0) = cfg_.prior_trans_var + 0.01 * ds * ds;
-      P_prior(1, 1) = cfg_.prior_trans_var + 0.01 * ds * ds;
-      P_prior(2, 2) = cfg_.prior_rot_var + 0.02 * dth * dth;
-
+    if (cfg_.use_anisotropic_prior_fusion && (has_odom || use_imu_step)) {
       const Eigen::Vector3d innov(
         obs_world.x - prior_world.x,
         obs_world.y - prior_world.y,
         wrap_angle(obs_world.theta - prior_world.theta));
-      const Cov3 S = P_prior + R_world;
-      const Eigen::Vector3d corr = P_prior * S.ldlt().solve(innov);
-      if (corr.allFinite()) {
-        est_world = Pose2(
-          prior_world.x + corr(0),
-          prior_world.y + corr(1),
-          wrap_angle(prior_world.theta + corr(2)));
+      Cov3 S = P4_pred.topLeftCorner<3, 3>() + R_world;
+      S = 0.5 * (S + S.transpose()) + Cov3::Identity() * 1e-9;
+      Eigen::LDLT<Cov3> ldlt(S);
+      const Eigen::Matrix<double, 3, 4> S_inv_HP = ldlt.solve(P4_pred.topRows<3>());
+      if (ldlt.info() == Eigen::Success && S_inv_HP.allFinite()) {
+        const Eigen::Matrix<double, 4, 3> K4 = S_inv_HP.transpose();
+        const Eigen::Vector4d dx = K4 * innov;
+        if (dx.allFinite()) {
+          est_world = Pose2(
+            prior_world.x + dx(0),
+            prior_world.y + dx(1),
+            wrap_angle(prior_world.theta + dx(2)));
+          double scale_b = 1.0;
+          if (use_imu_step) {
+            const double next_b = std::clamp(
+              gyro_bias_ + dx(3), -cfg_.max_gyro_bias, cfg_.max_gyro_bias);
+            if (std::abs(dx(3)) > 1e-12) {
+              scale_b = std::clamp((next_b - gyro_bias_) / dx(3), 0.0, 1.0);
+            }
+            gyro_bias_ = next_b;
+          } else {
+            scale_b = 0.0;
+          }
+          Eigen::Matrix<double, 4, 3> K_eff = K4;
+          K_eff.row(3) *= scale_b;
+          Eigen::Matrix<double, 3, 4> H = Eigen::Matrix<double, 3, 4>::Zero();
+          H.leftCols<3>() = Eigen::Matrix3d::Identity();
+          const Eigen::Matrix4d I_KH = Eigen::Matrix4d::Identity() - K_eff * H;
+          P4_ = I_KH * P4_pred * I_KH.transpose() + K_eff * R_world * K_eff.transpose();
+          P4_ = 0.5 * (P4_ + P4_.transpose());
+        } else {
+          est_world = obs_world;
+          P4_ = P4_pred;
+        }
       } else {
         est_world = obs_world;
+        P4_ = P4_pred;
       }
     } else {
       est_world = obs_world;
+      resetPoseCovarianceKeepBias();
     }
+  } else {
+    P4_ = P4_pred;
   }
   out.match_score = mr.score;
-
-  // 在线陀螺零偏估计：用高质量激光匹配角增量校正 gyro_bias_
-  if (use_imu_step && match_ok && step_imu_dt >= 0.02) {
-    const double matched_dth = wrap_angle(est_world.theta - prev_pose.theta);
-    const double bias_meas = wrap_angle(step_imu_dyaw - matched_dth) / step_imu_dt;
-    if (std::isfinite(bias_meas) && std::abs(bias_meas - gyro_bias_) < 1.0) {
-      gyro_bias_ = std::clamp(
-        (1.0 - cfg_.imu_bias_alpha) * gyro_bias_ + cfg_.imu_bias_alpha * bias_meas,
-        -cfg_.max_gyro_bias,
-        cfg_.max_gyro_bias);
-    }
-  }
 
   current_pose_ = est_world;
   out.pose = current_pose_;
@@ -344,6 +403,7 @@ MapperUpdate MapperCore::processScanWithDelta(
         graph_.optimize(cfg_.graph_opt);
         current_pose_ = graph_.nodePose(kf_id);
         last_kf_pose_ = current_pose_;
+        resetPoseCovarianceKeepBias();
       }
     }
   }
@@ -495,6 +555,7 @@ PoseGraphStats MapperCore::optimizeGraph()
   if (!keyframes_.empty()) {
     current_pose_ = graph_.nodePose(keyframes_.back().id);
     last_kf_pose_ = current_pose_;
+    resetPoseCovarianceKeepBias();
   }
   return stats;
 }
