@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "scan_slam/logging.hpp"
+#include "scan_slam/thread_utils.hpp"
 
 namespace sloc
 {
@@ -180,6 +181,8 @@ bool MapField::build(
   int occupied_thresh, int free_thresh, int max_pool_levels,
   bool compute_free_edt, std::size_t max_memory_mb)
 {
+  const ScopedThreadName scoped_name(
+    get_current_thread_name() == "smap_mapbuild" ? "" : "sloc_mapbuild");
   valid_ = false;
   grid_.reset();
   sdf_cells_.clear();

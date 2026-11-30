@@ -625,6 +625,9 @@ void MapperNode::publishPoseAndStatus(
     add_kv("worker_busy", d.worker_busy ? "true" : "false");
     add_kv("worker_completed", std::to_string(d.worker_completed));
     add_kv("worker_dropped", std::to_string(d.worker_dropped));
+    add_kv("match_cpu_ms", std::to_string(d.match_cpu_ms));
+    add_kv("loop_cpu_ms", std::to_string(d.loop_cpu_ms));
+    add_kv("mapbuild_cpu_ms", std::to_string(d.mapbuild_cpu_ms));
 
     arr.status.push_back(std::move(st));
     status_pub_->publish(arr);

@@ -296,6 +296,7 @@ if(BUILD_TESTING)
 
   sloc_add_gtest(test_odom_sync_buffer test/test_odom_sync_buffer.cpp scan_slam_core)
   sloc_add_gtest(test_se2 test/test_se2.cpp scan_slam_core)
+  sloc_add_gtest(test_thread_utils test/test_thread_utils.cpp scan_slam_core)
   sloc_add_gtest(test_map_io test/test_map_io.cpp scan_slam_core)
   sloc_add_gtest(test_map_field test/test_map_field.cpp scan_slam_core)
   sloc_add_gtest(test_blackbox_recorder test/test_blackbox_recorder.cpp

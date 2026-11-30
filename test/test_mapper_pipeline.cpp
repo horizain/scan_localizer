@@ -276,7 +276,12 @@ TEST(MapperPipelineTest, AsyncGlobalLoopFallbackRecoversLargeDrift)
   }
 
   ASSERT_TRUE(pipeline.wait_async_idle(10000));
+  const auto global_map = pipeline.build_global_map();
+  EXPECT_GT(global_map.width, 0);
   const auto diag = pipeline.diagnostics();
   EXPECT_GE(diag.worker_global_found, 1u);
   EXPECT_GE(diag.num_loop_closures, 1u);
+  EXPECT_GT(diag.match_cpu_ms, 0.0);
+  EXPECT_GT(diag.loop_cpu_ms, 0.0);
+  EXPECT_GT(diag.mapbuild_cpu_ms, 0.0);
 }

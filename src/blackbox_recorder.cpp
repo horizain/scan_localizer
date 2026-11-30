@@ -24,6 +24,7 @@
 #include <utility>
 
 #include "scan_slam/logging.hpp"
+#include "scan_slam/thread_utils.hpp"
 #include "scan_slam/version.hpp"
 
 namespace sloc
@@ -511,6 +512,7 @@ void BlackboxRecorder::flush_and_wait(bool force_finalize)
 
 void BlackboxRecorder::writer_loop()
 {
+  (void)set_current_thread_name("sloc_blackbox");
   BlackboxBundle local_job;
   local_job.scans.reserve(scan_ring_.size());
   local_job.odoms.reserve(odom_ring_.size());

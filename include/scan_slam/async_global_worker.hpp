@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -44,6 +45,7 @@ struct GlobalWorkerConfig
   double max_time_ms{220.0};       // 墙钟熔断预算 (ms)，<=0 表示不限
   std::vector<int> cpu_affinity;   // Linux 绑核列表（例如 RK3399 可设 {5} 或 {2, 3}）
   int nice_value{10};              // Linux 调度 nice 降权值（越大优先级越低，0 表示不调整）
+  std::string thread_name{"sloc_global"};  // OS 线程名（Linux 最长 15 字符）
 };
 
 struct GlobalWorkerResult
@@ -51,6 +53,7 @@ struct GlobalWorkerResult
   std::uint64_t request_id{0};
   double stamp_s{0.0};
   double elapsed_ms{0.0};
+  double cpu_ms{0.0};
   GlobalResult result{};
 };
 
@@ -83,6 +86,10 @@ public:
   bool is_busy() const {return busy_.load(std::memory_order_acquire);}
   std::uint64_t dropped_count() const {return dropped_.load(std::memory_order_acquire);}
   std::uint64_t completed_count() const {return completed_.load(std::memory_order_acquire);}
+  double last_cpu_ms() const
+  {
+    return static_cast<double>(last_cpu_us_.load(std::memory_order_acquire)) * 1e-3;
+  }
 
 private:
   struct Job
@@ -115,6 +122,7 @@ private:
   std::atomic<bool> busy_{false};
   std::atomic<std::uint64_t> dropped_{0};
   std::atomic<std::uint64_t> completed_{0};
+  std::atomic<std::uint64_t> last_cpu_us_{0};
   std::thread worker_;
 };
 

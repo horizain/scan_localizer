@@ -14,8 +14,11 @@
 
 #include "scan_slam/mapper_pipeline.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <utility>
+
+#include "scan_slam/thread_utils.hpp"
 
 namespace sloc
 {
@@ -124,6 +127,7 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
   bool have_odom,
   const Pose2 & odom_at_scan)
 {
+  const ScopedThreadName scoped_name("smap_match");
   std::lock_guard<std::mutex> state_lk(state_mtx_);
 
   // 1. 消费上一批后台异步闭环结果
@@ -155,7 +159,9 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
     has_last_scan_odom_ = true;
   }
 
+  const ThreadCpuTimer match_cpu;
   MapperUpdate upd = core_.processScanWithDelta(stamp_s, scan, odom_delta, have_delta);
+  last_match_cpu_ms_ = match_cpu.elapsed_ms();
   upd.new_loop_closures += async_applied;
   upd.total_loop_closures = static_cast<int>(core_.numLoopClosures());
 
@@ -185,7 +191,12 @@ bool MapperPipeline::wait_async_idle(int timeout_ms)
 OccupancyGrid MapperPipeline::build_global_map() const
 {
   std::lock_guard<std::mutex> lk(state_mtx_);
-  return core_.buildGlobalMap();
+  const ThreadCpuTimer mapbuild_cpu;
+  OccupancyGrid grid = core_.buildGlobalMap();
+  last_mapbuild_cpu_us_.store(
+    static_cast<std::uint64_t>(std::max(0.0, mapbuild_cpu.elapsed_ms() * 1e3)),
+    std::memory_order_release);
+  return grid;
 }
 
 bool MapperPipeline::finalize_and_save_map(
@@ -215,6 +226,8 @@ void MapperPipeline::reset()
   has_last_scan_odom_ = false;
   last_scan_odom_ = Pose2{};
   map_to_odom_ = Pose2{};
+  last_match_cpu_ms_ = 0.0;
+  last_mapbuild_cpu_us_.store(0u, std::memory_order_release);
   core_.reset();
 }
 
@@ -251,6 +264,10 @@ MapperPipelineDiagnostics MapperPipeline::diagnostics() const
   d.worker_dropped = loop_worker_.dropped_count();
   d.worker_found = loop_worker_.found_count();
   d.worker_global_found = loop_worker_.global_found_count();
+  d.match_cpu_ms = last_match_cpu_ms_;
+  d.loop_cpu_ms = loop_worker_.last_cpu_ms();
+  d.mapbuild_cpu_ms =
+    static_cast<double>(last_mapbuild_cpu_us_.load(std::memory_order_acquire)) * 1e-3;
   return d;
 }
 

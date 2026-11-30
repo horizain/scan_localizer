@@ -1,0 +1,99 @@
+// Copyright 2026 ruijianding
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <chrono>
+#include <cmath>
+#include <string>
+#include <thread>
+
+#include "gtest/gtest.h"
+#include "scan_slam/thread_utils.hpp"
+
+using namespace sloc;  // NOLINT
+
+TEST(ThreadUtilsTest, SetGetAndTruncateThreadName)
+{
+  std::string observed_short;
+  std::string observed_trunc;
+
+  std::thread t([&]() {
+      EXPECT_TRUE(set_current_thread_name("sloc_global"));
+      observed_short = get_current_thread_name();
+
+      EXPECT_TRUE(set_current_thread_name("very_long_thread_name_exceeding_15"));
+      observed_trunc = get_current_thread_name();
+    });
+  t.join();
+
+#if defined(__linux__)
+  EXPECT_EQ(observed_short, "sloc_global");
+  EXPECT_EQ(observed_trunc.size(), kMaxOsThreadNameLen);
+  EXPECT_EQ(observed_trunc, "very_long_threa");
+#endif
+}
+
+TEST(ThreadUtilsTest, ScopedThreadNameRestoresNestedNames)
+{
+  std::string outer_name;
+  std::string inner_name;
+  std::string restored_outer;
+  std::string restored_base;
+
+  std::thread t([&]() {
+      EXPECT_TRUE(set_current_thread_name("base_worker"));
+      {
+        ScopedThreadName s1("smap_match");
+        outer_name = get_current_thread_name();
+        {
+          ScopedThreadName s2("smap_mapbuild");
+          inner_name = get_current_thread_name();
+        }
+        restored_outer = get_current_thread_name();
+      }
+      restored_base = get_current_thread_name();
+    });
+  t.join();
+
+#if defined(__linux__)
+  EXPECT_EQ(outer_name, "smap_match");
+  EXPECT_EQ(inner_name, "smap_mapbuild");
+  EXPECT_EQ(restored_outer, "smap_match");
+  EXPECT_EQ(restored_base, "base_worker");
+#endif
+}
+
+TEST(ThreadUtilsTest, ThreadCpuTimerExcludesSleepAndMeasuresWork)
+{
+  ThreadCpuTimer sleep_timer;
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  const double sleep_cpu_ms = sleep_timer.elapsed_ms();
+
+  ThreadCpuTimer work_timer;
+  double acc = 0.0;
+  for (int i = 1; i <= 200000; ++i) {
+    acc += std::sin(static_cast<double>(i) * 1e-4);
+  }
+  const volatile double sink = acc;
+  (void)sink;
+  const double work_cpu_ms = work_timer.elapsed_ms();
+
+#if defined(__linux__)
+  // 20ms 睡眠几乎不消耗线程 CPU 时间，而真实浮点计算应有可观测 CPU 耗时
+  EXPECT_LT(sleep_cpu_ms, 10.0);
+  EXPECT_GT(work_cpu_ms, 0.0);
+#else
+  EXPECT_GE(sleep_cpu_ms, 0.0);
+  EXPECT_GE(work_cpu_ms, 0.0);
+#endif
+}

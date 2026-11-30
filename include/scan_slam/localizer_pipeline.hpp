@@ -83,6 +83,9 @@ struct PipelineDiagnostics
   std::string last_map_load_error;
   std::vector<Pose2> hypotheses;
   OnlineCalibStatus calib{};
+  double match_cpu_ms{0.0};
+  double global_cpu_ms{0.0};
+  double mapbuild_cpu_ms{0.0};
 };
 
 class LocalizerPipeline {
@@ -205,6 +208,9 @@ private:
   double active_scan_stamp_s_{0.0};
   int global_timeout_streak_{0};
   double last_global_fail_log_s_{-1e18};
+  double last_match_cpu_ms_{0.0};
+  double last_sync_global_cpu_ms_{0.0};
+  double last_mapbuild_cpu_ms_{0.0};
 };
 
 }  // namespace sloc

@@ -18,6 +18,8 @@
 #include <chrono>
 #include <utility>
 
+#include "scan_slam/thread_utils.hpp"
+
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
@@ -49,6 +51,9 @@ AsyncLoopWorker::~AsyncLoopWorker()
 
 void AsyncLoopWorker::apply_thread_isolation()
 {
+  if (!cfg_.thread_name.empty()) {
+    (void)set_current_thread_name(cfg_.thread_name);
+  }
 #if defined(__linux__)
   if (!cfg_.cpu_affinity.empty()) {
     cpu_set_t cpuset;
@@ -99,6 +104,7 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
   const Matcher & fine_matcher)
 {
   const auto t0 = std::chrono::steady_clock::now();
+  const ThreadCpuTimer cpu_timer;
   LoopWorkerResult res;
   res.request_id = job.request_id;
   res.epoch = job.epoch;
@@ -237,6 +243,7 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
 
   const auto t1 = std::chrono::steady_clock::now();
   res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  res.cpu_ms = cpu_timer.elapsed_ms();
   return res;
 }
 
@@ -291,6 +298,7 @@ void AsyncLoopWorker::invalidate()
       has_pending_ = false;
     }
     results_.clear();
+    last_cpu_us_.store(0u, std::memory_order_release);
   }
   idle_cv_.notify_all();
 }
@@ -317,6 +325,9 @@ void AsyncLoopWorker::worker_loop()
     }
 
     LoopWorkerResult res = evaluateJob(job, local_matcher, *fine);
+    last_cpu_us_.store(
+      static_cast<std::uint64_t>(std::max(0.0, res.cpu_ms * 1e3)),
+      std::memory_order_release);
 
     completed_.fetch_add(1, std::memory_order_relaxed);
     if (res.found) {
