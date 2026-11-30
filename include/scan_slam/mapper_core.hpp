@@ -19,8 +19,8 @@
 // 架构（与 scan_localizer 共用同一套 SE(2)/MapField/Matchers/MapIO 底座）：
 //   1. 前端：双活跃交叠 SubmapGrid + 关键帧门控 + 两级 Scan-to-Submap 配准
 //            + 可选 IMU 陀螺航向融合与在线零偏估计 b_g；
-//   2. 闭环：冻结子图转 sloc::MapField（SDF + 似然场 + 滑窗栈），支持同步闭环
-//            或导出不可变快照交由 AsyncLoopWorker 后台异步执行；
+//   2. 闭环：冻结子图转 sloc::MapField（SDF + 似然场 + 滑窗栈），支持局部宽窗
+//            与大漂移 global_correlative B&B 全局无先验兜底，同步/异步统一内核；
 //   3. 后端：纯 Eigen Sparse LM 2D SE(2) PoseGraph2D（闭环边挂 Cauchy 鲁棒核）；
 //   4. 交付：按优化后关键帧位姿重投影合成标准 OccupancyGrid，直接导出给
 //            scan_localizer 加载定位。
@@ -87,6 +87,18 @@ struct MapperConfig
   int loop_check_every_n_keyframes{3};
   double map_field_sigma{0.20};      // 冻结子图 MapField 似然场尺度 (m)
 
+  // 大漂移无先验 B&B 全局闭环兜底参数（仅在局部宽窗未命中时按周期触发）
+  bool enable_global_loop_fallback{true};
+  double global_loop_search_radius_m{20.0};  // <=0 表示检查全部符合间隔的历史子图
+  int global_loop_every_n_checks{4};         // 每 N 次闭环检查允许触发一次全局 B&B 兜底
+  int global_loop_beams_subsample{3};
+  double global_loop_max_time_ms{60.0};      // 单子图 B&B 墙钟预算 (ms)
+  double global_loop_min_score{0.70};
+  double global_loop_min_inlier_ratio{0.68};
+  double global_loop_min_visibility{0.80};
+  double global_loop_min_peak_margin{0.04};
+  int global_loop_max_candidates{3};
+
   // 位姿图权重与优化器参数
   double odom_info_xy{100.0};        // 相邻帧里程计/前端平移信息权重
   double odom_info_theta{200.0};     // 相邻帧旋转信息权重
@@ -107,7 +119,8 @@ struct MapperUpdate
   Pose2 pose{};
   bool keyframe_inserted{false};
   int keyframe_id{-1};
-  bool loop_check_due{false};        // async_loop_closure=true 时提示外层提交 LoopJob
+  bool loop_check_due{false};         // async_loop_closure=true 时提示外层提交 LoopJob
+  bool global_loop_check_due{false};  // 本次闭环任务是否允许触发大漂移 B&B 全局兜底
   int new_loop_closures{0};
   int total_loop_closures{0};
   int num_finished_submaps{0};
@@ -139,7 +152,7 @@ public:
     const Pose2 & odom_pose);
 
   // 为指定关键帧生成不可变闭环搜索快照（供 AsyncLoopWorker 无锁后台消费）
-  bool buildLoopJob(int kf_id, LoopJob & out) const;
+  bool buildLoopJob(int kf_id, LoopJob & out, bool allow_global_fallback = false) const;
 
   // 应用后台异步闭环线程返回的闭环约束并触发位姿图优化
   int applyLoopClosureEdges(const std::vector<PoseEdge2D> & edges);
@@ -150,7 +163,7 @@ public:
   // 按优化后的全部关键帧位姿重投影合成全局 OccupancyGrid
   OccupancyGrid buildGlobalMap() const;
 
-  // 执行最终优化并将全局地图保存为 nav2/scan_localizer 兼容的 YAML + PGM
+  // 执行最终优化并将全局地图保存为 nav2/scan_slam 兼容的 YAML + PGM
   bool saveMapYaml(const std::string & base_path, std::string & err);
 
   const Pose2 & currentPose() const {return current_pose_;}
@@ -158,6 +171,7 @@ public:
   std::size_t numKeyframes() const {return keyframes_.size();}
   std::size_t numFinishedSubmaps() const {return finished_submaps_.size();}
   std::size_t numLoopClosures() const {return graph_.numLoopEdges();}
+  std::size_t numGlobalLoopClosures() const {return global_loop_closures_;}
   Pose2 keyframePose(int kf_id) const {return graph_.nodePose(kf_id);}
   const PoseGraph2D & poseGraph() const {return graph_;}
 
@@ -173,7 +187,7 @@ private:
 
   Scan preprocessScan(const Scan & raw_scan) const;
   bool shouldInsertKeyframe(const Pose2 & pose) const;
-  int detectAndAddLoopClosures(int kf_id, const Scan & scan);
+  int detectAndAddLoopClosures(int kf_id, bool allow_global_fallback);
   static Eigen::Matrix3d covarianceToInfo(const Cov3 & cov, double scale);
 
   MapperConfig cfg_{};
@@ -190,11 +204,14 @@ private:
   double gyro_bias_{0.0};
 
   int next_submap_id_{0};
+  int loop_check_counter_{0};
+  std::size_t global_loop_closures_{0};
   std::deque<SubmapRecord> active_submaps_;
   std::vector<SubmapRecord> finished_submaps_;
   std::vector<Keyframe> keyframes_;
   PoseGraph2D graph_;
 
+  std::shared_ptr<Matcher> loop_fine_matcher_;
   std::shared_ptr<Matcher> loop_matcher_;
 };
 

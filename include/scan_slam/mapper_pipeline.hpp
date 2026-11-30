@@ -57,6 +57,7 @@ struct MapperPipelineDiagnostics
   std::uint64_t worker_completed{0};
   std::uint64_t worker_dropped{0};
   std::uint64_t worker_found{0};
+  std::uint64_t worker_global_found{0};
 };
 
 class MapperPipeline

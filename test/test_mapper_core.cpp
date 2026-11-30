@@ -206,3 +206,77 @@ TEST(MapperCoreTest, CorridorDegeneracyStaysBoundedByOdom)
   EXPECT_LT(max_across, 0.08);
   EXPECT_LT(max_along, 0.55);
 }
+
+TEST(MapperCoreTest, GlobalBnbFallbackRecoversLargeOdometryDrift)
+{
+  const auto gt_map = sim::make_warehouse(0.05);
+  const auto traj = sim::make_warehouse_trajectory(/*laps=*/1, /*step_m=*/0.35);
+  ASSERT_GT(traj.size(), 90u);
+
+  std::mt19937 rng(1234);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.01;
+
+  // 在回环前最后 15 帧前注入一次超宽窗的巨大里程计跳变 (+4.2m, -2.8m, +50 deg)，
+  // 远超局部宽窗 (±1.5m / ±0.45rad)，验证无先验 B&B 兜底能成功找回闭环。
+  std::vector<Scan> scans;
+  scans.reserve(traj.size() + 12);
+  std::vector<Pose2> world_poses;
+  world_poses.reserve(traj.size() + 12);
+  for (const auto & p_w : traj) {
+    world_poses.push_back(p_w);
+    scans.push_back(sim::make_scan(gt_map, p_w, scfg, rng));
+  }
+  for (std::size_t i = 0; i < 12; ++i) {
+    world_poses.push_back(traj[i]);
+    scans.push_back(sim::make_scan(gt_map, traj[i], scfg, rng));
+  }
+
+  auto run_with_fallback = [&](bool enable_global, MapperCore & out_mapper) {
+      MapperConfig cfg;
+      cfg.submap_num_scans = 24;
+      cfg.keyframe_dist_m = 0.25;
+      cfg.keyframe_ang_rad = 0.15;
+      cfg.enable_loop_closure = true;
+      cfg.async_loop_closure = false;
+      cfg.loop_min_submap_gap = 2;
+      cfg.loop_search_radius_m = 3.0;
+      cfg.loop_window_lin = 1.2;
+      cfg.loop_window_ang = 0.35;
+      cfg.loop_check_every_n_keyframes = 2;
+      cfg.enable_global_loop_fallback = enable_global;
+      cfg.global_loop_search_radius_m = 25.0;
+      cfg.global_loop_every_n_checks = 1;
+      cfg.global_loop_max_time_ms = 120.0;
+      cfg.global_loop_max_candidates = 4;
+
+      out_mapper = MapperCore(cfg);
+      const std::size_t jump_idx = traj.size() - 8;
+      Pose2 odom{0.0, 0.0, 0.0};
+      for (std::size_t i = 0; i < scans.size(); ++i) {
+        Pose2 delta{};
+        bool has_odom = false;
+        if (i > 0) {
+          delta = world_poses[i - 1].inverse() * world_poses[i];
+          if (i == jump_idx) {
+            delta = Pose2{4.2, -2.8, 0.87};
+          }
+          odom = odom * delta;
+          has_odom = true;
+        }
+        (void)out_mapper.processScanWithDelta(
+          static_cast<double>(i) * 0.1, scans[i], delta, has_odom);
+      }
+    };
+
+  MapperCore mapper_local_only;
+  run_with_fallback(false, mapper_local_only);
+  EXPECT_EQ(mapper_local_only.numGlobalLoopClosures(), 0u);
+
+  MapperCore mapper_global;
+  run_with_fallback(true, mapper_global);
+  EXPECT_GE(mapper_global.numGlobalLoopClosures(), 1u);
+  EXPECT_GE(mapper_global.numLoopClosures(), 1u);
+}

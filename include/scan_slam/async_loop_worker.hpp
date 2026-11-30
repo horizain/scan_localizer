@@ -19,9 +19,9 @@
 // 面向 RK3399 / RPi4 等边缘平台设计（与 AsyncGlobalWorker 同构）：
 //   · 常驻单工作线程，消除频繁建/毁线程开销；
 //   · Latest-Only 单槽待处理队列：后端忙碌时覆盖旧请求，不阻塞建图前端；
-//   · 只消费前端冻结后的不可变子图快照（std::shared_ptr<const MapField>），
-//     与前端完全零共享可变状态，天然满足 ThreadSanitizer 零数据竞争；
-//   · 支持代际号 invalidate() 防止 reset() 后旧任务结果污染新会话。
+//   · 两级闭环流水线：优先局部宽窗 ComposedMatcher；若未命中且启用大漂移兜底，
+//     自动触发基于滑窗最大值栈的 global_correlative B&B 全局搜索 + Field-GN 精修；
+//   · 只消费前端冻结后的不可变子图快照，天然满足 ThreadSanitizer 零数据竞争。
 // ============================================================================
 #include <atomic>
 #include <condition_variable>
@@ -53,6 +53,8 @@ struct LoopCandidateSnapshot
   int anchor_kf_id{0};
   Pose2 anchor_pose_at_creation{};
   Pose2 prior_in_sm{};
+  bool local_window_eligible{true};  // true 表示在局部搜索半径内，优先走宽窗路径
+  double dist_to_prior{0.0};         // 与当前位姿距离，供 Pass 2 全局 B&B 优先排序
   std::shared_ptr<const MapField> field;
 };
 
@@ -69,6 +71,16 @@ struct LoopJob
   double min_visibility{0.65};
   double max_cov_eig{0.50};
   double info_scale{0.5};
+
+  // 大漂移无先验 B&B 全局闭环兜底参数（仅在局部宽窗未命中时触发）
+  bool allow_global_fallback{false};
+  int global_beams_subsample{3};
+  double global_max_time_ms{60.0};
+  double global_min_score{0.70};
+  double global_min_inlier_ratio{0.68};
+  double global_min_visibility{0.80};
+  double global_min_peak_margin{0.04};
+  int global_max_candidates{3};
 };
 
 struct LoopWorkerResult
@@ -77,6 +89,7 @@ struct LoopWorkerResult
   std::uint64_t epoch{0};
   int kf_id{0};
   bool found{false};
+  bool used_global_fallback{false};
   PoseEdge2D edge{};
   double score{0.0};
   double visibility{0.0};
@@ -91,6 +104,12 @@ public:
 
   AsyncLoopWorker(const AsyncLoopWorker &) = delete;
   AsyncLoopWorker & operator=(const AsyncLoopWorker &) = delete;
+
+  // 统一闭环评估内核（供后台线程与同步 MapperCore 共用，保证双路径语义一致）
+  static LoopWorkerResult evaluateJob(
+    const LoopJob & job,
+    const Matcher & local_matcher,
+    const Matcher & fine_matcher);
 
   // 前端线程提交异步闭环检测任务（Latest-Only 单槽覆盖）
   std::uint64_t submit(LoopJob job);
@@ -108,11 +127,16 @@ public:
   std::uint64_t dropped_count() const {return dropped_.load(std::memory_order_acquire);}
   std::uint64_t completed_count() const {return completed_.load(std::memory_order_acquire);}
   std::uint64_t found_count() const {return found_.load(std::memory_order_acquire);}
+  std::uint64_t global_found_count() const
+  {
+    return global_found_.load(std::memory_order_acquire);
+  }
 
 private:
   void apply_thread_isolation();
   void worker_loop();
   static Eigen::Matrix3d covarianceToInfo(const Cov3 & cov, double scale);
+  static bool isWellConditionedCov(const Cov3 & cov, double max_eig);
 
   std::mutex mtx_;
   std::condition_variable job_cv_;
@@ -131,6 +155,7 @@ private:
   std::atomic<std::uint64_t> dropped_{0};
   std::atomic<std::uint64_t> completed_{0};
   std::atomic<std::uint64_t> found_{0};
+  std::atomic<std::uint64_t> global_found_{0};
   std::thread worker_;
 };
 

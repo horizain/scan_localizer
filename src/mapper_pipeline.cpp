@@ -166,7 +166,7 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
   // 4. 若达到闭环检测周期且处于异步模式，构造不可变快照提交后台线程
   if (upd.loop_check_due && upd.keyframe_id >= 0) {
     LoopJob job;
-    if (core_.buildLoopJob(upd.keyframe_id, job)) {
+    if (core_.buildLoopJob(upd.keyframe_id, job, upd.global_loop_check_due)) {
       loop_worker_.submit(std::move(job));
     }
   }
@@ -250,6 +250,7 @@ MapperPipelineDiagnostics MapperPipeline::diagnostics() const
   d.worker_completed = loop_worker_.completed_count();
   d.worker_dropped = loop_worker_.dropped_count();
   d.worker_found = loop_worker_.found_count();
+  d.worker_global_found = loop_worker_.global_found_count();
   return d;
 }
 

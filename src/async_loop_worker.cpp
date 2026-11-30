@@ -80,6 +80,166 @@ Eigen::Matrix3d AsyncLoopWorker::covarianceToInfo(const Cov3 & cov, double scale
   return eig.eigenvectors() * inv_vals.asDiagonal() * eig.eigenvectors().transpose();
 }
 
+bool AsyncLoopWorker::isWellConditionedCov(const Cov3 & cov, double max_eig)
+{
+  const Eigen::Matrix2d cov_block = cov.topLeftCorner(2, 2);
+  const Eigen::Matrix2d cov_xy = 0.5 * (cov_block + cov_block.transpose());
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_cov(cov_xy);
+  if (eig_cov.info() != Eigen::Success) {
+    return false;
+  }
+  const double cov_min = std::max(1e-5, eig_cov.eigenvalues()(0));
+  const double cov_max = eig_cov.eigenvalues()(1);
+      return cov_max <= max_eig && cov_max <= 10.0 * cov_min;
+}
+
+LoopWorkerResult AsyncLoopWorker::evaluateJob(
+  const LoopJob & job,
+  const Matcher & local_matcher,
+  const Matcher & fine_matcher)
+{
+  const auto t0 = std::chrono::steady_clock::now();
+  LoopWorkerResult res;
+  res.request_id = job.request_id;
+  res.epoch = job.epoch;
+  res.kf_id = job.kf_id;
+
+  auto accept_match = [&](
+    const LoopCandidateSnapshot & cand,
+    const MatchResult & mr,
+    double min_score,
+    double min_inlier,
+    double min_vis,
+    bool is_global) -> bool
+    {
+      if (!mr.valid || mr.score < min_score || mr.inlier_ratio < min_inlier) {
+        return false;
+      }
+      if (!isWellConditionedCov(mr.covariance, job.max_cov_eig)) {
+        return false;
+      }
+      const BeamPhysicsStats bp = evaluate_beam_physics(
+        *cand.field, mr.pose, job.scan, job.match_opt.inlier_gate, true);
+      if (bp.wall_visibility < min_vis) {
+        return false;
+      }
+
+      PoseEdge2D edge;
+      edge.from_id = cand.anchor_kf_id;
+      edge.to_id = job.kf_id;
+      edge.measurement = cand.anchor_pose_at_creation.inverse() * mr.pose;
+      edge.information = covarianceToInfo(mr.covariance, job.info_scale);
+      edge.is_loop_closure = true;
+
+      res.found = true;
+      res.used_global_fallback = is_global;
+      res.edge = edge;
+      res.score = mr.score;
+      res.visibility = bp.wall_visibility;
+      return true;
+    };
+
+  // Pass 1: 快速局部宽窗闭环（仅检查在局部搜索半径内的候选子图）
+  for (const auto & cand : job.candidates) {
+    if (!cand.local_window_eligible || !cand.field || !cand.field->valid()) {
+      continue;
+    }
+    const MatchResult mr = local_matcher.match(
+      *cand.field, cand.prior_in_sm, job.scan, job.match_opt);
+    if (accept_match(
+        cand, mr, job.min_score, job.min_inlier_ratio, job.min_visibility, false))
+    {
+      break;
+    }
+  }
+
+  // Pass 2: 大漂移无先验 B&B 全局重定位兜底（按与当前先验由近及远排序，在预算内触发）
+  if (!res.found && job.allow_global_fallback && job.global_max_candidates > 0) {
+    std::vector<std::size_t> order(job.candidates.size());
+    for (std::size_t i = 0; i < order.size(); ++i) {
+      order[i] = i;
+    }
+    std::sort(
+      order.begin(), order.end(),
+      [&](std::size_t a, std::size_t b) {
+        return job.candidates[a].dist_to_prior < job.candidates[b].dist_to_prior;
+      });
+    int tried = 0;
+    const int beams_sub = std::max(1, job.global_beams_subsample);
+    for (std::size_t idx : order) {
+      const auto & cand = job.candidates[idx];
+      if (tried >= job.global_max_candidates) {
+        break;
+      }
+      if (!cand.field || !cand.field->valid()) {
+        continue;
+      }
+      ++tried;
+      const double ang_step = compute_adaptive_ang_step(*cand.field, job.scan);
+      const GlobalResult gr = global_correlative(
+        *cand.field, job.scan, beams_sub, ang_step, 4, job.global_max_time_ms);
+      if (!gr.valid) {
+        continue;
+      }
+
+      // 精修 B&B 主峰与全部次优峰，检查对称歧义峰间距（拦截走廊/对称货架 180° 假闭环）
+      std::vector<Pose2> seeds;
+      seeds.reserve(1 + gr.alternates.size());
+      seeds.push_back(gr.pose);
+      for (const auto & alt : gr.alternates) {
+        seeds.push_back(alt);
+      }
+
+      MatchResult best_mr;
+      double best_score = -1.0;
+      double runner_up_score = -1.0;
+      for (const auto & seed : seeds) {
+        const MatchResult mr = fine_matcher.match(*cand.field, seed, job.scan, job.match_opt);
+        if (!mr.valid) {
+          continue;
+        }
+        if (mr.score > best_score) {
+          // 仅把空间上明显分离 (>0.5m 或 >20°) 的次优峰计为对称竞争峰
+          if (best_score > 0.0) {
+            const double dp = std::hypot(mr.pose.x - best_mr.pose.x, mr.pose.y - best_mr.pose.y);
+            const double da = std::abs(wrap_angle(mr.pose.theta - best_mr.pose.theta));
+            if (dp > 0.5 || da > 0.35) {
+              runner_up_score = std::max(runner_up_score, best_score);
+            }
+          }
+          best_score = mr.score;
+          best_mr = mr;
+        } else {
+          const double dp = std::hypot(mr.pose.x - best_mr.pose.x, mr.pose.y - best_mr.pose.y);
+          const double da = std::abs(wrap_angle(mr.pose.theta - best_mr.pose.theta));
+          if (dp > 0.5 || da > 0.35) {
+            runner_up_score = std::max(runner_up_score, mr.score);
+          }
+        }
+      }
+
+      const bool unique_peak =
+        (runner_up_score < 0.0) ||
+        ((best_score - runner_up_score) >= job.global_min_peak_margin);
+      if (unique_peak && best_score > 0.0) {
+        (void)accept_match(
+          cand, best_mr,
+          job.global_min_score,
+          job.global_min_inlier_ratio,
+          job.global_min_visibility,
+          true);
+      }
+      if (res.found) {
+        break;
+      }
+    }
+  }
+
+  const auto t1 = std::chrono::steady_clock::now();
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  return res;
+}
+
 std::uint64_t AsyncLoopWorker::submit(LoopJob job)
 {
   std::uint64_t id = 0;
@@ -139,10 +299,8 @@ void AsyncLoopWorker::worker_loop()
 {
   apply_thread_isolation();
 
-  // 每个工作线程独享一个 ComposedMatcher 实例，零锁竞争
-  ComposedMatcher matcher(
-    std::make_shared<CorrelativeMatcher>(),
-    std::make_shared<FieldGnMatcher>());
+  auto fine = std::make_shared<FieldGnMatcher>();
+  ComposedMatcher local_matcher(std::make_shared<CorrelativeMatcher>(), fine);
 
   while (true) {
     LoopJob job;
@@ -158,63 +316,14 @@ void AsyncLoopWorker::worker_loop()
       busy_.store(true, std::memory_order_release);
     }
 
-    const auto t0 = std::chrono::steady_clock::now();
-    LoopWorkerResult res;
-    res.request_id = job.request_id;
-    res.epoch = job.epoch;
-    res.kf_id = job.kf_id;
-
-    for (const auto & cand : job.candidates) {
-      if (!cand.field || !cand.field->valid()) {
-        continue;
-      }
-      const MatchResult mr = matcher.match(
-        *cand.field, cand.prior_in_sm, job.scan, job.match_opt);
-      if (!mr.valid ||
-        mr.score < job.min_score ||
-        mr.inlier_ratio < job.min_inlier_ratio)
-      {
-        continue;
-      }
-      // 拒绝沿长走廊等 1D 几何退化方向的虚假闭环（要求 2D 平移方向均充分可观）
-      const Eigen::Matrix2d cov_block = mr.covariance.topLeftCorner(2, 2);
-      const Eigen::Matrix2d cov_xy = 0.5 * (cov_block + cov_block.transpose());
-      Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_cov(cov_xy);
-      if (eig_cov.info() != Eigen::Success) {
-        continue;
-      }
-      const double cov_min = std::max(1e-5, eig_cov.eigenvalues()(0));
-      const double cov_max = eig_cov.eigenvalues()(1);
-      if (cov_max > job.max_cov_eig || cov_max > 10.0 * cov_min) {
-          continue;
-      }
-      const BeamPhysicsStats bp = evaluate_beam_physics(
-        *cand.field, mr.pose, job.scan, job.match_opt.inlier_gate,
-        /*check_occupied=*/true);
-      if (bp.wall_visibility < job.min_visibility) {
-          continue;
-      }
-
-      PoseEdge2D edge;
-      edge.from_id = cand.anchor_kf_id;
-      edge.to_id = job.kf_id;
-      edge.measurement = cand.anchor_pose_at_creation.inverse() * mr.pose;
-      edge.information = covarianceToInfo(mr.covariance, job.info_scale);
-      edge.is_loop_closure = true;
-
-      res.found = true;
-      res.edge = edge;
-      res.score = mr.score;
-      res.visibility = bp.wall_visibility;
-      break;
-    }
-
-    const auto t1 = std::chrono::steady_clock::now();
-    res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    LoopWorkerResult res = evaluateJob(job, local_matcher, *fine);
 
     completed_.fetch_add(1, std::memory_order_relaxed);
     if (res.found) {
       found_.fetch_add(1, std::memory_order_relaxed);
+      if (res.used_global_fallback) {
+        global_found_.fetch_add(1, std::memory_order_relaxed);
+      }
     }
 
     bool notify_idle = false;
