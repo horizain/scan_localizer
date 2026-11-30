@@ -154,6 +154,12 @@ public:
       static_cast<int>(std::lround(gy)));
   }
 
+  // 面向薄墙背面平滑的观测似然：已知自由/占据格与 likelihoodAtF 一致；
+  // 若点落入紧邻已知墙体背面 2 格内（<=min(0.10m, 2*res)）的未知格，
+  // 按到最近已知障碍格心的连续欧氏距离计算高斯似然，消除 1 格薄墙背面
+  // unknown_score_ 断崖；开放前沿（无近邻墙体）与深穿墙未知区保持 unknown_score_。
+  double surfaceLikelihoodAtF(double gx, double gy) const;
+
   // 梯度下降（自由区）/ 梯度上升（障碍内部）到最近障碍表面单元
   Eigen::Vector2i descendToObstacle(int ix, int iy) const;
 

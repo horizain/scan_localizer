@@ -440,6 +440,7 @@ bool MapperCore::buildLoopJob(
   out.match_opt.step_lin = cfg_.loop_step_lin;
   out.match_opt.step_ang = cfg_.loop_step_ang;
   out.match_opt.correlative_two_stage = false;
+  out.match_opt.smooth_wall_back_unknown = false;
   out.match_opt.max_iterations = 20;
   out.match_opt.huber_delta = 0.10;
   out.match_opt.trim_dist = 0.40;

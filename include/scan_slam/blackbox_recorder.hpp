@@ -47,6 +47,7 @@ enum class BlackboxTrigger : std::uint8_t
   kWallPhysReject = 3,
   kRejectStreak = 4,
   kExternalRequest = 5,
+  kGlobalCheckpoint = 6,
 };
 
 const char * blackbox_trigger_name(BlackboxTrigger reason);
@@ -122,6 +123,10 @@ public:
 
   // 供外部桥接层（如收到外部 TRIGGER_GLOBAL）主动触发
   void trigger(double stamp_s, BlackboxTrigger reason);
+
+  // Close the current window and optionally start a new global-recovery window.
+  // This bypasses anomaly cooldown and never waits for disk I/O.
+  void checkpoint_global(double stamp_s, bool continue_capture);
 
   // 设置当前地图内容指纹（写入 .json 摘要便于现场溯源，不影响 .slocbb 二进制格式）
   void set_map_hash(std::string hash);

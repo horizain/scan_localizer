@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cmath>
 #include <string>
+#include <sstream>
 #include <utility>
 
 #include "scan_slam/logging.hpp"
@@ -240,6 +241,9 @@ void AsyncGlobalWorker::worker_loop()
       static_cast<std::uint64_t>(std::max(0.0, cpu_ms * 1e3)),
       std::memory_order_release);
 
+    const bool result_valid = gres.valid;
+    const bool result_timed_out = gres.timed_out;
+    const double result_score = gres.score;
     bool accepted_epoch = false;
     {
       std::lock_guard<std::mutex> lk(mtx_);
@@ -254,6 +258,13 @@ void AsyncGlobalWorker::worker_loop()
         accepted_epoch = true;
       }
       busy_.store(has_pending_, std::memory_order_release);
+    }
+    {
+      std::ostringstream msg;
+      msg << "request_id=" << job.request_id << " accepted_epoch=" << accepted_epoch
+          << " valid=" << result_valid << " timed_out=" << result_timed_out
+          << " score=" << result_score << " wall_ms=" << elapsed_ms << " cpu_ms=" << cpu_ms;
+      log_message(LogLevel::kInfo, "CPU_GLOBAL", msg.str());
     }
     if (accepted_epoch) {
       completed_.fetch_add(1u, std::memory_order_release);

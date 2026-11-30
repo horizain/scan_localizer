@@ -310,6 +310,7 @@ TEST(MatchersTest, DegenerateAndMalformedInputsDoNotCrash)
   sloc::MapField field;
   ASSERT_TRUE(field.build(grid, 0.20));
 
+  EXPECT_NE(sloc::make_matcher("adaptive", &grid, 0.5), nullptr);
   EXPECT_EQ(sloc::make_matcher("nonexistent_matcher", &grid, 0.5), nullptr);
   EXPECT_EQ(sloc::make_matcher("ndt", nullptr, 0.5), nullptr);
   sloc::OccupancyGrid empty_grid;

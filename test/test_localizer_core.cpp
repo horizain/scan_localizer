@@ -1961,3 +1961,95 @@ public:
     EXPECT_EQ(out.state, sloc::LocState::TRACKING);
   }
 }
+
+TEST(LocalizerCoreTest, TimedOutWeakLowInlierDropsAndDoesNotBlockRetry)
+{
+  struct FixedScoreMatcher : public sloc::Matcher
+  {
+    double score{0.58};
+    double inlier{0.18};
+    sloc::MatchResult match(
+      const sloc::MapField &, const sloc::Pose2 & prior,
+      const sloc::Scan &, const sloc::MatchOptions &) const override
+    {
+      sloc::MatchResult r;
+      r.valid = true;
+      r.pose = prior;
+      r.score = score;
+      r.inlier_ratio = inlier;
+      r.covariance = sloc::Cov3::Identity() * 1e-3;
+      return r;
+    }
+  };
+
+  const auto & wf = shared_warehouse();
+  auto sm = std::make_shared<FixedScoreMatcher>();
+  sloc::Scan dummy;
+  dummy.points.emplace_back(1.0, 0.0);
+
+  sloc::CoreConfig cfg;
+  cfg.use_visibility_check = false;
+  cfg.use_map_prior = false;
+  cfg.min_score = 0.35;
+  cfg.min_inlier_ratio = 0.45;
+  cfg.hyp_min_score = 0.55;
+  cfg.hyp_min_inlier = 0.55;
+  cfg.anomaly_window = 0;
+
+  // 1) timed_out_weak with low inlier (0.18 < min_inlier_ratio 0.45) must NOT seed
+  //    hypotheses_ and must immediately allow global search retry on the next scan.
+  {
+    int global_calls = 0;
+    sloc::LocalizerCore core(cfg);
+    core.set_map(wf.field);
+    core.set_matcher(sm);
+    core.on_odom(sloc::Pose2(0.0, 0.0, 0.0));
+    ASSERT_TRUE(core.request_global(true));
+    core.set_global_multi_fn([&](const sloc::Scan &) {
+        ++global_calls;
+        sloc::GlobalResult g;
+        g.valid = true;
+        g.timed_out = true;
+        g.pose = sloc::Pose2(0.88, -7.78, 2.33);
+        g.score = 0.52;
+        return g;
+      });
+    const auto out1 = core.on_scan(dummy);
+    EXPECT_FALSE(out1.accepted);
+    EXPECT_EQ(out1.state, sloc::LocState::GLOBAL);
+    EXPECT_TRUE(core.hypothesis_poses().empty());
+    EXPECT_EQ(global_calls, 1);
+
+    const auto out2 = core.on_scan(dummy);
+    EXPECT_FALSE(out2.accepted);
+    EXPECT_EQ(out2.state, sloc::LocState::GLOBAL);
+    EXPECT_EQ(global_calls, 2);
+  }
+
+  // 2) Marginal timed_out_weak (inlier 0.50 >= min_inlier_ratio 0.45, < hyp_min_inlier 0.55)
+  //    seeds temporarily but still yields back to global retry once unconfirmed.
+  {
+    sm->inlier = 0.50;
+    int global_calls = 0;
+    sloc::LocalizerCore core(cfg);
+    core.set_map(wf.field);
+    core.set_matcher(sm);
+    core.on_odom(sloc::Pose2(0.0, 0.0, 0.0));
+    ASSERT_TRUE(core.request_global(true));
+    core.set_global_multi_fn([&](const sloc::Scan &) {
+        ++global_calls;
+        sloc::GlobalResult g;
+        g.valid = true;
+        g.timed_out = true;
+        g.pose = sloc::Pose2(0.88, -7.78, 2.33);
+        g.score = 0.58;
+        return g;
+      });
+    (void)core.on_scan(dummy);
+    EXPECT_FALSE(core.hypothesis_poses().empty());
+    EXPECT_EQ(global_calls, 1);
+
+    (void)core.on_scan(dummy);
+    EXPECT_EQ(global_calls, 2);
+  }
+}

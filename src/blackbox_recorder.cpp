@@ -100,6 +100,7 @@ const char * blackbox_trigger_name(BlackboxTrigger reason)
     case BlackboxTrigger::kWallPhysReject: return "WALL_PHYS_REJECT";
     case BlackboxTrigger::kRejectStreak: return "REJECT_STREAK";
     case BlackboxTrigger::kExternalRequest: return "EXTERNAL_REQUEST";
+    case BlackboxTrigger::kGlobalCheckpoint: return "GLOBAL_CHECKPOINT";
   }
   return "UNKNOWN";
 }
@@ -204,7 +205,7 @@ bool load_blackbox_bundle(const std::string & path, BlackboxBundle & out_bundle)
     return false;
   }
   if (!std::isfinite(out_bundle.trigger_stamp_s) ||
-    reason_u8 > static_cast<std::uint8_t>(BlackboxTrigger::kExternalRequest) ||
+    reason_u8 > static_cast<std::uint8_t>(BlackboxTrigger::kGlobalCheckpoint) ||
     n_odoms > kMaxBundleOdoms || n_scans > kMaxBundleScans)
   {
     log_message(
@@ -420,6 +421,18 @@ void BlackboxRecorder::trigger(double stamp_s, BlackboxTrigger reason)
   }
 }
 
+void BlackboxRecorder::checkpoint_global(double stamp_s, bool continue_capture)
+{
+  if (!cfg_.enabled || !std::isfinite(stamp_s)) {return;}
+  std::lock_guard<std::mutex> rlk(ring_mtx_);
+  if (capturing_post_) {dispatch_snapshot();}
+  if (continue_capture) {
+    capturing_post_ = true;
+    active_reason_ = BlackboxTrigger::kGlobalCheckpoint;
+    trigger_stamp_s_ = stamp_s;
+  }
+}
+
 void BlackboxRecorder::start_capture(double stamp_s, BlackboxTrigger reason)
 {
   if (capturing_post_) {
@@ -444,6 +457,7 @@ void BlackboxRecorder::dispatch_snapshot()
     std::lock_guard<std::mutex> lk(job_mtx_);
     if (job_pending_) {
       // 后台槽位尚未消费完，放弃本次避免阻塞主定位线程
+      log_message(LogLevel::kWarn, "BlackboxRecorder", "snapshot dropped: writer queue full");
       capturing_post_ = false;
       return;
     }

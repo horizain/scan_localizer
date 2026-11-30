@@ -187,6 +187,55 @@ TEST(BlackboxRecorderTest, CapturesPrePostWindowAndDownsamplesLargeScans)
   }
 }
 
+TEST(BlackboxRecorderTest, GlobalCheckpointsBypassCooldownAndCaptureRecovery)
+{
+  ScopedTempDir tmp("global_checkpoint");
+  sloc::BlackboxConfig cfg;
+  cfg.output_dir = tmp.path.string();
+  cfg.pre_seconds = 2.0;
+  cfg.post_seconds = 30.0;
+  cfg.cooldown_s = 60.0;
+  sloc::BlackboxRecorder rec(cfg);
+  const auto scan = make_ring_scan(100, 4.0);
+  sloc::CoreOutput out;
+  out.state = sloc::LocState::TRACKING;
+  rec.record_scan(10.0, scan, out);
+  rec.trigger(10.0, sloc::BlackboxTrigger::kWallPhysReject);
+  rec.checkpoint_global(11.0, true);
+  rec.flush_and_wait();
+  out.state = sloc::LocState::GLOBAL;
+  rec.record_odom(12.0, sloc::Pose2(1.0, 2.0, 0.1));
+  rec.record_scan(12.0, scan, out);
+  rec.record_scan(30.0, scan, out);
+  rec.checkpoint_global(31.0, true);
+  rec.flush_and_wait();
+  rec.record_scan(32.0, scan, out);
+  rec.record_scan(40.0, scan, out);
+  rec.checkpoint_global(41.0, false);
+  rec.flush_and_wait();
+  std::vector<sloc::BlackboxBundle> bundles;
+  for (const auto & e : fs::directory_iterator(tmp.path)) {
+    if (e.path().extension() != ".slocbb") {continue;}
+    sloc::BlackboxBundle b;
+    ASSERT_TRUE(sloc::load_blackbox_bundle(e.path().string(), b));
+    bundles.push_back(std::move(b));
+  }
+  ASSERT_EQ(bundles.size(), 3u);
+  int global_bundles = 0;
+  bool contains_12 = false, contains_40 = false;
+  for (const auto & b : bundles) {
+    if (b.reason != sloc::BlackboxTrigger::kGlobalCheckpoint) {continue;}
+    ++global_bundles;
+    for (const auto & frame : b.scans) {
+      contains_12 |= frame.stamp_s == 12.0;
+      contains_40 |= frame.stamp_s == 40.0;
+    }
+  }
+  EXPECT_EQ(global_bundles, 2);
+  EXPECT_TRUE(contains_12);
+  EXPECT_TRUE(contains_40);
+}
+
 TEST(BlackboxRecorderTest, CooldownSuppressesStormAndQuotaRotatesOldestFiles)
 {
   ScopedTempDir tmp("quota");

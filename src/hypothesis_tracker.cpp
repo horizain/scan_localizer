@@ -19,11 +19,13 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <sstream>
 #include <utility>
 #include <vector>
 
 #include "localizer_core_internal.hpp"
 #include "scan_slam/localizer_core.hpp"
+#include "scan_slam/logging.hpp"
 
 namespace sloc
 {
@@ -227,7 +229,9 @@ bool LocalizerCore::try_promote_hypotheses(
       h.pose = Pose2(mr.pose.x, mr.pose.y, wrap_angle(mr.pose.theta));
       h.last_score = mr.score;
       ++h.confirm_count;
-      if (h.confirm_count >= req_frames && mr.score > best_score) {
+      const int eff_req_frames = (real_scan && h.from_timed_out_weak) ?
+        std::max(req_frames, 3) : req_frames;
+      if (h.confirm_count >= eff_req_frames && mr.score > best_score) {
         best_score = mr.score;
         best_idx = static_cast<int>(i);
       }
@@ -511,10 +515,18 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
     if (try_promote_hypotheses(active_scan, delta, out)) {
       return true;
     }
-    // 仅当存在本轮匹配健康（last_score >= min_score 且 confirm_count > 0）的活跃竞争假设时，
-    // 才暂缓重跑全局搜索；若旧队列全为失效残留假设，立即清空并回退全局搜索。
+    // 仅当存在本轮匹配健康的活跃竞争假设时，才暂缓重跑全局搜索；
+    // 若假设来自 timed_out_weak（全局未穷举完的弱候选），除非后续帧已真正通过确认门槛
+    // (confirm_count > 0)，否则立即清队放行更大预算的指数退避重搜。
     bool has_live_competing = false;
     for (const auto & h : hypotheses_) {
+      if (h.from_timed_out_weak) {
+        if (h.confirm_count > 0) {
+          has_live_competing = true;
+          break;
+        }
+        continue;
+      }
       if (h.confirm_count > 0 || h.last_score >= cfg_.min_score) {
         has_live_competing = true;
         break;
@@ -556,6 +568,8 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
         Pose2 pose;
         double eff_score{0.0};
         double inlier{0.0};
+        double wall_visibility{1.0};
+        double frontier_visibility{1.0};
         Cov3 cov{Cov3::Identity() * 0.04};
         bool has_cov{false};
         bool from_twin{false};
@@ -576,6 +590,8 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
             cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);
           ec.eff_score = obs.global_rank_score();
           ec.inlier = obs.geom_inlier;
+          ec.wall_visibility = obs.wall_visibility;
+          ec.frontier_visibility = obs.frontier_visibility;
           if (is_valid_spd_cov3(mr.covariance)) {
             ec.cov = 0.5 * (mr.covariance + mr.covariance.transpose());
             ec.has_cov = true;
@@ -589,6 +605,8 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
             cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);
           ec.eff_score = obs.global_rank_score();
           ec.inlier = obs.geom_inlier;
+          ec.wall_visibility = obs.wall_visibility;
+          ec.frontier_visibility = obs.frontier_visibility;
         } else {
           continue;
         }
@@ -619,6 +637,13 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
         }
       }
 
+      if (dedup.empty()) {
+        std::ostringstream msg;
+        msg << "reason=no_usable_candidate timed_out=" << gres.timed_out
+            << " expanded=" << gres.expanded_nodes << " raw_score=" << gres.score
+            << " raw_candidates=" << raw_cands.size();
+        log_message(LogLevel::kInfo, "GLOBAL_VERIFY", msg.str());
+      }
       if (!dedup.empty()) {
         // MapPrior 孪生区主动交叉验证：最优候选落在自相似区时，
         // 主动探测全部孪生锚点，防止 B&B 漏峰
@@ -654,6 +679,8 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
                   cfg_.match_opt.inlier_gate, cfg_.use_visibility_check);
                 tc.eff_score = tobs.global_rank_score();
                 tc.inlier = tobs.geom_inlier;
+                tc.wall_visibility = tobs.wall_visibility;
+                tc.frontier_visibility = tobs.frontier_visibility;
                 if (tc.eff_score >= cfg_.min_score) {
                   if (is_valid_spd_cov3(tmr.covariance)) {
                     tc.cov = 0.5 * (tmr.covariance + tmr.covariance.transpose());
@@ -741,12 +768,28 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
         const bool timed_out_weak = gres.timed_out &&
           (best.eff_score < cfg_.hyp_min_score || best.inlier < cfg_.hyp_min_inlier);
 
+        {
+          std::ostringstream msg;
+          msg << "timed_out=" << gres.timed_out << " expanded=" << gres.expanded_nodes
+              << " raw_score=" << gres.score << " candidates=" << dedup.size()
+              << " best_pose=" << best.pose.x << "," << best.pose.y << "," << best.pose.theta
+              << " best_score=" << best.eff_score << " inlier=" << best.inlier
+              << " wall=" << best.wall_visibility << " frontier=" << best.frontier_visibility
+              << " competing=" << competing_eff << " ambiguous=" << ambiguous
+              << " timed_out_weak=" << timed_out_weak
+              << " min_score=" << cfg_.hyp_min_score << " min_inlier=" << cfg_.hyp_min_inlier;
+          log_message(LogLevel::kInfo, "GLOBAL_VERIFY", msg.str());
+        }
         if (ambiguous || timed_out_weak) {
           clear_hypotheses();
           const double p_bg = std::clamp(cfg_.min_score, 0.10, 0.60);
           const double keep_floor = std::max(cfg_.min_score, best.eff_score - 0.20);
           for (const auto & d : dedup) {
             if (d.eff_score < keep_floor || hypotheses_.size() >= cfg_.max_hypotheses) {
+              continue;
+            }
+            // 超时截断产生的低内点垃圾候选不得入队，避免阻断指数退避重试或旋转期单峰误锁
+            if (timed_out_weak && d.inlier < cfg_.min_inlier_ratio) {
               continue;
             }
             Hypothesis h;
@@ -759,6 +802,7 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
             h.ema_score = d.eff_score;
             h.eval_count = 1;
             h.seeded_ambiguous = true;
+            h.from_timed_out_weak = timed_out_weak;
             hypotheses_.push_back(h);
           }
           if (has_odom_ && !first_fix_) {
