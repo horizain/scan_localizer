@@ -162,6 +162,7 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
   triplets.reserve(edges_.size() * 36 + static_cast<std::size_t>(dim));
 
   Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
+  bool pattern_analyzed = false;
 
   for (int iter = 0; iter < opt.max_iterations; ++iter) {
     triplets.clear();
@@ -235,7 +236,11 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
     Eigen::SparseMatrix<double> H(dim, dim);
     H.setFromTriplets(triplets.begin(), triplets.end());
 
-    solver.compute(H);
+    if (!pattern_analyzed) {
+      solver.analyzePattern(H);
+      pattern_analyzed = true;
+    }
+    solver.factorize(H);
     if (solver.info() != Eigen::Success) {
       lambda = std::min(opt.lm_max_lambda, lambda * 10.0);
       continue;

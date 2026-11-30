@@ -160,6 +160,12 @@ public:
   // 应用后台异步闭环线程返回的闭环约束并触发位姿图优化
   int applyLoopClosureEdges(const std::vector<PoseEdge2D> & edges);
 
+  // 应用后台异步闭环线程返回的预构建 MapField 与后台已求解位姿（前端 O(N) 零求解阻塞）
+  int applyAsyncLoopResults(const std::vector<LoopWorkerResult> & results);
+
+  // 取出尚未派发后台构建 MapField 的冻结子图任务（每个子图仅派发一次）
+  std::vector<PendingSubmapBuild> takePendingSubmapBuilds();
+
   // 触发一次全局位姿图优化并同步当前位姿
   PoseGraphStats optimizeGraph();
 
@@ -186,6 +192,7 @@ private:
     Pose2 anchor_pose_at_creation{};
     std::shared_ptr<SubmapGrid> grid;
     std::shared_ptr<MapField> field;  // 冻结后填充
+    bool build_dispatched{false};
   };
 
   Scan preprocessScan(const Scan & raw_scan) const;

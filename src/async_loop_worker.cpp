@@ -41,6 +41,7 @@ AsyncLoopWorker::~AsyncLoopWorker()
     std::lock_guard<std::mutex> lk(mtx_);
     stop_ = true;
     has_pending_ = false;
+    pending_builds_.clear();
   }
   job_cv_.notify_all();
   idle_cv_.notify_all();
@@ -145,6 +146,18 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
       return true;
     };
 
+  // Pass 0: 后台异步构建冻结子图 MapField（严格只读消费 SubmapGrid，零数据竞争）
+  for (const auto & pb : job.pending_submap_builds) {
+    if (!pb.grid || pb.grid->empty()) {
+      continue;
+    }
+    auto occ = std::make_shared<OccupancyGrid>(pb.grid->toOccupancyGrid());
+    auto field = std::make_shared<MapField>();
+    if (field->build(occ, pb.sigma_m)) {
+      res.built_fields.emplace_back(pb.submap_id, std::move(field));
+    }
+  }
+
   // Pass 1: 快速局部宽窗闭环（仅检查在局部搜索半径内的候选子图）
   for (const auto & cand : job.candidates) {
     if (!cand.local_window_eligible || !cand.field || !cand.field->valid()) {
@@ -241,10 +254,32 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
     }
   }
 
+  // 命中闭环且启用异步图优化时，直接在后台线程完成稀疏 LM 求解并回传优化位姿
+  if (res.found && job.run_async_opt && job.graph_snapshot.numNodes() >= 2u) {
+    PoseGraph2D g = job.graph_snapshot;
+    g.addEdge(res.edge);
+    (void)g.optimize(job.graph_opt);
+    const std::size_t n_nodes = g.numNodes();
+    res.optimized_poses.reserve(n_nodes);
+    for (std::size_t i = 0; i < n_nodes; ++i) {
+      res.optimized_poses.push_back(g.nodePose(static_cast<int>(i)));
+    }
+  }
+
   const auto t1 = std::chrono::steady_clock::now();
   res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
   res.cpu_ms = cpu_timer.elapsed_ms();
   return res;
+}
+
+void AsyncLoopWorker::enqueue_submap_build(PendingSubmapBuild build_job)
+{
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    pending_builds_.push_back(std::move(build_job));
+    busy_.store(true, std::memory_order_release);
+  }
+  job_cv_.notify_one();
 }
 
 std::uint64_t AsyncLoopWorker::submit(LoopJob job)
@@ -285,7 +320,7 @@ bool AsyncLoopWorker::wait_idle(int timeout_ms)
   return idle_cv_.wait_for(
     lk,
     std::chrono::milliseconds(std::max(1, timeout_ms)),
-    [&]() {return !has_pending_ && !running_;});
+    [&]() {return !has_pending_ && pending_builds_.empty() && !running_;});
 }
 
 void AsyncLoopWorker::invalidate()
@@ -297,6 +332,7 @@ void AsyncLoopWorker::invalidate()
       dropped_.fetch_add(1, std::memory_order_relaxed);
       has_pending_ = false;
     }
+    pending_builds_.clear();
     results_.clear();
     last_cpu_us_.store(0u, std::memory_order_release);
   }
@@ -310,44 +346,71 @@ void AsyncLoopWorker::worker_loop()
   auto fine = std::make_shared<FieldGnMatcher>();
   ComposedMatcher local_matcher(std::make_shared<CorrelativeMatcher>(), fine);
 
+  bool prefer_loop_next = false;
   while (true) {
+    bool do_build = false;
+    PendingSubmapBuild build_item;
+    std::uint64_t build_epoch = 0;
     LoopJob job;
     {
       std::unique_lock<std::mutex> lk(mtx_);
-      job_cv_.wait(lk, [&]() {return stop_ || has_pending_;});
+      job_cv_.wait(lk, [&]() {return stop_ || !pending_builds_.empty() || has_pending_;});
       if (stop_) {
         break;
       }
-      job = std::move(pending_job_);
-      has_pending_ = false;
+      const bool take_loop = has_pending_ && (pending_builds_.empty() || prefer_loop_next);
+      if (!take_loop && !pending_builds_.empty()) {
+        build_item = std::move(pending_builds_.front());
+        pending_builds_.pop_front();
+        build_epoch = epoch_;
+        do_build = true;
+        prefer_loop_next = true;
+      } else {
+        job = std::move(pending_job_);
+        has_pending_ = false;
+        prefer_loop_next = false;
+      }
       running_ = true;
       busy_.store(true, std::memory_order_release);
     }
 
-    LoopWorkerResult res = evaluateJob(job, local_matcher, *fine);
-    last_cpu_us_.store(
-      static_cast<std::uint64_t>(std::max(0.0, res.cpu_ms * 1e3)),
-      std::memory_order_release);
+    LoopWorkerResult res;
+    if (do_build) {
+      res.epoch = build_epoch;
+      if (build_item.grid && !build_item.grid->empty()) {
+        auto occ = std::make_shared<OccupancyGrid>(build_item.grid->toOccupancyGrid());
+        auto field = std::make_shared<MapField>();
+        if (field->build(occ, build_item.sigma_m)) {
+          res.built_fields.emplace_back(build_item.submap_id, std::move(field));
+        }
+      }
+      completed_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      res = evaluateJob(job, local_matcher, *fine);
+      last_cpu_us_.store(
+        static_cast<std::uint64_t>(std::max(0.0, res.cpu_ms * 1e3)),
+        std::memory_order_release);
 
-    completed_.fetch_add(1, std::memory_order_relaxed);
-    if (res.found) {
-      found_.fetch_add(1, std::memory_order_relaxed);
-      if (res.used_global_fallback) {
-        global_found_.fetch_add(1, std::memory_order_relaxed);
+      completed_.fetch_add(1, std::memory_order_relaxed);
+      if (res.found) {
+        found_.fetch_add(1, std::memory_order_relaxed);
+        if (res.used_global_fallback) {
+          global_found_.fetch_add(1, std::memory_order_relaxed);
+        }
       }
     }
 
     bool notify_idle = false;
     {
       std::lock_guard<std::mutex> lk(mtx_);
-      if (res.epoch == epoch_ && res.found) {
+      if (res.epoch == epoch_ && (res.found || !res.built_fields.empty())) {
         if (results_.size() >= cfg_.max_queued_results) {
           results_.pop_front();
         }
         results_.push_back(std::move(res));
       }
       running_ = false;
-      if (!has_pending_) {
+      if (!has_pending_ && pending_builds_.empty()) {
         busy_.store(false, std::memory_order_release);
         notify_idle = true;
       }
