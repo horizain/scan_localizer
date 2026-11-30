@@ -1155,6 +1155,9 @@ LocalizerNode::OutputSnapshot LocalizerNode::buildSnapshot(
   OutputSnapshot snap;
   snap.out = out;
   snap.scan_ms = scan_ms;
+  snap.match_cpu_ms = diag.match_cpu_ms;
+  snap.global_cpu_ms = diag.global_cpu_ms;
+  snap.mapbuild_cpu_ms = diag.mapbuild_cpu_ms;
   snap.gyro_bias = diag.gyro_bias;
   snap.worker_busy = diag.worker_busy;
   snap.worker_completed = diag.worker_completed;
@@ -1312,6 +1315,15 @@ void LocalizerNode::publishOutputs(
     st.values.push_back(kv);
     kv.key = "scan_ms";
     kv.value = std::to_string(snap.scan_ms);
+    st.values.push_back(kv);
+    kv.key = "match_cpu_ms";
+    kv.value = std::to_string(snap.match_cpu_ms);
+    st.values.push_back(kv);
+    kv.key = "global_cpu_ms";
+    kv.value = std::to_string(snap.global_cpu_ms);
+    st.values.push_back(kv);
+    kv.key = "mapbuild_cpu_ms";
+    kv.value = std::to_string(snap.mapbuild_cpu_ms);
     st.values.push_back(kv);
     kv.key = "gyro_bias";
     kv.value = std::to_string(snap.gyro_bias);

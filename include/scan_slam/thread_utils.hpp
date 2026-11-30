@@ -14,13 +14,14 @@
 
 #pragma once
 // ============================================================================
-// thread_utils.hpp —— 轻量跨平台 OS 线程命名原语（零 ROS 依赖）
+// thread_utils.hpp —— 轻量跨平台线程命名与 CPU 计时原语（零 ROS 依赖）
 //
-// 在 Linux 上通过 pthread_setname_np / pthread_getname_np 设置与恢复线程名
-// （自动截断至内核 15 字符上限），便于 htop / top -H / ps -eLo 与
-// robot_resource_governor 按线程维度精确识别各定位/建图子模块 CPU 占用。
+// · Linux 线程命名：pthread_setname_np / pthread_getname_np（自动截断至 15 字符）
+// · Linux 线程 CPU 计时：clock_gettime(CLOCK_THREAD_CPUTIME_ID) 精确度量当前线程
+//   实际消耗的 CPU 时间（不含睡眠与锁等待），便于诊断输出与算力监控。
 // ============================================================================
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <string>
@@ -28,6 +29,7 @@
 
 #if defined(__linux__)
 #include <pthread.h>
+#include <time.h>
 #endif
 
 namespace sloc
@@ -65,6 +67,37 @@ inline std::string get_current_thread_name()
 #endif
   return {};
 }
+
+// 读取当前线程累计消耗的 CPU 时间 (ms)；非 Linux 回退单调墙钟
+inline double thread_cpu_time_ms()
+{
+#if defined(__linux__)
+  struct timespec ts {};
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
+    return static_cast<double>(ts.tv_sec) * 1e3 +
+           static_cast<double>(ts.tv_nsec) * 1e-6;
+  }
+#endif
+  const auto now = std::chrono::steady_clock::now().time_since_epoch();
+  return std::chrono::duration<double, std::milli>(now).count();
+}
+
+// 轻量线程级 CPU 计时器（基于 CLOCK_THREAD_CPUTIME_ID，剔除睡眠与阻塞等待）
+class ThreadCpuTimer
+{
+public:
+  ThreadCpuTimer()
+  : start_ms_(thread_cpu_time_ms()) {}
+
+  double elapsed_ms() const
+  {
+    const double dt = thread_cpu_time_ms() - start_ms_;
+    return dt > 0.0 ? dt : 0.0;
+  }
+
+private:
+  double start_ms_{0.0};
+};
 
 // RAII 作用域线程名：进入作用域时切换 OS 线程名，离开时自动恢复原名
 class ScopedThreadName

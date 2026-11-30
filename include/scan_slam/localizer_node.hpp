@@ -83,6 +83,9 @@ private:
     std::string base_frame;
     std::vector<Pose2> hypotheses;
     double scan_ms{0.0};
+    double match_cpu_ms{0.0};
+    double global_cpu_ms{0.0};
+    double mapbuild_cpu_ms{0.0};
     double gyro_bias{0.0};
     bool worker_busy{false};
     std::uint64_t worker_completed{0};

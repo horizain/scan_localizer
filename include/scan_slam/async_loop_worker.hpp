@@ -96,6 +96,7 @@ struct LoopWorkerResult
   double score{0.0};
   double visibility{0.0};
   double elapsed_ms{0.0};
+  double cpu_ms{0.0};
 };
 
 class AsyncLoopWorker
@@ -133,6 +134,10 @@ public:
   {
     return global_found_.load(std::memory_order_acquire);
   }
+  double last_cpu_ms() const
+  {
+    return static_cast<double>(last_cpu_us_.load(std::memory_order_acquire)) * 1e-3;
+  }
 
 private:
   void apply_thread_isolation();
@@ -158,6 +163,7 @@ private:
   std::atomic<std::uint64_t> completed_{0};
   std::atomic<std::uint64_t> found_{0};
   std::atomic<std::uint64_t> global_found_{0};
+  std::atomic<std::uint64_t> last_cpu_us_{0};
   std::thread worker_;
 };
 

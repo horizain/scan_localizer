@@ -190,6 +190,10 @@ TEST(LocalizerPipelineTest, AsyncGlobalRecoversUnderTightInitialBudget)
   ASSERT_TRUE(recovered);
   EXPECT_LT(std::hypot(last_out.pose.x - gt.x, last_out.pose.y - gt.y), 0.35);
   EXPECT_LT(std::abs(sloc::wrap_angle(last_out.pose.theta - gt.theta)), 0.25);
+  const auto diag = pipe.diagnostics_snapshot(&last_out);
+  EXPECT_GT(diag.mapbuild_cpu_ms, 0.0);
+  EXPECT_GT(diag.match_cpu_ms, 0.0);
+  EXPECT_GT(diag.global_cpu_ms, 0.0);
 }
 
 }  // namespace

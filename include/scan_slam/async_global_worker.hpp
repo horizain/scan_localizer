@@ -53,6 +53,7 @@ struct GlobalWorkerResult
   std::uint64_t request_id{0};
   double stamp_s{0.0};
   double elapsed_ms{0.0};
+  double cpu_ms{0.0};
   GlobalResult result{};
 };
 
@@ -85,6 +86,10 @@ public:
   bool is_busy() const {return busy_.load(std::memory_order_acquire);}
   std::uint64_t dropped_count() const {return dropped_.load(std::memory_order_acquire);}
   std::uint64_t completed_count() const {return completed_.load(std::memory_order_acquire);}
+  double last_cpu_ms() const
+  {
+    return static_cast<double>(last_cpu_us_.load(std::memory_order_acquire)) * 1e-3;
+  }
 
 private:
   struct Job
@@ -117,6 +122,7 @@ private:
   std::atomic<bool> busy_{false};
   std::atomic<std::uint64_t> dropped_{0};
   std::atomic<std::uint64_t> completed_{0};
+  std::atomic<std::uint64_t> last_cpu_us_{0};
   std::thread worker_;
 };
 

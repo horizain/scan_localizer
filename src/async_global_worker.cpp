@@ -80,6 +80,7 @@ void AsyncGlobalWorker::invalidate()
   pending_job_ = Job{};
   has_result_ = false;
   latest_result_ = GlobalWorkerResult{};
+  last_cpu_us_.store(0u, std::memory_order_release);
   busy_.store(running_, std::memory_order_release);
 }
 
@@ -214,6 +215,7 @@ void AsyncGlobalWorker::worker_loop()
     }
 
     const auto t0 = std::chrono::steady_clock::now();
+    const ThreadCpuTimer cpu_timer;
     GlobalResult gres;
     if (job.field && job.field->valid() && !job.scan.points.empty()) {
       const double ang_step =
@@ -233,6 +235,10 @@ void AsyncGlobalWorker::worker_loop()
     const auto t1 = std::chrono::steady_clock::now();
     const double elapsed_ms =
       std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double cpu_ms = cpu_timer.elapsed_ms();
+    last_cpu_us_.store(
+      static_cast<std::uint64_t>(std::max(0.0, cpu_ms * 1e3)),
+      std::memory_order_release);
 
     bool accepted_epoch = false;
     {
@@ -242,6 +248,7 @@ void AsyncGlobalWorker::worker_loop()
         latest_result_.request_id = job.request_id;
         latest_result_.stamp_s = job.stamp_s;
         latest_result_.elapsed_ms = elapsed_ms;
+        latest_result_.cpu_ms = cpu_ms;
         latest_result_.result = std::move(gres);
         has_result_ = true;
         accepted_epoch = true;

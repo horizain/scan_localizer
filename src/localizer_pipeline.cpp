@@ -132,6 +132,7 @@ bool LocalizerPipeline::load_map(
     }
   }
 
+  const ThreadCpuTimer mapbuild_cpu;
   auto field = std::make_shared<MapField>();
   if (!field->build(
       grid, sigma, 65, 25, pool_levels, true, max_mem_mb))
@@ -146,6 +147,7 @@ bool LocalizerPipeline::load_map(
   if (!matcher) {
     return false;
   }
+  const double mapbuild_cpu_ms = mapbuild_cpu.elapsed_ms();
 
   std::string eff_zones_path =
     zones_json_path.empty() ? zones_cfg : zones_json_path;
@@ -197,6 +199,7 @@ bool LocalizerPipeline::load_map(
     blackbox_->set_map_hash(field_->map_hash());
     blackbox_->set_active_zones("");
   }
+  last_mapbuild_cpu_ms_ = mapbuild_cpu_ms;
   last_map_load_ok_ = true;
   last_map_load_error_.clear();
 
@@ -523,7 +526,9 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
     has_last_scan_ = true;
 
     const auto t_scan0 = std::chrono::steady_clock::now();
+    const ThreadCpuTimer match_cpu;
     out = core_->on_scan(active_scan);
+    last_match_cpu_ms_ = match_cpu.elapsed_ms();
     const double scan_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t_scan0).count();
     if (scan_ms_out != nullptr) {
@@ -578,7 +583,9 @@ bool LocalizerPipeline::nomotion_update(
   if (!field_ || !has_last_scan_) {return false;}
   active_scan_stamp_s_ = stamp_s;
   const auto t_scan0 = std::chrono::steady_clock::now();
+  const ThreadCpuTimer match_cpu;
   out = core_->on_scan(last_scan_);
+  last_match_cpu_ms_ = match_cpu.elapsed_ms();
   const double scan_ms = std::chrono::duration<double, std::milli>(
     std::chrono::steady_clock::now() - t_scan0).count();
   if (scan_ms_out != nullptr) {
@@ -695,9 +702,11 @@ GlobalResult LocalizerPipeline::run_global_locked(
       return out;
     }
   } else {
+    const ThreadCpuTimer global_cpu;
     const double ang_step = compute_adaptive_ang_step(*field_, scan);
     g = global_correlative(
       *field_, scan, 3, ang_step, 8, effective_global_budget_ms_locked());
+    last_sync_global_cpu_ms_ = global_cpu.elapsed_ms();
     if (g.valid) {
       global_timeout_streak_ = 0;
     } else if (g.timed_out) {
@@ -827,6 +836,10 @@ PipelineDiagnostics LocalizerPipeline::diagnostics_snapshot(
   diag.hypotheses.insert(
     diag.hypotheses.end(), core_hyps.begin(), core_hyps.end());
   diag.calib = calib_monitor_.status();
+  diag.match_cpu_ms = last_match_cpu_ms_;
+  diag.global_cpu_ms =
+    global_worker_ ? global_worker_->last_cpu_ms() : last_sync_global_cpu_ms_;
+  diag.mapbuild_cpu_ms = last_mapbuild_cpu_ms_;
   return diag;
 }
 

@@ -23,6 +23,7 @@
 //   · 透传 IMU 陀螺航向融合与在线零偏估计 b_g，抗重度轮式旋转打滑；
 //   · 一键收尾等待后台闭环完成、全局 PGO 并导出标准 YAML + PGM。
 // ============================================================================
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -58,6 +59,9 @@ struct MapperPipelineDiagnostics
   std::uint64_t worker_dropped{0};
   std::uint64_t worker_found{0};
   std::uint64_t worker_global_found{0};
+  double match_cpu_ms{0.0};
+  double loop_cpu_ms{0.0};
+  double mapbuild_cpu_ms{0.0};
 };
 
 class MapperPipeline
@@ -126,6 +130,8 @@ private:
   Pose2 last_scan_odom_{};
   Pose2 map_to_odom_{};
 
+  double last_match_cpu_ms_{0.0};
+  mutable std::atomic<std::uint64_t> last_mapbuild_cpu_us_{0};
   MapperCore core_;
   AsyncLoopWorker loop_worker_;
 };

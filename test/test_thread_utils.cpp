@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <chrono>
+#include <cmath>
 #include <string>
 #include <thread>
 
@@ -68,5 +70,30 @@ TEST(ThreadUtilsTest, ScopedThreadNameRestoresNestedNames)
   EXPECT_EQ(inner_name, "smap_mapbuild");
   EXPECT_EQ(restored_outer, "smap_match");
   EXPECT_EQ(restored_base, "base_worker");
+#endif
+}
+
+TEST(ThreadUtilsTest, ThreadCpuTimerExcludesSleepAndMeasuresWork)
+{
+  ThreadCpuTimer sleep_timer;
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  const double sleep_cpu_ms = sleep_timer.elapsed_ms();
+
+  ThreadCpuTimer work_timer;
+  double acc = 0.0;
+  for (int i = 1; i <= 200000; ++i) {
+    acc += std::sin(static_cast<double>(i) * 1e-4);
+  }
+  const volatile double sink = acc;
+  (void)sink;
+  const double work_cpu_ms = work_timer.elapsed_ms();
+
+#if defined(__linux__)
+  // 20ms 睡眠几乎不消耗线程 CPU 时间，而真实浮点计算应有可观测 CPU 耗时
+  EXPECT_LT(sleep_cpu_ms, 10.0);
+  EXPECT_GT(work_cpu_ms, 0.0);
+#else
+  EXPECT_GE(sleep_cpu_ms, 0.0);
+  EXPECT_GE(work_cpu_ms, 0.0);
 #endif
 }
