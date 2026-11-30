@@ -123,6 +123,11 @@ void MapperNode::declareParameters()
   declare_parameter<double>("loop_min_visibility", 0.65);
   declare_parameter<double>("loop_max_cov_eig", 0.50);
   declare_parameter<int>("loop_check_every_n_keyframes", 3);
+  declare_parameter<int>("loop_max_local_candidates", 6);
+  declare_parameter<int>("loop_max_edges_per_check", 2);
+  declare_parameter<double>("loop_map_resolution_m", 0.05);
+  declare_parameter<int>("max_cached_loop_fields", 32);
+  declare_parameter<bool>("final_map_reproject", false);
   declare_parameter<std::vector<int64_t>>("loop_worker_cpu_affinity", std::vector<int64_t>{});
   declare_parameter<int>("loop_worker_nice", 10);
 }
@@ -185,6 +190,14 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
   cfg.core.loop_max_cov_eig = get_parameter("loop_max_cov_eig").as_double();
   cfg.core.loop_check_every_n_keyframes =
     static_cast<int>(get_parameter("loop_check_every_n_keyframes").as_int());
+  cfg.core.loop_max_local_candidates =
+    static_cast<int>(get_parameter("loop_max_local_candidates").as_int());
+  cfg.core.loop_max_edges_per_check =
+    static_cast<int>(get_parameter("loop_max_edges_per_check").as_int());
+  cfg.core.loop_map_resolution_m = get_parameter("loop_map_resolution_m").as_double();
+  cfg.core.max_cached_loop_fields =
+    static_cast<int>(get_parameter("max_cached_loop_fields").as_int());
+  cfg.core.final_map_reproject = get_parameter("final_map_reproject").as_bool();
 
   const auto aff = get_parameter("loop_worker_cpu_affinity").as_integer_array();
   cfg.loop_worker.cpu_affinity.clear();
