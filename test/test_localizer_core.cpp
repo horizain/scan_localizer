@@ -2053,3 +2053,148 @@ TEST(LocalizerCoreTest, TimedOutWeakLowInlierDropsAndDoesNotBlockRetry)
     EXPECT_EQ(global_calls, 2);
   }
 }
+
+TEST(LocalizerCoreTest, LowConfidenceMahalRejectionDoesNotInflateCovariance)
+{
+  const auto & wf = shared_warehouse();
+  auto sm = std::make_shared<ScriptedMatcher>();
+
+  sloc::CoreConfig cfg;
+  cfg.min_score = 0.35;
+  cfg.min_inlier_ratio = 0.45;
+  cfg.match_opt.window_lin = 0.25;
+  cfg.match_opt.window_ang = 0.20;
+  cfg.odom_trans_var_per_m = 1e-3;
+  cfg.odom_trans_var_per_rad = 1.5e-2;
+  cfg.odom_rot_var_per_rad = 1.5e-2;
+  cfg.mahal_gate = 9.0;
+  cfg.mahal_soft_min_score = 0.85;
+  cfg.mahal_soft_min_inlier = 0.80;
+  cfg.mahal_soft_max_cond = 25.0;
+  cfg.anomaly_window = 0;
+
+  sloc::LocalizerCore core(cfg);
+  core.set_map(wf.field);
+  core.set_matcher(sm);
+
+  sloc::Pose2 odom(0.0, 0.0, 0.0);
+  const sloc::Pose2 p0(5.0, 5.0, 0.0);
+  core.on_odom(odom);
+  core.set_initial_pose(p0, sloc::Cov3::Identity() * 2.5e-3);
+
+  const sloc::Scan dummy = make_dummy_scan();
+  sm->next_result.valid = true;
+  sm->next_result.score = 0.74;
+  sm->next_result.inlier_ratio = 0.47;
+  sm->next_result.covariance = sloc::Cov3::Identity() * 2.0e-3;
+
+  // 遮挡原地旋转期间，低内点率 (0.47 < 0.80) 的 0.53m 错峰连续触发 kMahal：
+  // 绝不能通过未门控的秩 1 膨胀把 P4_ 吹大到 ~0.28 m^2 从而放行误跳。
+  for (int i = 0; i < 6; ++i) {
+    odom = odom * sloc::Pose2(0.0, 0.0, -0.10);
+    core.on_odom(odom);
+    const double th = sloc::wrap_angle(-0.10 * (i + 1));
+    sm->next_result.pose = sloc::Pose2(p0.x, p0.y + 0.53, sloc::wrap_angle(th - 0.20));
+    const auto out = core.on_scan(dummy);
+    EXPECT_FALSE(out.accepted) << "frame " << i;
+    EXPECT_EQ(out.diag.reject_flags, sloc::GateFlag::kMahal) << "frame " << i;
+    const double max_xy_var = core.last_cov().topLeftCorner<2, 2>().maxCoeff();
+    EXPECT_LT(max_xy_var, 0.03) << "frame " << i;
+  }
+}
+
+TEST(LocalizerCoreTest, DegenerateCorridorMahalRejectionNeverInflatesAcrossMultipleFrames)
+{
+  const auto & wf = shared_warehouse();
+  auto sm = std::make_shared<ScriptedMatcher>();
+
+  sloc::CoreConfig cfg;
+  cfg.min_score = 0.35;
+  cfg.min_inlier_ratio = 0.45;
+  cfg.match_opt.window_lin = 0.25;
+  cfg.match_opt.window_ang = 0.20;
+  cfg.mahal_gate = 9.0;
+  cfg.mahal_soft_min_score = 0.85;
+  cfg.mahal_soft_min_inlier = 0.80;
+  cfg.mahal_soft_max_cond = 25.0;
+  cfg.anomaly_window = 0;
+
+  sloc::LocalizerCore core(cfg);
+  core.set_map(wf.field);
+  core.set_matcher(sm);
+  core.on_odom(sloc::Pose2(0.0, 0.0, 0.0));
+  core.set_initial_pose(sloc::Pose2(5.0, 5.0, 0.0), sloc::Cov3::Identity() * 1e-4);
+
+  const sloc::Scan dummy = make_dummy_scan();
+  sm->next_result.valid = true;
+  sm->next_result.score = 0.96;
+  sm->next_result.inlier_ratio = 0.94;
+  sm->next_result.covariance = sloc::Cov3::Zero();
+  sm->next_result.covariance(0, 0) = 5e-2;  // cond = 100 > 25
+  sm->next_result.covariance(1, 1) = 5e-4;
+  sm->next_result.covariance(2, 2) = 5e-4;
+  sm->next_result.pose = sloc::Pose2(5.0, 5.28, 0.0);
+
+  for (int i = 0; i < 6; ++i) {
+    const auto out = core.on_scan(dummy);
+    EXPECT_FALSE(out.accepted) << "frame " << i;
+    EXPECT_EQ(out.diag.reject_flags, sloc::GateFlag::kMahal) << "frame " << i;
+    EXPECT_LT(core.last_cov()(1, 1), 1e-3) << "frame " << i;
+  }
+}
+
+TEST(LocalizerCoreTest, MahalSoftGateRequiresSameBasinConfirmationAfterUnrelatedRejectStreak)
+{
+  const auto & wf = shared_warehouse();
+  auto sm = std::make_shared<ScriptedMatcher>();
+
+  sloc::CoreConfig cfg;
+  cfg.min_score = 0.35;
+  cfg.min_inlier_ratio = 0.45;
+  cfg.mahal_gate = 9.0;
+  cfg.mahal_soft_min_score = 0.85;
+  cfg.mahal_soft_min_inlier = 0.80;
+  cfg.mahal_soft_max_cond = 25.0;
+  cfg.anomaly_window = 0;
+
+  sloc::LocalizerCore core(cfg);
+  core.set_map(wf.field);
+  core.set_matcher(sm);
+  core.on_odom(sloc::Pose2(0.0, 0.0, 0.0));
+  core.set_initial_pose(sloc::Pose2(5.0, 5.0, 0.0), sloc::Cov3::Identity() * 1e-4);
+
+  const sloc::Scan dummy = make_dummy_scan();
+  sm->next_result.valid = true;
+  sm->next_result.covariance = sloc::Cov3::Identity() * 5e-4;
+
+  // 1) 前 3 帧因遮挡 kInlier 被拒（reject_streak_ 累计至 3）
+  sm->next_result.pose = sloc::Pose2(5.0, 5.0, 0.0);
+  sm->next_result.score = 0.70;
+  sm->next_result.inlier_ratio = 0.30;
+  for (int i = 0; i < 3; ++i) {
+    const auto out = core.on_scan(dummy);
+    EXPECT_FALSE(out.accepted);
+    EXPECT_EQ(out.diag.reject_flags, sloc::GateFlag::kInlier);
+  }
+
+  // 2) 第 4 帧首次出现高分异峰 (+0.40m, 0)：尽管 reject_streak_>=1，仍须拒绝并仅登记候选盆地
+  sm->next_result.pose = sloc::Pose2(5.40, 5.0, 0.0);
+  sm->next_result.score = 0.95;
+  sm->next_result.inlier_ratio = 0.92;
+  const auto out4 = core.on_scan(dummy);
+  EXPECT_FALSE(out4.accepted);
+  EXPECT_EQ(out4.diag.reject_flags, sloc::GateFlag::kMahal);
+
+  // 3) 第 5 帧跳到另一不同盆地 (0, +0.40m)：与上帧候选相距 0.57m > 0.15m，不确认，改登记新盆地
+  sm->next_result.pose = sloc::Pose2(5.0, 5.40, 0.0);
+  const auto out5 = core.on_scan(dummy);
+  EXPECT_FALSE(out5.accepted);
+  EXPECT_EQ(out5.diag.reject_flags, sloc::GateFlag::kMahal);
+
+  // 4) 第 6 帧连续落入同一盆地 (0.02, +0.39m)：同盆地确认通过，平滑软放行
+  sm->next_result.pose = sloc::Pose2(5.02, 5.39, 0.0);
+  const auto out6 = core.on_scan(dummy);
+  EXPECT_TRUE(out6.accepted);
+  EXPECT_EQ(out6.state, sloc::LocState::TRACKING);
+  EXPECT_GT(out6.pose.y, 5.15);
+}
