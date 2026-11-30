@@ -112,6 +112,7 @@ struct MapperConfig
   double odom_info_xy{100.0};        // 相邻帧里程计/前端平移信息权重
   double odom_info_theta{200.0};     // 相邻帧旋转信息权重
   double loop_info_scale{0.5};       // 闭环 Hessian 信息缩放因子
+  bool final_map_reproject{false};    // saveMapYaml 时是否启用全关键帧终态重投影
   PoseGraphOptions graph_opt{};
 };
 
@@ -175,8 +176,8 @@ public:
   // 触发一次全局位姿图优化并同步当前位姿
   PoseGraphStats optimizeGraph();
 
-  // 按优化后的全部关键帧位姿重投影合成全局 OccupancyGrid
-  OccupancyGrid buildGlobalMap() const;
+  // 合成全局 OccupancyGrid（默认子图级逆向 Log-Odds 拼图；force_reproject=true 时全关键帧重投影）
+  OccupancyGrid buildGlobalMap(bool force_reproject = false) const;
 
   // 执行最终优化并将全局地图保存为 nav2/scan_slam 兼容的 YAML + PGM
   bool saveMapYaml(const std::string & base_path, std::string & err);
