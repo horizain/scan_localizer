@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "scan_localizer/async_global_worker.hpp"
+#include "scan_slam/async_global_worker.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -21,7 +21,7 @@
 #include <string>
 #include <utility>
 
-#include "scan_localizer/logging.hpp"
+#include "scan_slam/logging.hpp"
 
 #if defined(__linux__)
 #include <pthread.h>

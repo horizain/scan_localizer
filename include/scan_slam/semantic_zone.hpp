@@ -31,10 +31,10 @@
 #include <string>
 #include <vector>
 
-#include "scan_localizer/localizer_core.hpp"
-#include "scan_localizer/map_field.hpp"
-#include "scan_localizer/scan_filter.hpp"
-#include "scan_localizer/se2.hpp"
+#include "scan_slam/localizer_core.hpp"
+#include "scan_slam/map_field.hpp"
+#include "scan_slam/scan_filter.hpp"
+#include "scan_slam/se2.hpp"
 
 namespace sloc
 {

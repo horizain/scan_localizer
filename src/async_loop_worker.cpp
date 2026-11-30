@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "scan_localizer/async_loop_worker.hpp"
+#include "scan_slam/async_loop_worker.hpp"
 
 #include <algorithm>
 #include <chrono>

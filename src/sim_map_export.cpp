@@ -22,9 +22,9 @@
 #include <filesystem>
 #include <string>
 
-#include "scan_localizer/map_io.hpp"
-#include "scan_localizer/sim_world.hpp"
-#include "scan_localizer/version.hpp"
+#include "scan_slam/map_io.hpp"
+#include "scan_slam/sim_world.hpp"
+#include "scan_slam/version.hpp"
 
 namespace
 {

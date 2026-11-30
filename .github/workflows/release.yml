@@ -25,11 +25,11 @@ jobs:
           VER="${GITHUB_REF_NAME#v}"
           if [ -z "${VER}" ] || [ "${VER}" = "main" ]; then VER="1.0.0"; fi
           ./packaging/build_deb.sh "${VER}"
-          dpkg-deb --info "scan-localizer-core_${VER}_amd64.deb"
-          dpkg-deb --contents "scan-localizer-core_${VER}_amd64.deb"
+          dpkg-deb --info "scan-slam-core_${VER}_amd64.deb"
+          dpkg-deb --contents "scan-slam-core_${VER}_amd64.deb"
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4
         with:
-          name: scan-localizer-core-deb
-          path: scan-localizer-core_*.deb
+          name: scan-slam-core-deb
+          path: scan-slam-core_*.deb

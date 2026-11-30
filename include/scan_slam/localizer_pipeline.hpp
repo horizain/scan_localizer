@@ -27,18 +27,18 @@
 #include <string>
 #include <vector>
 
-#include "scan_localizer/async_global_worker.hpp"
-#include "scan_localizer/blackbox_recorder.hpp"
-#include "scan_localizer/localizer_core.hpp"
-#include "scan_localizer/map_field.hpp"
-#include "scan_localizer/map_io.hpp"
-#include "scan_localizer/matchers.hpp"
-#include "scan_localizer/odom_sync_buffer.hpp"
-#include "scan_localizer/online_calib_monitor.hpp"
-#include "scan_localizer/pose_persistence.hpp"
-#include "scan_localizer/scan_filter.hpp"
-#include "scan_localizer/se2.hpp"
-#include "scan_localizer/semantic_zone.hpp"
+#include "scan_slam/async_global_worker.hpp"
+#include "scan_slam/blackbox_recorder.hpp"
+#include "scan_slam/localizer_core.hpp"
+#include "scan_slam/map_field.hpp"
+#include "scan_slam/map_io.hpp"
+#include "scan_slam/matchers.hpp"
+#include "scan_slam/odom_sync_buffer.hpp"
+#include "scan_slam/online_calib_monitor.hpp"
+#include "scan_slam/pose_persistence.hpp"
+#include "scan_slam/scan_filter.hpp"
+#include "scan_slam/se2.hpp"
+#include "scan_slam/semantic_zone.hpp"
 
 namespace sloc
 {

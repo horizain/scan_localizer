@@ -43,7 +43,7 @@
 #include <tf2_ros/transform_broadcaster.hpp>
 #include <tf2_ros/transform_listener.hpp>
 
-#include "scan_localizer/mapper_pipeline.hpp"
+#include "scan_slam/mapper_pipeline.hpp"
 
 namespace sloc
 {

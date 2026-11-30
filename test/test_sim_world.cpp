@@ -19,7 +19,7 @@
 #include <random>
 #include <vector>
 
-#include "scan_localizer/sim_world.hpp"
+#include "scan_slam/sim_world.hpp"
 
 namespace
 {

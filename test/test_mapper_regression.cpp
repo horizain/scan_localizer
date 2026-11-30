@@ -25,11 +25,11 @@
 #include <vector>
 
 #include "gtest/gtest.h"
-#include "scan_localizer/localizer_core.hpp"
-#include "scan_localizer/mapper_core.hpp"
-#include "scan_localizer/mapper_pipeline.hpp"
-#include "scan_localizer/matchers.hpp"
-#include "scan_localizer/sim_world.hpp"
+#include "scan_slam/localizer_core.hpp"
+#include "scan_slam/mapper_core.hpp"
+#include "scan_slam/mapper_pipeline.hpp"
+#include "scan_slam/matchers.hpp"
+#include "scan_slam/sim_world.hpp"
 
 using namespace sloc;  // NOLINT
 

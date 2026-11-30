@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "scan_localizer/blackbox_recorder.hpp"
+#include "scan_slam/blackbox_recorder.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -23,8 +23,8 @@
 #include <sstream>
 #include <utility>
 
-#include "scan_localizer/logging.hpp"
-#include "scan_localizer/version.hpp"
+#include "scan_slam/logging.hpp"
+#include "scan_slam/version.hpp"
 
 namespace sloc
 {

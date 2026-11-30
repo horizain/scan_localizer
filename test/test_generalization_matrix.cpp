@@ -22,9 +22,9 @@
 #include <random>
 #include <vector>
 
-#include "scan_localizer/localizer_core.hpp"
-#include "scan_localizer/map_field.hpp"
-#include "scan_localizer/sim_world.hpp"
+#include "scan_slam/localizer_core.hpp"
+#include "scan_slam/map_field.hpp"
+#include "scan_slam/sim_world.hpp"
 
 namespace sloc::sim
 {

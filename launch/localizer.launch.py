@@ -42,7 +42,7 @@ def _resolve_profile_files(share_dir, profile_name):
 def _launch_setup(context, *args, **kwargs):
     """Build layered parameter list and instantiate composable or standalone node."""
     del args, kwargs
-    share_dir = get_package_share_directory('scan_localizer')
+    share_dir = get_package_share_directory('scan_slam')
     default_base = os.path.join(share_dir, 'config', 'localizer.yaml')
 
     namespace = LaunchConfiguration('namespace').perform(context)
@@ -67,7 +67,7 @@ def _launch_setup(context, *args, **kwargs):
 
     if use_composition:
         composable_localizer = ComposableNode(
-            package='scan_localizer',
+            package='scan_slam',
             plugin='sloc::LocalizerNode',
             name='scan_localizer',
             namespace=namespace,
@@ -87,7 +87,7 @@ def _launch_setup(context, *args, **kwargs):
 
     return [
         Node(
-            package='scan_localizer',
+            package='scan_slam',
             executable='scan_localizer_node',
             name='scan_localizer',
             namespace=namespace,

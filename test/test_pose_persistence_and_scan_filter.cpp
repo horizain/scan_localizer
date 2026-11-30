@@ -20,8 +20,8 @@
 #include <random>
 #include <string>
 
-#include "scan_localizer/core_api.hpp"
-#include "scan_localizer/sim_world.hpp"
+#include "scan_slam/core_api.hpp"
+#include "scan_slam/sim_world.hpp"
 
 namespace
 {

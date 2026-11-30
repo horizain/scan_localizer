@@ -26,7 +26,7 @@
 // ============================================================================
 #include <string>
 
-#include "scan_localizer/map_field.hpp"
+#include "scan_slam/map_field.hpp"
 
 namespace sloc
 {

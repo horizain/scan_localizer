@@ -52,7 +52,7 @@
 #include <tf2_ros/transform_broadcaster.hpp>
 #include <tf2_ros/transform_listener.hpp>
 
-#include "scan_localizer/localizer_pipeline.hpp"
+#include "scan_slam/localizer_pipeline.hpp"
 
 namespace sloc
 {

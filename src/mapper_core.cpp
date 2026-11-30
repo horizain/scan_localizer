@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "scan_localizer/mapper_core.hpp"
+#include "scan_slam/mapper_core.hpp"
 
 #include <algorithm>
 #include <cmath>

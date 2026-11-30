@@ -31,14 +31,14 @@
 #include <string>
 #include <vector>
 
-#include "scan_localizer/async_loop_worker.hpp"
-#include "scan_localizer/map_field.hpp"
-#include "scan_localizer/map_io.hpp"
-#include "scan_localizer/matchers.hpp"
-#include "scan_localizer/pose_graph_2d.hpp"
-#include "scan_localizer/scan_filter.hpp"
-#include "scan_localizer/se2.hpp"
-#include "scan_localizer/submap_grid.hpp"
+#include "scan_slam/async_loop_worker.hpp"
+#include "scan_slam/map_field.hpp"
+#include "scan_slam/map_io.hpp"
+#include "scan_slam/matchers.hpp"
+#include "scan_slam/pose_graph_2d.hpp"
+#include "scan_slam/scan_filter.hpp"
+#include "scan_slam/se2.hpp"
+#include "scan_slam/submap_grid.hpp"
 
 namespace sloc
 {

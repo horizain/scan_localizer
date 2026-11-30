@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "scan_localizer/mapper_node.hpp"
+#include "scan_slam/mapper_node.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -28,7 +28,7 @@
 #include <tf2/time.hpp>
 
 #include "Eigen/Geometry"
-#include "scan_localizer/version.hpp"
+#include "scan_slam/version.hpp"
 
 namespace sloc
 {

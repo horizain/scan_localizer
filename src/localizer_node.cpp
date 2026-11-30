@@ -15,7 +15,7 @@
 // ============================================================================
 // LocalizerNode 实现
 // ============================================================================
-#include "scan_localizer/localizer_node.hpp"
+#include "scan_slam/localizer_node.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -29,9 +29,9 @@
 #include <tf2/time.hpp>
 
 #include "Eigen/Geometry"
-#include "scan_localizer/logging.hpp"
-#include "scan_localizer/map_io.hpp"
-#include "scan_localizer/version.hpp"
+#include "scan_slam/logging.hpp"
+#include "scan_slam/map_io.hpp"
+#include "scan_slam/version.hpp"
 
 namespace sloc
 {

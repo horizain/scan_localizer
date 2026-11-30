@@ -35,11 +35,11 @@
 #include <utility>
 #include <vector>
 
-#include "scan_localizer/localizer_core.hpp"
-#include "scan_localizer/matchers.hpp"
-#include "scan_localizer/particle_filter.hpp"
-#include "scan_localizer/sim_world.hpp"
-#include "scan_localizer/version.hpp"
+#include "scan_slam/localizer_core.hpp"
+#include "scan_slam/matchers.hpp"
+#include "scan_slam/particle_filter.hpp"
+#include "scan_slam/sim_world.hpp"
+#include "scan_slam/version.hpp"
 
 using sloc::CoreConfig;
 using sloc::Cov3;

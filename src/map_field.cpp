@@ -15,7 +15,7 @@
 // ============================================================================
 // MapField 实现 —— Meijster 精确 EDT（双向）→ SDF → 似然 → max-pool 金字塔
 // ============================================================================
-#include "scan_localizer/map_field.hpp"
+#include "scan_slam/map_field.hpp"
 
 #include <algorithm>
 #include <array>
@@ -29,7 +29,7 @@
 #include <utility>
 #include <vector>
 
-#include "scan_localizer/logging.hpp"
+#include "scan_slam/logging.hpp"
 
 namespace sloc
 {

@@ -35,7 +35,7 @@ def generate_launch_description():
     params_file = LaunchConfiguration('params_file')
 
     default_params = PathJoinSubstitution([
-        FindPackageShare('scan_localizer'), 'config', 'localizer.yaml'
+        FindPackageShare('scan_slam'), 'config', 'localizer.yaml'
     ])
 
     declare_args = [
@@ -58,14 +58,14 @@ def generate_launch_description():
     }
 
     sim = Node(
-        package='scan_localizer',
-        executable='scan_localizer_sim',
-        name='scan_localizer_sim',
+        package='scan_slam',
+        executable='scan_slam_sim',
+        name='scan_slam_sim',
         output='screen',
     )
 
     composable_localizer = ComposableNode(
-        package='scan_localizer',
+        package='scan_slam',
         plugin='sloc::LocalizerNode',
         name='scan_localizer',
         namespace='',
@@ -84,7 +84,7 @@ def generate_launch_description():
     )
 
     standalone_localizer = Node(
-        package='scan_localizer',
+        package='scan_slam',
         executable='scan_localizer_node',
         name='scan_localizer',
         namespace='',

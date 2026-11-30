@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
-  <name>scan_localizer</name>
+  <name>scan_slam</name>
   <version>1.0.0</version>
   <description>
     生产级 2D 激光已知地图定位：SDF 似然场 + 两级扫描匹配（correlative 捕获

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "scan_localizer/mapper_pipeline.hpp"
+#include "scan_slam/mapper_pipeline.hpp"
 
 #include <cmath>
 #include <utility>

@@ -19,8 +19,8 @@
 #include <memory>
 #include <random>
 
-#include "scan_localizer/async_global_worker.hpp"
-#include "scan_localizer/sim_world.hpp"
+#include "scan_slam/async_global_worker.hpp"
+#include "scan_slam/sim_world.hpp"
 
 namespace
 {

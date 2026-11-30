@@ -15,7 +15,7 @@
 // ============================================================================
 // LocalizerNode 参数声明、读取校验与动态热更新（从 localizer_node.cpp 拆分）
 // ============================================================================
-#include "scan_localizer/localizer_node.hpp"
+#include "scan_slam/localizer_node.hpp"
 
 #include <algorithm>
 #include <cmath>

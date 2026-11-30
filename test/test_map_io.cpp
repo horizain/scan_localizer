@@ -21,7 +21,7 @@
 #include <string>
 #include <vector>
 
-#include "scan_localizer/map_io.hpp"
+#include "scan_slam/map_io.hpp"
 
 namespace
 {

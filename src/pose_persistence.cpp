@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "scan_localizer/pose_persistence.hpp"
+#include "scan_slam/pose_persistence.hpp"
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
@@ -27,8 +27,8 @@
 #include <sstream>
 #include <string>
 
-#include "scan_localizer/logging.hpp"
-#include "scan_localizer/version.hpp"
+#include "scan_slam/logging.hpp"
+#include "scan_slam/version.hpp"
 
 namespace sloc
 {

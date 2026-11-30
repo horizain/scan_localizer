@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "scan_localizer/version.hpp"
+#include "scan_slam/version.hpp"
 
-#include "scan_localizer/version_info.hpp"
+#include "scan_slam/version_info.hpp"
 
 namespace sloc
 {
