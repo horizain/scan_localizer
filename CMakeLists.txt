@@ -314,6 +314,9 @@ if(BUILD_TESTING)
   sloc_add_gtest(test_mapper_pipeline
     test/test_mapper_pipeline.cpp
     scan_localizer_core scan_localizer_sim_lib)
+  sloc_add_gtest(test_mapper_regression
+    test/test_mapper_regression.cpp
+    scan_localizer_core scan_localizer_sim_lib)
 
   if(SLOC_BUILD_ROS)
     sloc_add_gtest(test_localizer_node test/test_localizer_node.cpp
