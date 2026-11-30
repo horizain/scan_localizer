@@ -374,20 +374,25 @@ MapperUpdate MapperCore::processScanWithDelta(
     active_submaps_.push_back(std::move(next_sm));
   }
 
-  // 当最老活跃子图满帧时冻结并构建 MapField（供后续闭环搜索）
+  // 当最老活跃子图满帧时冻结；异步模式下将耗时的 MapField 构建推迟至后台线程
+  bool submap_just_frozen = false;
   if (active_submaps_.front().grid->numInserts() >= cfg_.submap_num_scans) {
     SubmapRecord done = std::move(active_submaps_.front());
     active_submaps_.pop_front();
-    done.field = done.grid->freezeToMapField(cfg_.map_field_sigma);
+    if (!cfg_.async_loop_closure) {
+      done.field = done.grid->freezeToMapField(cfg_.map_field_sigma);
+    }
     finished_submaps_.push_back(std::move(done));
+    submap_just_frozen = true;
   }
 
   // 5. 闭环检测：同步执行或标记由外层 AsyncLoopWorker 异步执行
   int new_loops = 0;
   const bool loop_due =
-    cfg_.enable_loop_closure &&
+    (cfg_.enable_loop_closure &&
     !finished_submaps_.empty() &&
-    (kf_id % std::max(1, cfg_.loop_check_every_n_keyframes) == 0);
+    (kf_id % std::max(1, cfg_.loop_check_every_n_keyframes) == 0)) ||
+    (cfg_.async_loop_closure && submap_just_frozen);
 
   if (loop_due) {
     ++loop_check_counter_;
@@ -467,6 +472,12 @@ bool MapperCore::buildLoopJob(
   };
   std::vector<DistCand> scored;
 
+  if (cfg_.async_loop_closure) {
+    out.run_async_opt = true;
+    out.graph_snapshot = graph_;
+    out.graph_opt = cfg_.graph_opt;
+  }
+
   for (const auto & sm : finished_submaps_) {
     if (cur_sm_id - sm.id < cfg_.loop_min_submap_gap) {
       continue;
@@ -526,6 +537,88 @@ int MapperCore::applyLoopClosureEdges(const std::vector<PoseEdge2D> & edges)
     }
   }
   if (added > 0) {
+    (void)optimizeGraph();
+  }
+  return added;
+}
+
+std::vector<PendingSubmapBuild> MapperCore::takePendingSubmapBuilds()
+{
+  std::vector<PendingSubmapBuild> out;
+  for (auto & sm : finished_submaps_) {
+    if (!sm.build_dispatched && (!sm.field || !sm.field->valid()) &&
+      sm.grid && !sm.grid->empty())
+    {
+      sm.build_dispatched = true;
+      out.push_back({sm.id, cfg_.map_field_sigma, sm.grid});
+    }
+  }
+  return out;
+}
+
+int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & results)
+{
+  // 1. 回挂后台已构建完成的子图 MapField
+  for (const auto & r : results) {
+    for (const auto & bf : r.built_fields) {
+      if (!bf.second || !bf.second->valid()) {
+        continue;
+      }
+      for (auto & sm : finished_submaps_) {
+        if (sm.id == bf.first) {
+          sm.field = bf.second;
+          break;
+        }
+      }
+    }
+  }
+
+  // 2. 插入新闭环边并直接应用后台稀疏 LM 求解结果（前端 O(N) 刚体尾段传播，零求解阻塞）
+  int added = 0;
+  const std::vector<Pose2> * latest_poses = nullptr;
+  for (const auto & r : results) {
+    if (!r.found) {
+      continue;
+    }
+    const auto & e = r.edge;
+    if (e.from_id >= 0 && e.to_id >= 0 &&
+      static_cast<std::size_t>(e.from_id) < graph_.numNodes() &&
+      static_cast<std::size_t>(e.to_id) < graph_.numNodes() &&
+      e.from_id != e.to_id)
+    {
+      graph_.addEdge(e);
+      ++added;
+      if (r.used_global_fallback) {
+        ++global_loop_closures_;
+      }
+      if (!r.optimized_poses.empty() && r.optimized_poses.size() <= graph_.numNodes()) {
+        latest_poses = &r.optimized_poses;
+      }
+    }
+  }
+  if (added == 0) {
+    return 0;
+  }
+
+  if (latest_poses != nullptr) {
+    const std::size_t n_opt = latest_poses->size();
+    const Pose2 old_anchor = graph_.nodePose(static_cast<int>(n_opt - 1u));
+    const Pose2 new_anchor = (*latest_poses)[n_opt - 1u];
+    const Pose2 tail_corr = new_anchor * old_anchor.inverse();
+    for (std::size_t i = 0; i < n_opt; ++i) {
+      graph_.setNodePose(static_cast<int>(i), (*latest_poses)[i]);
+    }
+    const std::size_t n_total = graph_.numNodes();
+    for (std::size_t k = n_opt; k < n_total; ++k) {
+      graph_.setNodePose(
+        static_cast<int>(k), tail_corr * graph_.nodePose(static_cast<int>(k)));
+    }
+    current_pose_ = tail_corr * current_pose_;
+    if (!keyframes_.empty()) {
+      last_kf_pose_ = graph_.nodePose(keyframes_.back().id);
+      resetPoseCovarianceKeepBias();
+    }
+  } else {
     (void)optimizeGraph();
   }
   return added;

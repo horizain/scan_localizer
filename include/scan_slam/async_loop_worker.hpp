@@ -30,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <thread>
 #include <vector>
 
@@ -37,6 +38,7 @@
 #include "scan_slam/matchers.hpp"
 #include "scan_slam/pose_graph_2d.hpp"
 #include "scan_slam/se2.hpp"
+#include "scan_slam/submap_grid.hpp"
 
 namespace sloc
 {
@@ -58,6 +60,13 @@ struct LoopCandidateSnapshot
   bool local_window_eligible{true};  // true 表示在局部搜索半径内，优先走宽窗路径
   double dist_to_prior{0.0};         // 与当前位姿距离，供 Pass 2 全局 B&B 优先排序
   std::shared_ptr<const MapField> field;
+};
+
+struct PendingSubmapBuild
+{
+  int submap_id{0};
+  double sigma_m{0.20};
+  std::shared_ptr<const SubmapGrid> grid;
 };
 
 struct LoopJob
@@ -83,6 +92,12 @@ struct LoopJob
   double global_min_visibility{0.80};
   double global_min_peak_margin{0.04};
   int global_max_candidates{3};
+
+  // 后台异步构建冻结子图 MapField 与异步位姿图求解快照（彻底移出前端主线程）
+  std::vector<PendingSubmapBuild> pending_submap_builds;
+  bool run_async_opt{false};
+  PoseGraph2D graph_snapshot{};
+  PoseGraphOptions graph_opt{};
 };
 
 struct LoopWorkerResult
@@ -97,6 +112,8 @@ struct LoopWorkerResult
   double visibility{0.0};
   double elapsed_ms{0.0};
   double cpu_ms{0.0};
+  std::vector<Pose2> optimized_poses;
+  std::vector<std::pair<int, std::shared_ptr<MapField>>> built_fields;
 };
 
 class AsyncLoopWorker
@@ -116,6 +133,9 @@ public:
 
   // 前端线程提交异步闭环检测任务（Latest-Only 单槽覆盖）
   std::uint64_t submit(LoopJob job);
+
+  // 前端线程提交冻结子图异步 MapField 构建任务（FIFO 队列，不因闭环 Latest-Only 覆盖丢弃）
+  void enqueue_submap_build(PendingSubmapBuild build_job);
 
   // 前端线程非阻塞拉取全部已完成闭环结果（自动过滤陈旧 epoch）
   std::vector<LoopWorkerResult> drain_results();
@@ -154,6 +174,7 @@ private:
   bool has_pending_{false};
   bool running_{false};
   LoopJob pending_job_{};
+  std::deque<PendingSubmapBuild> pending_builds_;
   std::deque<LoopWorkerResult> results_;
   std::uint64_t next_id_{1};
   std::uint64_t epoch_{0};

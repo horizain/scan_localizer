@@ -109,3 +109,38 @@ TEST(PoseGraph2DTest, CauchyKernelSuppressesGrossOutlierLoop)
   EXPECT_LT(err_robust, 0.75);
   EXPECT_LT(std::abs(wrap_angle(p_robust.theta)), 0.1);
 }
+
+TEST(PoseGraph2DTest, Large500NodeLoopClosureConvergesCleanly)
+{
+  PoseGraph2D g;
+  constexpr int kN = 500;
+  constexpr double kRadius = 40.0;
+  std::vector<Pose2> gt;
+  gt.reserve(kN);
+  for (int i = 0; i < kN; ++i) {
+    const double ang = kTwoPi * static_cast<double>(i) / static_cast<double>(kN);
+    gt.emplace_back(kRadius * std::cos(ang), kRadius * std::sin(ang), wrap_angle(ang + 0.5 * kPi));
+  }
+
+  Pose2 odom = gt[0];
+  g.addNode(odom, true);
+  const Eigen::Matrix3d info_odom = Eigen::Vector3d(100.0, 100.0, 200.0).asDiagonal();
+  for (int i = 1; i < kN; ++i) {
+    Pose2 d = gt[i - 1].inverse() * gt[i];
+    d.x *= 1.015;
+    d.theta = wrap_angle(d.theta + 0.002);
+    odom = odom * d;
+    g.addNode(odom, false);
+    g.addEdge({i - 1, i, d, info_odom, false});
+  }
+  const Pose2 loop_meas = gt[kN - 1].inverse() * gt[0];
+  g.addEdge({kN - 1, 0, loop_meas, Eigen::Vector3d(200.0, 200.0, 400.0).asDiagonal(), true});
+
+  PoseGraphOptions opt;
+  opt.max_iterations = 50;
+  const auto st = g.optimize(opt);
+  EXPECT_TRUE(st.converged);
+  EXPECT_LT(st.final_cost, st.initial_cost * 0.05);
+  const Pose2 p_end = g.nodePose(kN - 1);
+  EXPECT_LT(std::hypot(p_end.x - gt[kN - 1].x, p_end.y - gt[kN - 1].y), 0.35);
+}

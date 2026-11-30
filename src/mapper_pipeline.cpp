@@ -71,17 +71,7 @@ int MapperPipeline::drain_and_apply_async_loops_locked()
   if (results.empty()) {
     return 0;
   }
-  std::vector<PoseEdge2D> edges;
-  edges.reserve(results.size());
-  for (const auto & r : results) {
-    if (r.found) {
-      edges.push_back(r.edge);
-    }
-  }
-  if (edges.empty()) {
-    return 0;
-  }
-  const int applied = core_.applyLoopClosureEdges(edges);
+  const int applied = core_.applyAsyncLoopResults(results);
   if (applied > 0 && has_last_scan_odom_) {
     map_to_odom_ = core_.currentPose() * last_scan_odom_.inverse();
   }
@@ -169,7 +159,12 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
     map_to_odom_ = core_.currentPose() * last_scan_odom_.inverse();
   }
 
-  // 4. 若达到闭环检测周期且处于异步模式，构造不可变快照提交后台线程
+  // 4. 派发新冻结子图后台 MapField 构建（FIFO 不丢弃）并按周期提交异步闭环快照
+  if (cfg_.core.async_loop_closure) {
+    for (auto & b : core_.takePendingSubmapBuilds()) {
+      loop_worker_.enqueue_submap_build(std::move(b));
+    }
+  }
   if (upd.loop_check_due && upd.keyframe_id >= 0) {
     LoopJob job;
     if (core_.buildLoopJob(upd.keyframe_id, job, upd.global_loop_check_due)) {
@@ -185,6 +180,12 @@ bool MapperPipeline::wait_async_idle(int timeout_ms)
   const bool idle = loop_worker_.wait_idle(timeout_ms);
   std::lock_guard<std::mutex> lk(state_mtx_);
   (void)drain_and_apply_async_loops_locked();
+  if (core_.numLoopClosures() > 0u) {
+    (void)core_.optimizeGraph();
+    if (has_last_scan_odom_) {
+      map_to_odom_ = core_.currentPose() * last_scan_odom_.inverse();
+    }
+  }
   return idle;
 }
 
