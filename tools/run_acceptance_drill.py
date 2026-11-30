@@ -13,17 +13,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Production acceptance and endurance benchmark harness for scan_localizer."""
+"""Production acceptance and endurance benchmark harness for scan_slam."""
 
 import argparse
 import json
+import math
 import os
 import platform
-import re
 import subprocess
 import sys
 import time
 
+
+EXPECTED_SCHEMA_VERSION = 1
+
+REQUIRED_UNITS = {
+    'e6_360_ms': 'ms',
+    'e9_mean_mm': 'mm',
+    'e9_max_mm': 'mm',
+    'e10_imu_accept_pct': 'pct',
+}
+
+REQUIRED_METRICS = tuple(REQUIRED_UNITS.keys())
 
 DEFAULT_GATES = {
     'max_e6_360_ms': 15.0,
@@ -32,31 +43,44 @@ DEFAULT_GATES = {
     'min_e10_imu_accept_pct': 90.0,
 }
 
+ACCEPTANCE_PREFIX = 'ACCEPTANCE_JSON:'
+
 
 def parse_benchmark_metrics(output_text):
-    """Extract key E6/E9/E10 quantitative metrics from benchmark stdout."""
+    """Extract versioned JSON acceptance metrics from benchmark stdout."""
+    payload = None
+    for line in output_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(ACCEPTANCE_PREFIX):
+            raw = stripped[len(ACCEPTANCE_PREFIX):].strip()
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError:
+                return {}
+
+    if not isinstance(payload, dict):
+        return {}
+    if payload.get('schema_version') != EXPECTED_SCHEMA_VERSION:
+        return {}
+
+    units = payload.get('units')
+    raw_metrics = payload.get('metrics')
+    if not isinstance(units, dict) or not isinstance(raw_metrics, dict):
+        return {}
+
     metrics = {}
-    m_e6 = re.search(
-        r'composed\s+\|\s+[\d.]+mm/[\d.]+ms\s+\|\s+[\d.]+mm/([\d.]+)ms',
-        output_text,
-    )
-    if m_e6:
-        metrics['e6_360_ms'] = float(m_e6.group(1))
-
-    m_e9 = re.search(
-        r'A:\s*LocalizerCore[^\n]*mean\s*=\s*([\d.]+)\s*mm[^\n]*max\s*=\s*([\d.]+)\s*mm',
-        output_text,
-    )
-    if m_e9:
-        metrics['e9_mean_mm'] = float(m_e9.group(1))
-        metrics['e9_max_mm'] = float(m_e9.group(2))
-
-    m_e10 = re.search(
-        r'10%[^\n]*\+IMU[^\n]*accept\s*=\s*([\d.]+)%',
-        output_text,
-    )
-    if m_e10:
-        metrics['e10_imu_accept_pct'] = float(m_e10.group(1))
+    for key, expected_unit in REQUIRED_UNITS.items():
+        if units.get(key) != expected_unit:
+            continue
+        if key not in raw_metrics:
+            continue
+        val = raw_metrics[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            continue
+        val_f = float(val)
+        if not math.isfinite(val_f):
+            continue
+        metrics[key] = val_f
     return metrics
 
 
@@ -65,23 +89,35 @@ def evaluate_gates(metrics, gates=None):
     cfg = dict(DEFAULT_GATES)
     if gates:
         cfg.update(gates)
+
     failures = []
-    if 'e6_360_ms' in metrics and metrics['e6_360_ms'] > cfg['max_e6_360_ms']:
+    if not isinstance(metrics, dict):
+        return False, ['metrics payload is not a dict']
+
+    for key in REQUIRED_METRICS:
+        if key not in metrics:
+            failures.append(f'missing required metric: {key}')
+            continue
+        val = metrics[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            failures.append(f'invalid non-finite metric: {key}={val}')
+
+    if failures:
+        return False, failures
+
+    if metrics['e6_360_ms'] > cfg['max_e6_360_ms']:
         failures.append(
             f"e6_360_ms={metrics['e6_360_ms']:.2f} > {cfg['max_e6_360_ms']:.2f}"
         )
-    if 'e9_mean_mm' in metrics and metrics['e9_mean_mm'] > cfg['max_e9_mean_mm']:
+    if metrics['e9_mean_mm'] > cfg['max_e9_mean_mm']:
         failures.append(
             f"e9_mean_mm={metrics['e9_mean_mm']:.2f} > {cfg['max_e9_mean_mm']:.2f}"
         )
-    if 'e9_max_mm' in metrics and metrics['e9_max_mm'] > cfg['max_e9_max_mm']:
+    if metrics['e9_max_mm'] > cfg['max_e9_max_mm']:
         failures.append(
             f"e9_max_mm={metrics['e9_max_mm']:.2f} > {cfg['max_e9_max_mm']:.2f}"
         )
-    if (
-        'e10_imu_accept_pct' in metrics
-        and metrics['e10_imu_accept_pct'] < cfg['min_e10_imu_accept_pct']
-    ):
+    if metrics['e10_imu_accept_pct'] < cfg['min_e10_imu_accept_pct']:
         failures.append(
             f"e10_imu_accept_pct={metrics['e10_imu_accept_pct']:.1f} < "
             f"{cfg['min_e10_imu_accept_pct']:.1f}"
@@ -138,11 +174,11 @@ def run_drill(binary_path, repeat=1, quick=True, output_json=''):
 def main(argv=None):
     """CLI entry point for production acceptance drill."""
     parser = argparse.ArgumentParser(
-        description='Run scan_localizer production acceptance and endurance drill.'
+        description='Run scan_slam production acceptance and endurance drill.'
     )
     parser.add_argument(
         '--binary', required=True,
-        help='Path to scan_localizer_benchmark executable',
+        help='Path to scan_slam_benchmark executable',
     )
     parser.add_argument(
         '--repeat', type=int, default=1,

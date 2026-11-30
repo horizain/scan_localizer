@@ -201,11 +201,19 @@ OccupancyGrid MapperPipeline::build_global_map() const
 }
 
 bool MapperPipeline::finalize_and_save_map(
-  const std::string & base_path, std::string & err, int wait_timeout_ms)
+  const std::string & base_path, std::string & err,
+  int wait_timeout_ms, bool * async_idle_out)
 {
-  (void)loop_worker_.wait_idle(wait_timeout_ms);
+  const bool idle = loop_worker_.wait_idle(wait_timeout_ms);
+  if (async_idle_out != nullptr) {
+    *async_idle_out = idle;
+  }
   std::lock_guard<std::mutex> lk(state_mtx_);
   (void)drain_and_apply_async_loops_locked();
+  if (!idle) {
+    err = "MapperPipeline::finalize_and_save_map: timed out waiting for pending async loop work";
+    return false;
+  }
   const bool ok = core_.saveMapYaml(base_path, err);
   if (ok && has_last_scan_odom_) {
     map_to_odom_ = core_.currentPose() * last_scan_odom_.inverse();

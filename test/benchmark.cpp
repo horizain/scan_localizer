@@ -191,12 +191,21 @@ bool is_pose_clear(
   return true;
 }
 
+struct AcceptanceSummary
+{
+  double e6_360_ms{std::numeric_limits<double>::quiet_NaN()};
+  double e9_mean_mm{std::numeric_limits<double>::quiet_NaN()};
+  double e9_max_mm{std::numeric_limits<double>::quiet_NaN()};
+  double e10_imu_accept_pct{std::numeric_limits<double>::quiet_NaN()};
+};
+
 void run_e9_trajectory(
   const OccupancyGrid & grid,
   const std::shared_ptr<MapField> & field,
   const std::shared_ptr<Matcher> & comp,
   const sim::ScanSimConfig & sim_cfg,
-  std::mt19937 & rng)
+  std::mt19937 & rng,
+  AcceptanceSummary & summary)
 {
   const auto traj = sim::make_warehouse_trajectory(2, 0.25);
   const double total_len = 0.25 * static_cast<double>(traj.size() - 1);
@@ -291,6 +300,8 @@ void run_e9_trajectory(
         cpu_ms_sum += ms_of(t0);
       }
     }
+    summary.e9_mean_mm = (err_sum / n_total) * 1000.0;
+    summary.e9_max_mm = err_max * 1000.0;
     std::cout << std::fixed << std::setprecision(4)
               << "A core+composed   : mean_err " << err_sum / n_total
               << " m, max_err " << err_max << " m, accept "
@@ -346,7 +357,8 @@ void run_e10_imu(
   const std::shared_ptr<MapField> & field,
   const std::shared_ptr<Matcher> & comp,
   const sim::ScanSimConfig & sim_cfg,
-  std::mt19937 & rng)
+  std::mt19937 & rng,
+  AcceptanceSummary & summary)
 {
   const auto traj = sim::make_warehouse_trajectory(2, 0.25);
   const double total_len = 0.25 * static_cast<double>(traj.size() - 1);
@@ -451,6 +463,9 @@ void run_e10_imu(
         }
       }
       if (use_imu) {
+        if (slip_lvl == 1) {
+          summary.e10_imu_accept_pct = 100.0 * n_acc / n_total;
+        }
         std::printf(
           "    B imu_fused  : mean_err %.4f m, max_err %.4f m, accept "
           "%.1f%% (reject %d), est_bg %.4f rad/s (true %.4f)\n",
@@ -793,6 +808,8 @@ int main(int argc, char ** argv)
               << ", accept " << accepted << "/" << kSteps << "\n";
   }
 
+  AcceptanceSummary acceptance;
+
   // ================= E6 扫描密度（含非零先验扰动与真实测距噪声）=================
   {
     std::cout << "\n== E6 scan density (720/360/180/90 beams, prior 2cm, noise 1cm) ==\n";
@@ -834,12 +851,16 @@ int main(int argc, char ** argv)
             res.pose.x - b_data[bi][i].first.x,
             res.pose.y - b_data[bi][i].first.y));
         }
+        const double t_med = stats(tt).median;
+        if (c.n == "composed" && beams[bi] == 360) {
+          acceptance.e6_360_ms = t_med;
+        }
         std::cout << std::left << std::setw(20) << c.n << std::right
                   << std::setw(10) << beams[bi]
                   << std::fixed << std::setprecision(4)
                   << std::setw(14) << stats(pe).median
                   << std::setprecision(3)
-                  << std::setw(12) << stats(tt).median << "\n";
+                  << std::setw(12) << t_med << "\n";
       }
     }
   }
@@ -971,10 +992,29 @@ int main(int argc, char ** argv)
   }
 
   // ================= E9 轨迹级架构对比 =================
-  run_e9_trajectory(grid, field, comp, sim_cfg, rng);
+  run_e9_trajectory(grid, field, comp, sim_cfg, rng, acceptance);
 
   // ================= E10 IMU 融合收益 =================
-  run_e10_imu(grid, field, comp, sim_cfg, rng);
+  run_e10_imu(grid, field, comp, sim_cfg, rng, acceptance);
+
+  auto fmt_json_num = [](double v) -> std::string {
+      if (!std::isfinite(v)) {
+        return "null";
+      }
+      char buf[64];
+      std::snprintf(buf, sizeof(buf), "%.4f", v);
+      return std::string(buf);
+    };
+  std::cout << "\nACCEPTANCE_JSON: {"
+            << "\"schema_version\":1,"
+            << "\"units\":{\"e6_360_ms\":\"ms\",\"e9_mean_mm\":\"mm\","
+            << "\"e9_max_mm\":\"mm\",\"e10_imu_accept_pct\":\"pct\"},"
+            << "\"metrics\":{"
+            << "\"e6_360_ms\":" << fmt_json_num(acceptance.e6_360_ms) << ","
+            << "\"e9_mean_mm\":" << fmt_json_num(acceptance.e9_mean_mm) << ","
+            << "\"e9_max_mm\":" << fmt_json_num(acceptance.e9_max_mm) << ","
+            << "\"e10_imu_accept_pct\":" << fmt_json_num(acceptance.e10_imu_accept_pct)
+            << "}}\n";
 
   std::cout << "\nbenchmark done.\n";
   return 0;

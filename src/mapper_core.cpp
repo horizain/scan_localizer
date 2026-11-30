@@ -645,10 +645,15 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, bool allow_global_fallback)
 
 PoseGraphStats MapperCore::optimizeGraph()
 {
+  Pose2 rel_since_last_kf{};
+  if (!keyframes_.empty()) {
+    rel_since_last_kf = last_kf_pose_.inverse() * current_pose_;
+  }
   const PoseGraphStats stats = graph_.optimize(cfg_.graph_opt);
   if (!keyframes_.empty()) {
-    current_pose_ = graph_.nodePose(keyframes_.back().id);
-    last_kf_pose_ = current_pose_;
+    last_kf_pose_ = graph_.nodePose(keyframes_.back().id);
+    current_pose_ = last_kf_pose_ * rel_since_last_kf;
+    current_pose_.theta = wrap_angle(current_pose_.theta);
     resetPoseCovarianceKeepBias();
   }
   return stats;

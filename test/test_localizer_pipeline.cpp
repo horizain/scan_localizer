@@ -196,4 +196,58 @@ TEST(LocalizerPipelineTest, AsyncGlobalRecoversUnderTightInitialBudget)
   EXPECT_GT(diag.global_cpu_ms, 0.0);
 }
 
+TEST(LocalizerPipelineTest, OdomDropoutDelayedScanAndRecoveryResetDeltaBaseline)
+{
+  const auto grid = sloc::sim::make_warehouse(0.05);
+  sloc::PipelineConfig cfg;
+  cfg.global_async = false;
+  cfg.odom_timeout_s = 0.5;
+  cfg.core.allow_odomless = true;
+
+  sloc::LocalizerPipeline pipe(cfg);
+  ASSERT_TRUE(pipe.load_map(grid));
+
+  const sloc::Pose2 gt0(6.0, 5.0, 0.0);
+  pipe.set_initial_pose(gt0);
+
+  std::mt19937 rng(91);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.noise_std = 0.005;
+
+  // 正常里程计跟踪 2 帧
+  pipe.push_odom(10.0, sloc::Pose2(0.0, 0.0, 0.0));
+  auto out0 = pipe.process_scan(10.0, sloc::sim::make_scan(grid, gt0, scfg, rng));
+  EXPECT_EQ(out0.state, sloc::LocState::TRACKING);
+
+  const sloc::Pose2 gt1(6.15, 5.0, 0.0);
+  pipe.push_odom(10.2, sloc::Pose2(0.15, 0.0, 0.0));
+  auto out1 = pipe.process_scan(10.2, sloc::sim::make_scan(grid, gt1, scfg, rng));
+  EXPECT_EQ(out1.state, sloc::LocState::TRACKING);
+
+  // 延迟扫描（t=1.0 远早于缓冲 10.0..10.2）和里程计断流（t=20.0 远晚于 10.2）均触发无里程计模式
+  const sloc::Pose2 gt2(6.25, 5.0, 0.0);
+  auto out_old = pipe.process_scan(1.0, sloc::sim::make_scan(grid, gt2, scfg, rng));
+  EXPECT_EQ(out_old.state, sloc::LocState::TRACKING);
+  EXPECT_LT(std::hypot(out_old.pose.x - gt2.x, out_old.pose.y - gt2.y), 0.15);
+
+  const sloc::Pose2 gt3(6.35, 5.0, 0.0);
+  auto out_stale = pipe.process_scan(20.0, sloc::sim::make_scan(grid, gt3, scfg, rng));
+  EXPECT_EQ(out_stale.state, sloc::LocState::TRACKING);
+  EXPECT_LT(std::hypot(out_stale.pose.x - gt3.x, out_stale.pose.y - gt3.y), 0.15);
+
+  // 里程计恢复且自身坐标大幅跳变（模拟断流期间走远），增量基准应重设而不产生假跳跃
+  pipe.push_odom(20.2, sloc::Pose2(5.0, 2.0, 0.5));
+  auto out_rec = pipe.process_scan(20.2, sloc::sim::make_scan(grid, gt3, scfg, rng));
+  EXPECT_EQ(out_rec.state, sloc::LocState::TRACKING);
+  EXPECT_TRUE(out_rec.accepted);
+  EXPECT_LT(std::hypot(out_rec.pose.x - gt3.x, out_rec.pose.y - gt3.y), 0.15);
+
+  // 时间回拨后缓冲清空并平滑续接
+  pipe.push_odom(2.0, sloc::Pose2(0.0, 0.0, 0.0));
+  auto out_rb = pipe.process_scan(2.0, sloc::sim::make_scan(grid, gt3, scfg, rng));
+  EXPECT_EQ(out_rb.state, sloc::LocState::TRACKING);
+  EXPECT_LT(std::hypot(out_rb.pose.x - gt3.x, out_rb.pose.y - gt3.y), 0.15);
+}
+
 }  // namespace

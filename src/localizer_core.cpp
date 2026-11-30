@@ -200,6 +200,11 @@ void LocalizerCore::on_odom(const Pose2 & odom_pose)
   has_odom_ = true;
 }
 
+void LocalizerCore::on_odom_unavailable()
+{
+  has_odom_ = false;
+}
+
 void LocalizerCore::on_imu_yaw(double integrated_yaw)
 {
   on_imu_yaw(integrated_yaw, 0.0);
@@ -254,10 +259,7 @@ void LocalizerCore::on_imu_gyro(double wz, double dt)
 
 Pose2 LocalizerCore::map_to_odom() const
 {
-  if (!has_odom_) {
-    return last_pose_;
-  }
-  // T_map_odom = T_map_base(t_scan) * inv(T_odom_base(t_scan))
+  // 无里程计时 odom_at_last_scan_ 为单位位姿，断流期保持相对最后有效里程计的 TF 连续性
   return last_pose_ * odom_at_last_scan_.inverse();
 }
 

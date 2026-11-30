@@ -101,7 +101,8 @@ public:
 
   // 等待异步闭环完成、执行全局位姿图优化并保存 YAML + PGM
   bool finalize_and_save_map(
-    const std::string & base_path, std::string & err, int wait_timeout_ms = 5000);
+    const std::string & base_path, std::string & err,
+    int wait_timeout_ms = 5000, bool * async_idle_out = nullptr);
 
   // 重置建图会话并使在途异步闭环任务失效
   void reset();
