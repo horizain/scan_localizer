@@ -90,7 +90,7 @@ bool AsyncLoopWorker::isWellConditionedCov(const Cov3 & cov, double max_eig)
   }
   const double cov_min = std::max(1e-5, eig_cov.eigenvalues()(0));
   const double cov_max = eig_cov.eigenvalues()(1);
-  return cov_max <= max_eig && cov_max <= 10.0 * cov_min;
+      return cov_max <= max_eig && cov_max <= 10.0 * cov_min;
 }
 
 LoopWorkerResult AsyncLoopWorker::evaluateJob(
