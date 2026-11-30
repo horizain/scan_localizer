@@ -198,14 +198,14 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
       const int fj = free_idx[static_cast<std::size_t>(id_j)];
 
       auto add_block = [&](int row_blk, int col_blk, const Eigen::Matrix3d & M) {
-        const int r0 = 3 * row_blk;
-        const int c0 = 3 * col_blk;
-        for (int r = 0; r < 3; ++r) {
-          for (int col = 0; col < 3; ++col) {
-            triplets.emplace_back(r0 + r, c0 + col, M(r, col));
+          const int r0 = 3 * row_blk;
+          const int c0 = 3 * col_blk;
+          for (int r = 0; r < 3; ++r) {
+            for (int col = 0; col < 3; ++col) {
+              triplets.emplace_back(r0 + r, c0 + col, M(r, col));
+            }
           }
-        }
-      };
+        };
 
       if (fi >= 0) {
         const Eigen::Matrix3d Hii = Ji.transpose() * Omega * Ji;

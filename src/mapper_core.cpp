@@ -63,9 +63,9 @@ void MapperCore::onImuGyro(double wz, double dt_s)
 
 Scan MapperCore::preprocessScan(const Scan & raw_scan) const
 {
-  Scan filtered = cfg_.scan_filter.active()
-    ? filter_scan(raw_scan, cfg_.scan_filter)
-    : raw_scan;
+  Scan filtered = cfg_.scan_filter.active() ?
+    filter_scan(raw_scan, cfg_.scan_filter) :
+    raw_scan;
 
   if (cfg_.scan_subsample <= 1 || filtered.points.size() <= 32) {
     return filtered;
@@ -451,13 +451,15 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, const Scan & scan)
     {
       continue;
     }
-    const Eigen::Matrix2d cov_xy = 0.5 * (
-      mr.covariance.topLeftCorner<2, 2>() +
-      mr.covariance.topLeftCorner<2, 2>().transpose());
+    const Eigen::Matrix2d cov_block = mr.covariance.topLeftCorner(2, 2);
+    const Eigen::Matrix2d cov_xy = 0.5 * (cov_block + cov_block.transpose());
     Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_cov(cov_xy);
+    if (eig_cov.info() != Eigen::Success) {
+      continue;
+    }
     const double cov_min = std::max(1e-5, eig_cov.eigenvalues()(0));
     const double cov_max = eig_cov.eigenvalues()(1);
-    if (eig_cov.info() != Eigen::Success || cov_max > job.max_cov_eig || cov_max > 10.0 * cov_min) {
+    if (cov_max > job.max_cov_eig || cov_max > 10.0 * cov_min) {
       continue;
     }
 

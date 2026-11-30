@@ -24,10 +24,18 @@ TEST(PoseGraph2DTest, ClosedSquareLoopEliminatesDrift)
 {
   // 构造 10m x 10m 闭环方框（40 步），里程计每步带明显旋转漂移
   std::vector<Pose2> gt;
-  for (int i = 0; i < 10; ++i) {gt.emplace_back(i * 1.0, 0.0, 0.0);}
-  for (int i = 0; i < 10; ++i) {gt.emplace_back(10.0, i * 1.0, kPi * 0.5);}
-  for (int i = 0; i < 10; ++i) {gt.emplace_back(10.0 - i * 1.0, 10.0, kPi);}
-  for (int i = 0; i < 10; ++i) {gt.emplace_back(0.0, 10.0 - i * 1.0, -kPi * 0.5);}
+  for (int i = 0; i < 10; ++i) {
+    gt.emplace_back(i * 1.0, 0.0, 0.0);
+  }
+  for (int i = 0; i < 10; ++i) {
+    gt.emplace_back(10.0, i * 1.0, kPi * 0.5);
+  }
+  for (int i = 0; i < 10; ++i) {
+    gt.emplace_back(10.0 - i * 1.0, 10.0, kPi);
+  }
+  for (int i = 0; i < 10; ++i) {
+    gt.emplace_back(0.0, 10.0 - i * 1.0, -kPi * 0.5);
+  }
 
   PoseGraph2D graph;
   Pose2 drifted{0.0, 0.0, 0.0};

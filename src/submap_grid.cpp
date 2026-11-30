@@ -402,7 +402,7 @@ MatchResult SubmapGrid::matchScan(
   const Eigen::Matrix3d H_metric = last_H_undamped * res_sq;
 
   // 检测 2D 平移几何退化（如无特征长走廊沿轴方向特征值显著弱于法向）
-  Eigen::Matrix2d H_xy = H_metric.topLeftCorner<2, 2>();
+  Eigen::Matrix2d H_xy = H_metric.topLeftCorner(2, 2);
   Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_xy(H_xy);
   bool corridor_degenerate = false;
   Eigen::Vector2d deg_dir(1.0, 0.0);

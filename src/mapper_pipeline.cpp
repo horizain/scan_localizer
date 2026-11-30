@@ -111,9 +111,9 @@ MapperUpdate MapperPipeline::process_scan(
   }
 
   const Scan active_scan =
-    (!rel_times_s.empty() && rel_times_s.size() == scan.points.size())
-    ? deskew_scan(scan, rel_times_s, vx, vy, wz)
-    : scan;
+    (!rel_times_s.empty() && rel_times_s.size() == scan.points.size()) ?
+    deskew_scan(scan, rel_times_s, vx, vy, wz) :
+    scan;
 
   return process_scan_with_odom(stamp_s, active_scan, have_odom, odom_at_scan);
 }

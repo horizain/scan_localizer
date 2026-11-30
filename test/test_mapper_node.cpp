@@ -20,7 +20,6 @@
 #include <random>
 #include <string>
 
-#include <gtest/gtest.h>
 #include <lifecycle_msgs/msg/state.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/odometry.hpp>
@@ -28,6 +27,7 @@
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <std_srvs/srv/trigger.hpp>
 
+#include "gtest/gtest.h"
 #include "scan_localizer/map_io.hpp"
 #include "scan_localizer/mapper_node.hpp"
 #include "scan_localizer/sim_world.hpp"
@@ -52,14 +52,15 @@ TEST_F(MapperNodeTest, LifecycleBuildMapAndSaveMapService)
     (std::filesystem::temp_directory_path() / "sloc_test_mapper_node_map").string();
 
   rclcpp::NodeOptions opts;
-  opts.parameter_overrides({
+  const std::vector<rclcpp::Parameter> overrides = {
     rclcpp::Parameter("autostart", false),
     rclcpp::Parameter("tf_broadcast", false),
     rclcpp::Parameter("map_publish_period_s", 0.2),
     rclcpp::Parameter("save_map_path", out_base),
     rclcpp::Parameter("submap_num_scans", 12),
     rclcpp::Parameter("async_loop_closure", true),
-  });
+  };
+  opts.parameter_overrides(overrides);
 
   auto mapper = std::make_shared<sloc::MapperNode>(opts);
   ASSERT_EQ(
@@ -132,9 +133,10 @@ TEST_F(MapperNodeTest, LifecycleBuildMapAndSaveMapService)
 
   ASSERT_TRUE(save_cli->wait_for_service(std::chrono::seconds(2)));
   auto fut = save_cli->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
-  for (int i = 0; i < 50 && fut.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready;
-    ++i)
-  {
+  for (int i = 0; i < 50; ++i) {
+    if (fut.wait_for(std::chrono::milliseconds(20)) == std::future_status::ready) {
+      break;
+    }
     exec.spin_some();
   }
   ASSERT_EQ(fut.wait_for(std::chrono::milliseconds(10)), std::future_status::ready);

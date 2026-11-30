@@ -78,7 +78,9 @@ Stat calc_stats(std::vector<double> v)
   s.p90 = v[idx90];
   s.max = v.back();
   double sum = 0.0;
-  for (double x : v) {sum += x;}
+  for (double x : v) {
+    sum += x;
+  }
   s.mean = sum / static_cast<double>(v.size());
   return s;
 }
@@ -550,9 +552,10 @@ int main(int argc, char ** argv)
             << std::setw(9) << "ms_p90"
             << std::setw(9) << "ms_mean" << "\n";
 
-  const std::vector<int> beam_counts = quick
-    ? std::vector<int>{360, 180}
-    : std::vector<int>{720, 360, 180, 90};
+  std::vector<int> beam_counts = {720, 360, 180, 90};
+  if (quick) {
+    beam_counts = {360, 180};
+  }
   for (int beams : beam_counts) {
     sim::ScanSimConfig sc;
     sc.beams = beams;
