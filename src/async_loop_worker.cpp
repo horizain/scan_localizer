@@ -181,12 +181,12 @@ void AsyncLoopWorker::worker_loop()
       const Eigen::Matrix2d cov_xy = 0.5 * (cov_block + cov_block.transpose());
       Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_cov(cov_xy);
       if (eig_cov.info() != Eigen::Success) {
-        continue;
+          continue;
       }
       const double cov_min = std::max(1e-5, eig_cov.eigenvalues()(0));
       const double cov_max = eig_cov.eigenvalues()(1);
       if (cov_max > job.max_cov_eig || cov_max > 10.0 * cov_min) {
-        continue;
+          continue;
       }
       const BeamPhysicsStats bp = evaluate_beam_physics(
         *cand.field, mr.pose, job.scan, job.match_opt.inlier_gate,

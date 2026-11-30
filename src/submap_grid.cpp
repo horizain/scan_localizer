@@ -410,8 +410,8 @@ MatchResult SubmapGrid::matchScan(
     const double lmin = std::max(0.0, eig_xy.eigenvalues()(0));
     const double lmax = std::max(1e-6, eig_xy.eigenvalues()(1));
     if (lmin / lmax < 0.08) {
-      corridor_degenerate = true;
-      deg_dir = eig_xy.eigenvectors().col(0);
+        corridor_degenerate = true;
+        deg_dir = eig_xy.eigenvectors().col(0);
     }
   }
 
