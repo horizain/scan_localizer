@@ -929,15 +929,47 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
   if (multi_lidar) {
     const double primary_s =
       scan_stamp.nanoseconds() > 0 ? scan_stamp.seconds() : now().seconds();
-    std::lock_guard<std::mutex> slk(sensor_mtx_);
-    for (const auto & sec : secondary_scans_) {
-      if (!sec.valid || sec.scan.points.empty()) {continue;}
-      if (std::abs(primary_s - sec.stamp_s) <= sync_win_s) {
-        scan.points.insert(
-          scan.points.end(), sec.scan.points.begin(), sec.scan.points.end());
-        scan.origins.insert(
-          scan.origins.end(), sec.scan.origins.begin(), sec.scan.origins.end());
+    std::vector<SecondaryScanCache> sec_copy;
+    {
+      std::lock_guard<std::mutex> slk(sensor_mtx_);
+      for (const auto & sec : secondary_scans_) {
+        if (!sec.valid || sec.scan.points.empty()) {continue;}
+        if (std::abs(primary_s - sec.stamp_s) <= sync_win_s) {
+          sec_copy.push_back(sec);
+        }
       }
+    }
+    Pose2 odom_primary{};
+    bool stale_p = false;
+    double age_p = 0.0;
+    const bool has_p_odom = pipe->lookup_odom(
+      primary_s, odom_primary, sync_win_s, stale_p, age_p) && !stale_p;
+    double vx = 0.0;
+    double vy = 0.0;
+    double wz = 0.0;
+    pipe->estimate_twist(primary_s, max_imu_dt_.load(), vx, vy, wz);
+
+    for (const auto & sec : sec_copy) {
+      const double dt = sec.stamp_s - primary_s;
+      Pose2 delta_p_to_s{};
+      if (std::abs(dt) > 1e-4) {
+        Pose2 odom_sec{};
+        bool stale_s = false;
+        double age_s = 0.0;
+        const bool has_s_odom = has_p_odom && pipe->lookup_odom(
+          sec.stamp_s, odom_sec, sync_win_s, stale_s, age_s) && !stale_s;
+        if (has_s_odom) {
+          delta_p_to_s = odom_primary.inverse() * odom_sec;
+        } else {
+          delta_p_to_s = Pose2(vx * dt, vy * dt, wrap_angle(wz * dt));
+        }
+      }
+      const Scan aligned = (std::abs(dt) > 1e-4) ?
+        transform_scan_with_origins(delta_p_to_s, sec.scan) : sec.scan;
+      scan.points.insert(
+        scan.points.end(), aligned.points.begin(), aligned.points.end());
+      scan.origins.insert(
+        scan.origins.end(), aligned.origins.begin(), aligned.origins.end());
     }
   }
   if (static_cast<int>(scan.points.size()) < min_pts) {

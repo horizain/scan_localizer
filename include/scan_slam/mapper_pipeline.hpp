@@ -86,12 +86,13 @@ public:
     const Scan & scan,
     const std::vector<double> & rel_times_s = {});
 
-  // 显式传入扫描时刻的 odom 位姿（供已有 TF2 精确查询的 ROS 2 节点调用）
+  // 显式传入扫描时刻的 odom 位姿（供已有 TF2 精确查询的 ROS 2 节点调用，支持统一去畸变）
   MapperUpdate process_scan_with_odom(
     double stamp_s,
     const Scan & scan,
     bool have_odom,
-    const Pose2 & odom_at_scan);
+    const Pose2 & odom_at_scan,
+    const std::vector<double> & rel_times_s = {});
 
   // 等待后台闭环线程空闲并消费全部已发现的闭环边
   bool wait_async_idle(int timeout_ms = 5000);
@@ -138,11 +139,15 @@ private:
   double pending_imu_dt_{0.0};
 
   bool has_last_scan_odom_{false};
+  double last_scan_odom_stamp_s_{0.0};
   Pose2 last_scan_odom_{};
   Pose2 map_to_odom_{};
 
   double last_match_cpu_ms_{0.0};
   mutable std::atomic<std::uint64_t> last_mapbuild_cpu_us_{0};
+  mutable std::mutex map_cache_mtx_;
+  mutable std::uint64_t cached_map_version_{0};
+  mutable OccupancyGrid cached_global_map_{};
   MapperCore core_;
   AsyncLoopWorker loop_worker_;
 };

@@ -85,9 +85,6 @@ MapperUpdate MapperPipeline::process_scan(
 {
   bool have_odom = false;
   Pose2 odom_at_scan{};
-  double vx = 0.0;
-  double vy = 0.0;
-  double wz = 0.0;
   {
     std::lock_guard<std::mutex> lk(sensor_mtx_);
     bool stale = false;
@@ -95,27 +92,16 @@ MapperUpdate MapperPipeline::process_scan(
     if (odom_sync_.lookup(stamp_s, odom_at_scan, cfg_.odom_timeout_s, stale, age_s)) {
       have_odom = !stale;
     }
-    if (have_odom) {
-      (void)odom_sync_.estimate_twist(stamp_s, vx, vy, wz);
-    }
-    if (has_last_imu_ && std::abs(stamp_s - last_imu_stamp_s_) <= cfg_.max_imu_dt_s) {
-      wz = last_imu_wz_;
-    }
   }
-
-  const Scan active_scan =
-    (!rel_times_s.empty() && rel_times_s.size() == scan.points.size()) ?
-    deskew_scan(scan, rel_times_s, vx, vy, wz) :
-    scan;
-
-  return process_scan_with_odom(stamp_s, active_scan, have_odom, odom_at_scan);
+  return process_scan_with_odom(stamp_s, scan, have_odom, odom_at_scan, rel_times_s);
 }
 
 MapperUpdate MapperPipeline::process_scan_with_odom(
   double stamp_s,
   const Scan & scan,
   bool have_odom,
-  const Pose2 & odom_at_scan)
+  const Pose2 & odom_at_scan,
+  const std::vector<double> & rel_times_s)
 {
   const ScopedThreadName scoped_name("smap_match");
   std::lock_guard<std::mutex> state_lk(state_mtx_);
@@ -123,34 +109,58 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
   // 1. 消费上一批后台异步闭环结果
   const int async_applied = drain_and_apply_async_loops_locked();
 
-  // 2. 在严格锁序 state_mtx_ -> sensor_mtx_ 下提取自上一帧以来累积的 IMU 航向增量
+  // 2. 在严格锁序 state_mtx_ -> sensor_mtx_ 下提取 IMU 增量及去畸变速度估计
   double imu_dyaw = 0.0;
   double imu_dt = 0.0;
+  double vx = 0.0;
+  double vy = 0.0;
+  double wz = 0.0;
+  bool have_twist = false;
   {
     std::lock_guard<std::mutex> sensor_lk(sensor_mtx_);
     imu_dyaw = pending_imu_dyaw_;
     imu_dt = pending_imu_dt_;
     pending_imu_dyaw_ = 0.0;
     pending_imu_dt_ = 0.0;
+    if (!rel_times_s.empty() && rel_times_s.size() == scan.points.size()) {
+      have_twist = odom_sync_.estimate_twist(stamp_s, vx, vy, wz);
+      if (has_last_imu_ && std::abs(stamp_s - last_imu_stamp_s_) <= cfg_.max_imu_dt_s) {
+        wz = last_imu_wz_;
+      }
+    }
   }
   if (imu_dt > 1e-6) {
     core_.onImuGyro(imu_dyaw / imu_dt, imu_dt);
   }
 
-  // 3. 计算扫描间里程计增量并执行建图前端
+  // 3. 计算扫描间里程计增量；若 odom_sync_ 为空（纯 TF 路径），以相邻 TF 位姿差分补齐速度
   Pose2 odom_delta{};
   bool have_delta = false;
   if (have_odom) {
     if (has_last_scan_odom_) {
       odom_delta = last_scan_odom_.inverse() * odom_at_scan;
       have_delta = true;
+      const double dt = stamp_s - last_scan_odom_stamp_s_;
+      if (!have_twist && dt > 1e-4 && dt <= 1.0) {
+        vx = odom_delta.x / dt;
+        vy = odom_delta.y / dt;
+        if (std::abs(wz) < 1e-9) {
+          wz = odom_delta.theta / dt;
+        }
+      }
     }
     last_scan_odom_ = odom_at_scan;
+    last_scan_odom_stamp_s_ = stamp_s;
     has_last_scan_odom_ = true;
   }
 
+  const Scan active_scan =
+    (!rel_times_s.empty() && rel_times_s.size() == scan.points.size()) ?
+    deskew_scan(scan, rel_times_s, vx, vy, wz) :
+    scan;
+
   const ThreadCpuTimer match_cpu;
-  MapperUpdate upd = core_.processScanWithDelta(stamp_s, scan, odom_delta, have_delta);
+  MapperUpdate upd = core_.processScanWithDelta(stamp_s, active_scan, odom_delta, have_delta);
   last_match_cpu_ms_ = match_cpu.elapsed_ms();
   upd.new_loop_closures += async_applied;
   upd.total_loop_closures = static_cast<int>(core_.numLoopClosures());
@@ -191,12 +201,39 @@ bool MapperPipeline::wait_async_idle(int timeout_ms)
 
 OccupancyGrid MapperPipeline::build_global_map() const
 {
-  std::lock_guard<std::mutex> lk(state_mtx_);
+  std::uint64_t cur_ver = 0;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    cur_ver = core_.mapVersion();
+  }
+  {
+    std::lock_guard<std::mutex> clk(map_cache_mtx_);
+    if (cur_ver != 0u && cached_map_version_ == cur_ver && !cached_global_map_.cells.empty()) {
+      return cached_global_map_;
+    }
+  }
+
+  GlobalMapSnapshot snap;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    snap = core_.captureGlobalMapSnapshot();
+  }
+  if (snap.slices.empty()) {
+    return OccupancyGrid{};
+  }
+
   const ThreadCpuTimer mapbuild_cpu;
-  OccupancyGrid grid = core_.buildGlobalMap();
+  OccupancyGrid grid = MapperCore::buildGlobalMapFromSnapshot(snap);
   last_mapbuild_cpu_us_.store(
     static_cast<std::uint64_t>(std::max(0.0, mapbuild_cpu.elapsed_ms() * 1e3)),
     std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> clk(map_cache_mtx_);
+    if (snap.version >= cached_map_version_) {
+      cached_map_version_ = snap.version;
+      cached_global_map_ = grid;
+    }
+  }
   return grid;
 }
 
@@ -275,11 +312,17 @@ void MapperPipeline::reset()
   pending_imu_dyaw_ = 0.0;
   pending_imu_dt_ = 0.0;
   has_last_scan_odom_ = false;
+  last_scan_odom_stamp_s_ = 0.0;
   last_scan_odom_ = Pose2{};
   map_to_odom_ = Pose2{};
   last_match_cpu_ms_ = 0.0;
   last_mapbuild_cpu_us_.store(0u, std::memory_order_release);
   core_.reset();
+  {
+    std::lock_guard<std::mutex> clk(map_cache_mtx_);
+    cached_map_version_ = 0u;
+    cached_global_map_ = OccupancyGrid{};
+  }
 }
 
 Pose2 MapperPipeline::pose() const

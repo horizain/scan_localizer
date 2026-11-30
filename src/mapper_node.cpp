@@ -410,6 +410,8 @@ void MapperNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr msg)
   Scan scan;
   std::vector<double> rel_times;
   scan.points.reserve(msg->ranges.size());
+  scan.origins.reserve(msg->ranges.size());
+  const Vec2 origin_base(T_base_laser.translation().x(), T_base_laser.translation().y());
   const bool use_rel_times =
     std::isfinite(msg->time_increment) && std::abs(msg->time_increment) > 1e-9;
   if (use_rel_times) {
@@ -425,6 +427,7 @@ void MapperNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr msg)
     const Eigen::Vector3d p_laser(r * std::cos(ang), r * std::sin(ang), 0.0);
     const Eigen::Vector3d p_base = T_base_laser * p_laser;
     scan.points.emplace_back(p_base.x(), p_base.y());
+    scan.origins.push_back(origin_base);
     if (use_rel_times) {
       rel_times.push_back(static_cast<double>(i) * static_cast<double>(msg->time_increment));
     }
@@ -450,7 +453,7 @@ void MapperNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr msg)
         tf.transform.translation.x,
         tf.transform.translation.y,
         quatToYaw(tf.transform.rotation));
-      upd = pipe->process_scan_with_odom(stamp_s, scan, true, odom_at_scan);
+      upd = pipe->process_scan_with_odom(stamp_s, scan, true, odom_at_scan, rel_times);
       used_tf_odom = true;
     } catch (const tf2::TransformException &) {
       used_tf_odom = false;

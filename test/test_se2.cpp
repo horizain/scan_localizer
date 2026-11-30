@@ -225,6 +225,23 @@ TEST(Se2Test, DeskewScanCompensatesSpinAndTranslationDistortion)
   EXPECT_LT(max_deskew_error, 0.02);
 }
 
+TEST(Se2Test, TransformScanWithOriginsCompensatesCrossFrameMotion)
+{
+  sloc::Scan sec;
+  sec.points.emplace_back(2.0, 0.0);
+  sec.origins.emplace_back(0.3, 0.1);
+
+  // 副雷达晚于主雷达 150ms，底盘以 1.0 m/s 沿 X 前进（delta = +0.15m）
+  const sloc::Pose2 delta(0.15, 0.0, 0.0);
+  const sloc::Scan aligned = sloc::transform_scan_with_origins(delta, sec);
+  ASSERT_EQ(aligned.points.size(), 1u);
+  ASSERT_EQ(aligned.origins.size(), 1u);
+  EXPECT_NEAR(aligned.points[0].x(), 2.15, 1e-9);
+  EXPECT_NEAR(aligned.points[0].y(), 0.0, 1e-9);
+  EXPECT_NEAR(aligned.origins[0].x(), 0.45, 1e-9);
+  EXPECT_NEAR(aligned.origins[0].y(), 0.1, 1e-9);
+}
+
 }  // namespace
 
 TEST(SE2, ImuTiltProjectionCompensatesPitchAndFiltersGround)
