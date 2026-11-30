@@ -136,17 +136,19 @@ bool AsyncGlobalWorker::wait_result(GlobalWorkerResult & out, int timeout_ms)
 
 void AsyncGlobalWorker::apply_thread_isolation()
 {
-  if (!cfg_.thread_name.empty()) {
-    (void)set_current_thread_name(cfg_.thread_name);
-  }
-#if defined(__linux__)
+  std::string thread_name;
   std::vector<int> cpus;
   int nice_val = 0;
   {
     std::lock_guard<std::mutex> lk(mtx_);
+    thread_name = cfg_.thread_name;
     cpus = cfg_.cpu_affinity;
     nice_val = cfg_.nice_value;
   }
+  if (!thread_name.empty()) {
+    (void)set_current_thread_name(thread_name);
+  }
+#if defined(__linux__)
   if (!cpus.empty()) {
     cpu_set_t set;
     CPU_ZERO(&set);

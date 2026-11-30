@@ -708,7 +708,8 @@ std::vector<PendingSubmapBuild> MapperCore::takePendingSubmapBuilds()
 
 bool MapperCore::verifyGlobalLoopConsistency(const PoseEdge2D & edge)
 {
-  // 全局闭环兜底要求至少两条近邻关键帧闭环在当前位姿图几何下成对一致（拦截对称走廊单帧 180° 假闭环）
+  // 全局闭环兜底要求至少两条近邻关键帧闭环成对几何一致
+  // （拦截对称走廊单帧 180° 假闭环）
   const Pose2 cur_from = graph_.nodePose(edge.from_id);
   const Pose2 cur_to = graph_.nodePose(edge.to_id);
   const Pose2 pred_to_world = cur_from * edge.measurement;
