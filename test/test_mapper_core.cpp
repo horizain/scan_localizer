@@ -435,3 +435,37 @@ TEST(MapperCoreTest, SaveAndLoadSessionRoundtripAndMultiSessionResume)
   EXPECT_FALSE(session_bad.loadSession(ssmap_path, err));
   std::remove(ssmap_path.c_str());
 }
+
+
+TEST(MapperCoreTest, RejectsZeroOverlapScanFromWritingMapWhileKeepingPosePrediction)
+{
+  MapperConfig cfg;
+  cfg.keyframe_dist_m = 0.25;
+  cfg.enable_loop_closure = false;
+  MapperCore mapper(cfg);
+
+  // 首帧：半径 2m 的圆形扫描建立初始子图
+  Scan ring2m;
+  for (int i = 0; i < 180; ++i) {
+    const double a = 2.0 * sloc::kPi * static_cast<double>(i) / 180.0;
+    ring2m.points.emplace_back(2.0 * std::cos(a), 2.0 * std::sin(a));
+  }
+  const auto u0 = mapper.processScan(0.0, ring2m, Pose2(0.0, 0.0, 0.0));
+  ASSERT_TRUE(u0.keyframe_inserted);
+  ASSERT_EQ(mapper.numKeyframes(), 1u);
+
+  // 第二帧：端点全部落在旧子图外的 15m 扫描，即便里程计位移超过关键帧门限也不得写图
+  Scan ring15m;
+  for (int i = 0; i < 180; ++i) {
+    const double a = 2.0 * sloc::kPi * static_cast<double>(i) / 180.0;
+    ring15m.points.emplace_back(15.0 * std::cos(a), 15.0 * std::sin(a));
+  }
+  const auto u1 = mapper.processScan(0.1, ring15m, Pose2(0.50, 0.0, 0.0));
+  EXPECT_FALSE(u1.match_accepted);
+  EXPECT_FALSE(u1.map_write_allowed);
+  EXPECT_FALSE(u1.keyframe_inserted);
+  EXPECT_EQ(mapper.numKeyframes(), 1u);
+  EXPECT_EQ(u1.consecutive_match_failures, 1);
+  // 预测位姿仍应连续推进
+  EXPECT_NEAR(u1.pose.x, 0.50, 1e-6);
+}

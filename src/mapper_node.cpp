@@ -624,8 +624,16 @@ void MapperNode::publishPoseAndStatus(
     arr.header.stamp = stamp;
     diagnostic_msgs::msg::DiagnosticStatus st;
     st.name = "scan_mapper";
-    st.level = diagnostic_msgs::msg::DiagnosticStatus::OK;
-    st.message = "MAPPING";
+    if (!upd.match_accepted || !upd.map_write_allowed) {
+      st.level = (upd.consecutive_match_failures >= 5) ?
+        diagnostic_msgs::msg::DiagnosticStatus::ERROR :
+        diagnostic_msgs::msg::DiagnosticStatus::WARN;
+      st.message = (upd.consecutive_match_failures >= 5) ?
+        "MATCH_LOST_NO_WRITE" : "MATCH_REJECTED_NO_WRITE";
+    } else {
+      st.level = diagnostic_msgs::msg::DiagnosticStatus::OK;
+      st.message = "MAPPING";
+    }
 
     auto add_kv = [&](const std::string & k, const std::string & v) {
         diagnostic_msgs::msg::KeyValue kv;
@@ -637,6 +645,11 @@ void MapperNode::publishPoseAndStatus(
     add_kv("finished_submaps", std::to_string(d.num_finished_submaps));
     add_kv("loop_closures", std::to_string(d.num_loop_closures));
     add_kv("match_score", std::to_string(upd.match_score));
+    add_kv("match_inlier_ratio", std::to_string(upd.match_inlier_ratio));
+    add_kv("known_overlap_ratio", std::to_string(upd.known_overlap_ratio));
+    add_kv("match_accepted", upd.match_accepted ? "true" : "false");
+    add_kv("map_write_allowed", upd.map_write_allowed ? "true" : "false");
+    add_kv("consecutive_match_failures", std::to_string(upd.consecutive_match_failures));
     add_kv("gyro_bias", std::to_string(d.gyro_bias));
     add_kv("worker_busy", d.worker_busy ? "true" : "false");
     add_kv("worker_completed", std::to_string(d.worker_completed));
