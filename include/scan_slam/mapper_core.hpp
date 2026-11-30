@@ -54,10 +54,13 @@ struct MapperConfig
   double keyframe_ang_rad{0.15};     // 关键帧旋转门限 (rad)
   int scan_subsample{1};             // 激光降采样步长（>=1）
 
-  // IMU 陀螺航向融合与在线零偏估计
+  // IMU 陀螺航向融合与 4D 各向异性 EKF 在线零偏估计
   bool use_imu{false};
-  double imu_bias_alpha{0.08};       // 陀螺零偏在线 EMA 融合系数 ∈ (0, 1)
+  double imu_bias_alpha{0.08};       // 兼容旧配置保留（主路径使用 4D EKF 协方差自适应增益）
   double max_gyro_bias{0.5};         // 陀螺零偏安全限幅 (rad/s)
+  double imu_rot_var_per_rad{2.0e-5};      // 陀螺角增量过程方差
+  double gyro_bias_init_var{0.25};         // 初始陀螺零偏方差 (rad/s)^2（σ=0.20 rad/s）
+  double gyro_bias_rw_var_per_s{1.0e-5};   // 陀螺零偏随机游走过程方差 (rad/s)^2/s
 
   // 前端 Scan-to-Submap 配准参数
   double match_window_lin{0.20};     // ±m
@@ -197,11 +200,14 @@ private:
   bool initialized_{false};
   bool has_last_odom_{false};
 
-  // IMU 航向增量累积与在线陀螺零偏估计
+  void resetPoseCovarianceKeepBias();
+
+  // IMU 航向增量累积与 4D 各向异性 EKF [x, y, theta, b_g]
   double imu_dyaw_{0.0};
   double imu_dt_accum_{0.0};
   bool has_imu_delta_{false};
   double gyro_bias_{0.0};
+  Eigen::Matrix4d P4_{Eigen::Matrix4d::Identity()};
 
   int next_submap_id_{0};
   int loop_check_counter_{0};
