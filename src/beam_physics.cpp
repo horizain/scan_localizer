@@ -174,7 +174,7 @@ BeamPhysicsStats evaluate_beam_physics(
       ++stats.n_short;
       continue;
     }
-    static_like_sum += field.likelihoodAtF(end_gf.x(), end_gf.y());
+    static_like_sum += field.surfaceLikelihoodAtF(end_gf.x(), end_gf.y());
     if (end_on_wall && occ_len > 0.0 && unk_len <= tau_wall) {
       // 状态 3：穿过建图静态残影团块后准确命中远端真实墙面 (clutter pass-through)
       ++stats.n_clutter_pass;

@@ -13,11 +13,13 @@
 // limitations under the License.
 
 #include "scan_slam/localizer_pipeline.hpp"
+#include "global_retry_budget.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <sstream>
 #include <utility>
 
 #include "scan_slam/logging.hpp"
@@ -271,7 +273,6 @@ bool LocalizerPipeline::request_global(bool manual, double trigger_stamp_s)
     stable_tracking_count_ = 0;
     if (global_worker_) {global_worker_->invalidate();}
     retry_gate_.reset();
-    global_timeout_streak_ = 0;
     calib_monitor_.break_continuity();
     if (blackbox_) {
       double stamp_s = trigger_stamp_s;
@@ -536,24 +537,36 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
     }
     if (out.state == LocState::TRACKING && out.accepted) {
       retry_gate_.reset();
-      global_timeout_streak_ = 0;
     }
     calib_monitor_.update(
       out.pose, odom_at_scan,
       have_odom && out.state == LocState::TRACKING && out.accepted,
       out.score, out.inlier_ratio);
     if (blackbox_) {
+      const bool recovering = out.state == LocState::GLOBAL || out.state == LocState::LOST;
+      if (recovering && (!global_capture_active_ || stamp_s < last_global_checkpoint_s_ ||
+        stamp_s - last_global_checkpoint_s_ >= 20.0))
+      {
+        blackbox_->checkpoint_global(stamp_s, true);
+        global_capture_active_ = true;
+        last_global_checkpoint_s_ = stamp_s;
+      }
       blackbox_->record_scan(stamp_s, active_scan, out);
+      if (!recovering && global_capture_active_) {
+        blackbox_->checkpoint_global(stamp_s, false);
+        global_capture_active_ = false;
+      }
     }
     if (out.state == LocState::TRACKING && out.accepted &&
       out.reject_streak == 0)
     {
       ++stable_tracking_count_;
-      if (stable_tracking_count_ >= kStableTrackingClearFrames &&
-        (!pending_hypotheses_.empty() || !global_alternates_.empty()))
-      {
-        pending_hypotheses_.clear();
-        global_alternates_.clear();
+      if (stable_tracking_count_ >= kStableTrackingClearFrames) {
+        global_timeout_streak_ = 0;
+        if (!pending_hypotheses_.empty() || !global_alternates_.empty()) {
+          pending_hypotheses_.clear();
+          global_alternates_.clear();
+        }
       }
       if (!cfg_.pose_persist_path.empty() && out.score >= 0.65 &&
         (stamp_s < last_pose_persist_s_ ||
@@ -652,8 +665,9 @@ GlobalResult LocalizerPipeline::run_global_locked(
   if (cfg_.global_async && global_worker_) {
     GlobalWorkerResult wres;
     if (global_worker_->poll_result(wres)) {
+      global_timeout_streak_ = detail::timeout_streak_after_result(
+        global_timeout_streak_, wres.result);
       if (wres.result.valid) {
-        global_timeout_streak_ = 0;
         g = std::move(wres.result);
         Pose2 odom_delta{};
         bool has_delta = false;
@@ -661,13 +675,22 @@ GlobalResult LocalizerPipeline::run_global_locked(
           std::lock_guard<std::mutex> slk(sensor_mtx_);
           has_delta = odom_sync_.compute_delta(wres.stamp_s, cur_stamp_s, odom_delta);
         }
+        const Pose2 raw_pose = g.pose;
         if (has_delta) {
           OdomSyncBuffer::extrapolate_global_result(g, odom_delta);
         }
+        std::ostringstream result_log;
+        result_log << "id=" << wres.request_id << " timed_out=" << g.timed_out
+          << " expanded=" << g.expanded_nodes << " raw_score=" << g.score
+          << " raw_pose=" << raw_pose.x << "," << raw_pose.y << "," << raw_pose.theta
+          << " odom_ok=" << has_delta << " odom_delta=" << odom_delta.x << ","
+          << odom_delta.y << "," << odom_delta.theta << " pose=" << g.pose.x << ","
+          << g.pose.y << "," << g.pose.theta << " alternates=" << g.alternates.size()
+          << " age_s=" << cur_stamp_s - wres.stamp_s
+          << " timeout_streak=" << global_timeout_streak_
+          << " next_budget_ms=" << effective_global_budget_ms_locked();
+        log_message(LogLevel::kInfo, "GLOBAL_RESULT", result_log.str());
       } else {
-        if (wres.result.timed_out) {
-          global_timeout_streak_ = std::min(global_timeout_streak_ + 1, 4);
-        }
         const double next_budget_ms = effective_global_budget_ms_locked();
         if (cur_stamp_s < last_global_fail_log_s_ ||
           (cur_stamp_s - last_global_fail_log_s_) >= 1.0)
@@ -708,11 +731,7 @@ GlobalResult LocalizerPipeline::run_global_locked(
       *field_, scan, std::max(1, cfg_.global_worker.beams_subsample),
       ang_step, 8, effective_global_budget_ms_locked());
     last_sync_global_cpu_ms_ = global_cpu.elapsed_ms();
-    if (g.valid) {
-      global_timeout_streak_ = 0;
-    } else if (g.timed_out) {
-      global_timeout_streak_ = std::min(global_timeout_streak_ + 1, 4);
-    }
+    global_timeout_streak_ = detail::timeout_streak_after_result(global_timeout_streak_, g);
   }
   if (!g.valid) {return out;}
 

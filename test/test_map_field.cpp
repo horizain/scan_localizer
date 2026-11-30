@@ -416,3 +416,37 @@ TEST(MapField, MemoryGuardrailAndPoolLevelCap)
   ASSERT_TRUE(single_lvl.build(g, 0.20, 65, 25, 1, true, 64));
   EXPECT_EQ(single_lvl.poolLevels(), 1);
 }
+
+TEST(MapFieldTest, SurfaceLikelihoodSmoothsThinWallBackOnly)
+{
+  // 5cm grid: x=0..9 free, x=10 occupied (1-cell thin wall), x=11..29 unknown
+  // Open frontier at y=15..19 where x=10 is unknown (no wall)
+  sloc::OccupancyGrid g = make_grid(30, 20, 0.05, 0);
+  for (int y = 0; y < 20; ++y) {
+    for (int x = 11; x < 30; ++x) {
+      g.cells[static_cast<std::size_t>(y) * 30 + x] = -1;
+    }
+    if (y < 12) {
+      g.cells[static_cast<std::size_t>(y) * 30 + 10] = 100;
+    } else {
+      g.cells[static_cast<std::size_t>(y) * 30 + 10] = -1;
+    }
+  }
+  sloc::MapField field;
+  ASSERT_TRUE(field.build(g, 0.20));
+
+  // Raw likelihood() contract on unknown cells remains unchanged
+  EXPECT_NEAR(field.likelihood(11, 5), field.unknown_score_, 1e-6);
+
+  // Immediately behind thin wall (x=10.55 -> rounds to unknown x=11, 2.75cm past wall):
+  // surfaceLikelihoodAtF must stay smooth and close to 1.0 instead of dropping to 0.10
+  const double behind_close = field.surfaceLikelihoodAtF(10.55, 5.0);
+  EXPECT_GT(behind_close, 0.95);
+
+  // Deep behind thin wall (>0.20m past wall, e.g. x=16 = 30cm behind wall):
+  // must stay at unknown_score_
+  EXPECT_NEAR(field.surfaceLikelihoodAtF(16.0, 5.0), field.unknown_score_, 1e-6);
+
+  // Open frontier with no nearby wall (x=11, y=18): must stay at unknown_score_
+  EXPECT_NEAR(field.surfaceLikelihoodAtF(11.0, 18.0), field.unknown_score_, 1e-6);
+}

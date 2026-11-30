@@ -836,6 +836,64 @@ Eigen::Vector2i MapField::descendToObstacle(int ix, int iy) const
   return {ix, iy};
 }
 
+double MapField::surfaceLikelihoodAtF(double gx, double gy) const
+{
+  if (!valid_ || !std::isfinite(gx) || !std::isfinite(gy)) {
+    return 0.0;
+  }
+  const int ix = static_cast<int>(std::lround(gx));
+  const int iy = static_cast<int>(std::lround(gy));
+  if (!grid_->inside(ix, iy)) {
+    return 0.0;
+  }
+  const int w = grid_->width;
+  const int h = grid_->height;
+  const std::size_t idx =
+    static_cast<std::size_t>(iy) * static_cast<std::size_t>(w) +
+    static_cast<std::size_t>(ix);
+  const int8_t c = grid_->cells[idx];
+  const double base = static_cast<double>(like_[idx]);
+  if (c >= 0) {
+    return base;
+  }
+
+  const double res = grid_->resolution;
+  // 仅补偿紧邻薄墙背面 2 格内（5cm 地图即 10cm）的亚像素过零落点，
+  // 防止宽容带放大错位假峰或在长走廊中抬高竞争峰得分。
+  const double max_back_m = std::min(0.10, 2.0 * res);
+  const double max_back_cells = max_back_m / res;
+  const double max_back_cells2 = max_back_cells * max_back_cells;
+  const int r_cells = std::clamp(static_cast<int>(std::ceil(max_back_cells)), 1, 2);
+  const int x0 = std::max(0, ix - r_cells);
+  const int x1 = std::min(w - 1, ix + r_cells);
+  const int y0 = std::max(0, iy - r_cells);
+  const int y1 = std::min(h - 1, iy + r_cells);
+
+  double best_d2 = max_back_cells2 + 1.0;
+  for (int ny = y0; ny <= y1; ++ny) {
+    const double dy = gy - static_cast<double>(ny);
+    const double dy2 = dy * dy;
+    if (dy2 > best_d2) {continue;}
+    const std::size_t row = static_cast<std::size_t>(ny) * static_cast<std::size_t>(w);
+    for (int nx = x0; nx <= x1; ++nx) {
+      if (grid_->cells[row + static_cast<std::size_t>(nx)] <= occupied_thresh_) {
+        continue;
+      }
+      const double dx = gx - static_cast<double>(nx);
+      const double d2 = dx * dx + dy2;
+      if (d2 < best_d2) {
+        best_d2 = d2;
+      }
+    }
+  }
+  if (best_d2 > max_back_cells2) {
+    return base;
+  }
+  const double dist2_m = best_d2 * res * res;
+  const double s2 = 2.0 * sigma_m_ * sigma_m_;
+  return std::max(base, std::exp(-dist2_m / std::max(s2, 1e-6)));
+}
+
 void rasterize_segment(
   OccupancyGrid & grid, double x0, double y0,
   double x1, double y1)

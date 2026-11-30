@@ -69,7 +69,7 @@ inline double fast_neg_exp(double u)
 inline void eval_stats(
   const MapField & f, const Pose2 & p, const Scan & scan,
   double inlier_gate, double & score,
-  double & inlier_ratio)
+  double & inlier_ratio, bool smooth_wall_back = true)
 {
   if (!f.valid() || !pose_is_finite(p)) {
     score = 0.0;
@@ -82,7 +82,9 @@ inline void eval_stats(
   for (const auto & q : w) {
     if (!pt_is_finite(q)) {continue;}
     const auto g = f.grid().worldToGridF(q.x(), q.y());
-    s += f.likelihoodAtF(g.x(), g.y());
+    s += smooth_wall_back ?
+      f.surfaceLikelihoodAtF(g.x(), g.y()) :
+      f.likelihoodAtF(g.x(), g.y());
     inl += (std::abs(f.sdf(g.x(), g.y())) < inlier_gate) ? 1.0 : 0.0;
     ++n;
   }
@@ -512,7 +514,7 @@ MatchResult CorrelativeMatcher::match(
   res.covariance = cov;
 
   eval_stats(field, res.pose, scan, opt.inlier_gate, res.score,
-    res.inlier_ratio);
+    res.inlier_ratio, opt.smooth_wall_back_unknown);
   res.valid = best_s > 0.0;
   return res;
 }
@@ -725,7 +727,7 @@ MatchResult FieldGnMatcher::match(
   res.covariance = cov_from_hessian(
     best_H, std::max(best_var, quant_var), rms_arm);
   eval_stats(field, res.pose, scan, opt.inlier_gate, res.score,
-    res.inlier_ratio);
+    res.inlier_ratio, opt.smooth_wall_back_unknown);
   res.valid = true;
   return res;
 }
@@ -840,7 +842,7 @@ MatchResult IcpP2pMatcher::match(
   const double quant_var = 0.25 * grid->resolution * grid->resolution;
   res.covariance = cov_from_hessian(H_geom, std::max(last_var, quant_var), rms_arm);
   eval_stats(field, res.pose, scan, opt.inlier_gate, res.score,
-    res.inlier_ratio);
+    res.inlier_ratio, opt.smooth_wall_back_unknown);
   res.valid = true;
   return res;
 }
@@ -1027,7 +1029,7 @@ MatchResult NdtMatcher::match(
   const Eigen::Matrix3d H_norm = last_H / static_cast<double>(std::max(1, last_used));
   res.covariance = cov_from_hessian(H_norm, 1.0);
   eval_stats(field, res.pose, scan, opt.inlier_gate, res.score,
-    res.inlier_ratio);
+    res.inlier_ratio, opt.smooth_wall_back_unknown);
   res.valid = true;
   return res;
 }
@@ -1069,7 +1071,9 @@ MatchResult ComposedMatcher::match(
     if (remapped) {
       Pose2 proj_pose(prior.x + dxy.x(), prior.y + dxy.y(), fine.pose.theta);
       double proj_sc = 0.0, proj_inl = 0.0;
-      eval_stats(field, proj_pose, scan, opt.inlier_gate, proj_sc, proj_inl);
+      eval_stats(
+        field, proj_pose, scan, opt.inlier_gate, proj_sc, proj_inl,
+        opt.smooth_wall_back_unknown);
       if (proj_sc + 0.02 >= fine.score) {
         fine.pose = proj_pose;
         fine.score = proj_sc;
@@ -1097,7 +1101,9 @@ std::shared_ptr<Matcher> make_matcher(
     if (!m->build(*grid, ndt_voxel)) {return nullptr;}
     return m;
   }
-  if (name == "composed") {
+  if (name == "composed" || name == "adaptive") {
+    // Adaptive is the SDP-facing name for the composed matcher. The pipeline
+    // applies LocalizerCore's covariance- and rejection-aware search windows.
     return std::make_shared<ComposedMatcher>(
       std::make_shared<CorrelativeMatcher>(),
       std::make_shared<FieldGnMatcher>());

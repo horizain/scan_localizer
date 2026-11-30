@@ -62,6 +62,9 @@ struct MatchOptions
   double ndt_voxel{0.5};        // m
     // 门限输出
   double inlier_gate{0.10};     // m
+  // 静态地图定位默认开启：平滑紧邻薄墙背面的未知格似然断崖；
+  // 稀疏建图子图闭环可设为 false 保持严格已知格门控。
+  bool smooth_wall_back_unknown{true};
 };
 
 class Matcher {

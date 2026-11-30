@@ -211,6 +211,7 @@ private:
     int eval_count{0};
     Pose2 seed_pose{};
     bool seeded_ambiguous{false};
+    bool from_timed_out_weak{false};
   };
 
   void compute_motion_delta(Pose2 & delta, bool & imu_used, double & dt_imu);

@@ -682,7 +682,7 @@ GlobalResult global_correlative(
           double sc_sum = 0.0;
           bool pruned = false;
           for (std::size_t pi = 0; pi < n_valid; ++pi) {
-            sc_sum += field.likelihoodAtF(rot_pts[pi].x() + dx_d, rot_pts[pi].y() + dy_d);
+            sc_sum += field.surfaceLikelihoodAtF(rot_pts[pi].x() + dx_d, rot_pts[pi].y() + dy_d);
             if (((pi + 1u) & 15u) == 0u && best_sc > 0.0 &&
               sc_sum + static_cast<double>(n_valid - 1u - pi) <= need_sum)
             {

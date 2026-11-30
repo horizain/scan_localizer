@@ -20,10 +20,29 @@
 #include <random>
 
 #include "scan_slam/async_global_worker.hpp"
+#include "../src/global_retry_budget.hpp"
 #include "scan_slam/sim_world.hpp"
 
 namespace
 {
+
+TEST(AsyncGlobalWorkerTest, TimedOutValidCandidateAdvancesRetryBudget)
+{
+  sloc::GlobalResult g;
+  g.valid = true;
+  g.timed_out = true;
+  int streak = 0;
+  for (int expected = 1; expected <= 4; ++expected) {
+    streak = sloc::detail::timeout_streak_after_result(streak, g);
+    EXPECT_EQ(streak, expected);
+  }
+  EXPECT_EQ(sloc::detail::timeout_streak_after_result(streak, g), 4);
+  g.timed_out = false;
+  EXPECT_EQ(sloc::detail::timeout_streak_after_result(streak, g), 4);
+  g.valid = false;
+  g.timed_out = true;
+  EXPECT_EQ(sloc::detail::timeout_streak_after_result(0, g), 1);
+}
 
 TEST(AsyncGlobalWorkerTest, SolvesRelocalizationWithCpuPinningAndNicePriority)
 {
