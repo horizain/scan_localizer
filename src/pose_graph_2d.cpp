@@ -57,6 +57,14 @@ Pose2 PoseGraph2D::nodePose(int node_id) const
   return Pose2{};
 }
 
+bool PoseGraph2D::isNodeFixed(int node_id) const
+{
+  if (node_id >= 0 && static_cast<std::size_t>(node_id) < nodes_.size()) {
+    return nodes_[static_cast<std::size_t>(node_id)].fixed;
+  }
+  return false;
+}
+
 std::size_t PoseGraph2D::numLoopEdges() const
 {
   std::size_t count = 0;

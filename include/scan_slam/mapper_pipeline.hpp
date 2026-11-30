@@ -103,6 +103,16 @@ public:
   bool finalize_and_save_map(
     const std::string & base_path, std::string & err, int wait_timeout_ms = 5000);
 
+  // 线程安全保存/加载二进制 .ssmap 会话（支持多会话续建与局部更新）
+  bool save_session(
+    const std::string & ssmap_path, std::string & err, int wait_timeout_ms = 5000);
+
+  bool load_session(
+    const std::string & ssmap_path,
+    std::string & err,
+    const Pose2 & resume_pose_hint = Pose2{},
+    bool has_resume_hint = false);
+
   // 重置建图会话并使在途异步闭环任务失效
   void reset();
 

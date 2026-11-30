@@ -54,6 +54,18 @@ public:
     const Pose2 & anchor_pose,
     const SubmapConfig & cfg = {});
 
+  // 从 .ssmap 持久化压缩数据直接恢复已冻结子图（零拷贝 1B/格量化概率表）
+  static std::shared_ptr<SubmapGrid> fromCompressed(
+    int id,
+    const Pose2 & anchor_pose,
+    const SubmapConfig & cfg,
+    int width,
+    int height,
+    double origin_x,
+    double origin_y,
+    int num_inserts,
+    std::vector<std::uint8_t> prob_u8);
+
   int id() const {return id_;}
   const Pose2 & anchorPose() const {return anchor_pose_;}
   int numInserts() const {return num_inserts_;}

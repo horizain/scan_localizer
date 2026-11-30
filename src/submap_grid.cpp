@@ -44,6 +44,34 @@ SubmapGrid::SubmapGrid(int id, const Pose2 & anchor_pose, const SubmapConfig & c
   l_max_ = probToLogOdds(cfg_.max_prob);
 }
 
+std::shared_ptr<SubmapGrid> SubmapGrid::fromCompressed(
+  int id,
+  const Pose2 & anchor_pose,
+  const SubmapConfig & cfg,
+  int width,
+  int height,
+  double origin_x,
+  double origin_y,
+  int num_inserts,
+  std::vector<std::uint8_t> prob_u8)
+{
+  auto sm = std::make_shared<SubmapGrid>(id, anchor_pose, cfg);
+  if (width <= 0 || height <= 0 ||
+    prob_u8.size() != static_cast<std::size_t>(width) * static_cast<std::size_t>(height))
+  {
+    return sm;
+  }
+  sm->width_ = width;
+  sm->height_ = height;
+  sm->origin_x_ = origin_x;
+  sm->origin_y_ = origin_y;
+  sm->num_inserts_ = std::max(0, num_inserts);
+  sm->prob_u8_ = std::move(prob_u8);
+  sm->finished_ = true;
+  sm->compressed_ = true;
+  return sm;
+}
+
 void SubmapGrid::ensureBounds(
   double min_wx, double min_wy, double max_wx, double max_wy)
 {

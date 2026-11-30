@@ -66,9 +66,11 @@ public:
 
   void setNodePose(int node_id, const Pose2 & pose);
   Pose2 nodePose(int node_id) const;
+  bool isNodeFixed(int node_id) const;
 
   std::size_t numNodes() const {return nodes_.size();}
   std::size_t numEdges() const {return edges_.size();}
+  const std::vector<PoseEdge2D> & edges() const {return edges_;}
   std::size_t numLoopEdges() const;
 
   // 计算当前所有边的总鲁棒代价
