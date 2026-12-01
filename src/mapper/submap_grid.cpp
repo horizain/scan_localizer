@@ -594,7 +594,7 @@ MatchResult SubmapGrid::matchScan(
       if (eig_sc.info() == Eigen::Success) {
         const double lmin = std::max(0.0, eig_sc.eigenvalues()(0));
         const double lmax = std::max(1e-6, eig_sc.eigenvalues()(1));
-        if (lmin / lmax < 0.08) {
+        if (lmin / lmax < 0.095) {
           scan_1d_degenerate = true;
         }
       }
