@@ -21,8 +21,6 @@ import struct
 import tempfile
 import unittest
 
-import numpy as np
-
 from tools import bag_to_slocds
 
 
@@ -53,16 +51,17 @@ class BagToSlocdsTest(unittest.TestCase):
         edges = {('base_link', 'laser'): t_bl, ('laser', 'imu'): t_li}
         res = bag_to_slocds._lookup_tf(edges, 'base_link', 'imu')
         self.assertIsNotNone(res)
-        self.assertAlmostEqual(float(res[0, 3]), 0.2, places=6)
-        self.assertAlmostEqual(float(res[1, 3]), 0.1, places=6)
-        self.assertAlmostEqual(float(res[0, 0]), -1.0, places=6)
+        self.assertAlmostEqual(float(res[0][3]), 0.2, places=6)
+        self.assertAlmostEqual(float(res[1][3]), 0.1, places=6)
+        self.assertAlmostEqual(float(res[0][0]), -1.0, places=6)
 
     def test_convert_ros2_bag_end_to_end(self):
         try:
+            import numpy as np
             from rosbags.rosbag2 import Writer
             from rosbags.typesys import Stores, get_typestore
         except ImportError:
-            self.skipTest('rosbags package not installed')
+            self.skipTest('numpy or rosbags package not installed')
 
         ts = get_typestore(Stores.ROS2_JAZZY)
         Header = ts.types['std_msgs/msg/Header']

@@ -13,45 +13,85 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""高速通用 ROS 1 (.bag) / ROS 2 (.db3 / .mcap) 转 scan_slam .slocds 离线数据流工具."""
+"""高速通用 ROS 1 (.bag) / ROS 2 (.db3 / .mcap) 转 scan_slam .slocds 离线数据流工具（零第三方数值库依赖）."""
 
 import argparse
+from array import array
+import bisect
 from collections import deque
 import math
 from pathlib import Path
 import struct
 import sys
 
-import numpy as np
+
+def _mat4_eye():
+    return [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+def _mat4_mul(a, b):
+    out = [[0.0] * 4 for _ in range(4)]
+    for i in range(4):
+        ai = a[i]
+        oi = out[i]
+        for k in range(4):
+            aik = ai[k]
+            if aik == 0.0:
+                continue
+            bk = b[k]
+            oi[0] += aik * bk[0]
+            oi[1] += aik * bk[1]
+            oi[2] += aik * bk[2]
+            oi[3] += aik * bk[3]
+    return out
+
+
+def _mat4_inv(m):
+    inv = _mat4_eye()
+    for i in range(3):
+        for j in range(3):
+            inv[i][j] = m[j][i]
+    tx, ty, tz = m[0][3], m[1][3], m[2][3]
+    for i in range(3):
+        inv[i][3] = -(inv[i][0] * tx + inv[i][1] * ty + inv[i][2] * tz)
+    return inv
 
 
 def _quat_to_rot(x, y, z, w):
     n = math.sqrt(x * x + y * y + z * z + w * w)
     if n < 1e-12:
-        return np.eye(3, dtype=float)
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
     x, y, z, w = x / n, y / n, z / n, w / n
-    return np.array([
+    return [
         [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
         [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
         [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
-    ], dtype=float)
+    ]
 
 
 def _rot_to_yaw(rot):
-    return math.atan2(rot[1, 0], rot[0, 0])
+    return math.atan2(rot[1][0], rot[0][0])
 
 
 def _make_tf(tx, ty, tz, qx, qy, qz, qw):
-    tf = np.eye(4, dtype=float)
-    tf[:3, :3] = _quat_to_rot(qx, qy, qz, qw)
-    tf[:3, 3] = [tx, ty, tz]
-    return tf
+    rot = _quat_to_rot(qx, qy, qz, qw)
+    return [
+        [rot[0][0], rot[0][1], rot[0][2], float(tx)],
+        [rot[1][0], rot[1][1], rot[1][2], float(ty)],
+        [rot[2][0], rot[2][1], rot[2][2], float(tz)],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
 
 
 def _lookup_tf(edges, src, dst):
     if not src or not dst or src == dst:
-        return np.eye(4, dtype=float)
-    queue = deque([(src, np.eye(4, dtype=float))])
+        return _mat4_eye()
+    queue = deque([(src, _mat4_eye())])
     visited = {src}
     while queue:
         cur, tf_cur = queue.popleft()
@@ -60,10 +100,10 @@ def _lookup_tf(edges, src, dst):
         for (a, b), t_ab in edges.items():
             if a == cur and b not in visited:
                 visited.add(b)
-                queue.append((b, tf_cur @ t_ab))
+                queue.append((b, _mat4_mul(tf_cur, t_ab)))
             elif b == cur and a not in visited:
                 visited.add(a)
-                queue.append((a, tf_cur @ np.linalg.inv(t_ab)))
+                queue.append((a, _mat4_mul(tf_cur, _mat4_inv(t_ab))))
     return None
 
 
@@ -77,26 +117,26 @@ def _pick_topic(available_topics, preferred, candidates):
 
 
 def _fast_unpack_ros1_scan_header_and_ranges(raw):
-    """快速解包 ROS 1 sensor_msgs/LaserScan（跳过逐元素反射，NumPy 零拷贝读取 ranges）."""
-    # ROS 1 Header: seq(4) + sec(4) + nsec(4) + frame_id_len(4) + frame_id
-    seq, sec, nsec, fid_len = struct.unpack_from('<III I', raw, 0)
-    _ = seq
+    """快速解包 ROS 1 sensor_msgs/LaserScan（跳过逐元素反射，array('f') 零拷贝读取 ranges）."""
+    _seq, sec, nsec, fid_len = struct.unpack_from('<IIII', raw, 0)
     off = 16 + fid_len
-    # 7 float32: angle_min, angle_max, angle_increment, time_increment, scan_time, rmin, rmax
     amin, _amax, ainc, _ti, _st, _rmin, rmax = struct.unpack_from('<7f', raw, off)
     off += 28
     n_ranges = struct.unpack_from('<I', raw, off)[0]
     off += 4
-    ranges = np.frombuffer(raw, dtype='<f4', count=n_ranges, offset=off)
+    arr = array('f')
+    arr.frombytes(memoryview(raw)[off:off + 4 * n_ranges])
+    if sys.byteorder != 'little':
+        arr.byteswap()
     stamp = float(sec) + float(nsec) * 1e-9
-    return stamp, float(amin), float(ainc), float(rmax), ranges
+    return stamp, float(amin), float(ainc), float(rmax), arr
 
 
 def _format_ranges_fast(ranges):
-    arr = np.asarray(ranges, dtype=np.float32)
-    valid = np.isfinite(arr) & (arr > 0.0)
-    clean = np.where(valid, arr, 0.0)
-    return ' '.join(f'{v:.4f}' if v > 0.0 else '0.0' for v in clean.tolist())
+    return ' '.join(
+        f'{v:.4f}' if (math.isfinite(v) and v > 0.0) else '0.0'
+        for v in ranges
+    )
 
 
 def convert_bag(
@@ -132,8 +172,6 @@ def convert_bag(
                     add_types.update(get_types_from_msg(msgdef, conn.msgtype))
             if add_types:
                 typestore.register(add_types)
-        else:
-            typestore = get_typestore(Stores.ROS2_JAZZY)
 
         def deserialize(raw, msgtype):
             return reader.deserialize(raw, msgtype)
@@ -148,7 +186,6 @@ def convert_bag(
         gt_tp = _pick_topic(topics_avail, gt_topic, ['/gt', '/ground_truth']) if (
             out_gt or gt_topic) else None
 
-        # Pass 1: /tf_static 与首帧 frame_id
         tf_edges = {}
         tf_static_conns = [c for c in reader.connections if c.topic == '/tf_static']
         for conn, _ts, raw in reader.messages(connections=tf_static_conns):
@@ -179,13 +216,11 @@ def convert_bag(
 
         t_base_laser = _lookup_tf(tf_edges, base_frame, laser_frame)
         if t_base_laser is None:
-            t_base_laser = np.eye(4, dtype=float)
+            t_base_laser = _mat4_eye()
         t_base_imu = _lookup_tf(tf_edges, base_frame, imu_frame)
         if t_base_imu is None:
-            t_base_imu = np.eye(4, dtype=float)
-        r_base_imu = t_base_imu[:3, :3]
+            t_base_imu = _mat4_eye()
 
-        # Pass 2: 只读取目标话题（完全跳过图像/点云）
         target_topics = {scan_tp}
         if odom_tp:
             target_topics.add(odom_tp)
@@ -201,7 +236,7 @@ def convert_bag(
         imus = []
         gts = []
 
-        for conn, ts, raw in reader.messages(connections=sel_conns):
+        for conn, _ts, raw in reader.messages(connections=sel_conns):
             if conn.topic == scan_tp:
                 if is_ros1:
                     st, amin, ainc, rmax, ranges = _fast_unpack_ros1_scan_header_and_ranges(raw)
@@ -225,8 +260,12 @@ def convert_bag(
                 msg = deserialize(raw, conn.msgtype)
                 st = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
                 av = msg.angular_velocity
-                w_base = r_base_imu @ np.array([av.x, av.y, av.z], dtype=float)
-                imus.append((st, float(w_base[2])))
+                wz = (
+                    t_base_imu[2][0] * float(av.x) +
+                    t_base_imu[2][1] * float(av.y) +
+                    t_base_imu[2][2] * float(av.z)
+                )
+                imus.append((st, wz))
             elif conn.topic == gt_tp:
                 msg = deserialize(raw, conn.msgtype)
                 if hasattr(msg, 'transforms'):
@@ -237,30 +276,29 @@ def convert_bag(
                             tr = t.transform.translation
                             ro = t.transform.rotation
                             t_gt_base = _make_tf(tr.x, tr.y, tr.z, ro.x, ro.y, ro.z, ro.w)
-                            t_gt_laser = t_gt_base @ t_base_laser
+                            t_gt_laser = _mat4_mul(t_gt_base, t_base_laser)
                             gts.append((
-                                st, float(t_gt_laser[0, 3]), float(t_gt_laser[1, 3]),
-                                _rot_to_yaw(t_gt_laser[:3, :3])))
+                                st, t_gt_laser[0][3], t_gt_laser[1][3],
+                                _rot_to_yaw(t_gt_laser)))
                 elif hasattr(msg, 'pose'):
                     st = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
                     p_obj = msg.pose.pose if hasattr(msg.pose, 'pose') else msg.pose
                     pos = p_obj.position
                     q = p_obj.orientation
                     t_gt_base = _make_tf(pos.x, pos.y, pos.z, q.x, q.y, q.z, q.w)
-                    t_gt_laser = t_gt_base @ t_base_laser
+                    t_gt_laser = _mat4_mul(t_gt_base, t_base_laser)
                     gts.append((
-                        st, float(t_gt_laser[0, 3]), float(t_gt_laser[1, 3]),
-                        _rot_to_yaw(t_gt_laser[:3, :3])))
+                        st, t_gt_laser[0][3], t_gt_laser[1][3],
+                        _rot_to_yaw(t_gt_laser)))
 
-    odom_stamps_np = np.array(odom_stamps, dtype=float)
-    laser_yaw_offset = _rot_to_yaw(t_base_laser[:3, :3])
-    laser_tx = float(t_base_laser[0, 3])
-    laser_ty = float(t_base_laser[1, 3])
+    laser_yaw_offset = _rot_to_yaw(t_base_laser)
+    laser_tx = t_base_laser[0][3]
+    laser_ty = t_base_laser[1][3]
 
     def interp_odom_laser(st):
         if not odom_stamps:
             return 0.0, 0.0, 0.0
-        idx = int(np.searchsorted(odom_stamps_np, st))
+        idx = bisect.bisect_left(odom_stamps, st)
         if idx <= 0:
             bx, by, byaw = odom_poses[0]
         elif idx >= len(odom_poses):
