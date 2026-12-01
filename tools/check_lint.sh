@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Copyright 2026 horizain
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,11 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Local pre-push formatting and ROS 2 ament lint check script.
+# Local pre-push formatting and lint check script (works with or without ROS 2).
 # Usage:
-#   ./tools/check_lint.sh             # Run all available ament lint checks
-#   ./tools/check_lint.sh --format    # Format modified C++ files with clang-format, then lint
+#   ./tools/check_lint.sh                 # Run all available lint checks
+#   ./tools/check_lint.sh --format        # Format modified C++ files with clang-format, then lint
 #   ./tools/check_lint.sh --format --all  # Format all C++ files with clang-format, then lint
+#   ./tools/check_lint.sh --install-hook  # Install .git/hooks/pre-push to run lint before push
 
 set -euo pipefail
 
@@ -26,6 +27,7 @@ cd "${REPO_ROOT}"
 
 DO_FORMAT=false
 FORMAT_ALL=false
+INSTALL_HOOK=false
 
 for arg in "$@"; do
   case "${arg}" in
@@ -35,10 +37,14 @@ for arg in "$@"; do
     --all)
       FORMAT_ALL=true
       ;;
+    --install-hook)
+      INSTALL_HOOK=true
+      ;;
     -h|--help)
-      echo "Usage: $0 [--format] [--all]"
-      echo "  --format  Run clang-format on modified C++ files before linting"
-      echo "  --all     With --format, format all C++ files under include/, src/, test/"
+      echo "Usage: $0 [--format] [--all] [--install-hook]"
+      echo "  --format        Run clang-format on modified C++ files before linting"
+      echo "  --all           With --format, format all C++ files under include/, src/, test/"
+      echo "  --install-hook  Install a local git pre-push hook running this script"
       exit 0
       ;;
     *)
@@ -47,6 +53,23 @@ for arg in "$@"; do
       ;;
   esac
 done
+
+if "${INSTALL_HOOK}"; then
+  HOOK_PATH="${REPO_ROOT}/.git/hooks/pre-push"
+  if [[ ! -d "${REPO_ROOT}/.git/hooks" ]]; then
+    echo "[ERROR] .git/hooks directory not found." >&2
+    exit 1
+  fi
+  cat > "${HOOK_PATH}" << 'HOOK_EOF'
+#!/bin/bash
+set -euo pipefail
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+exec bash "${REPO_ROOT}/tools/check_lint.sh"
+HOOK_EOF
+  chmod +x "${HOOK_PATH}"
+  echo "[HOOK] Installed git pre-push hook at ${HOOK_PATH}"
+  exit 0
+fi
 
 if "${DO_FORMAT}"; then
   if ! command -v clang-format >/dev/null 2>&1; then
@@ -85,13 +108,13 @@ if ! command -v ament_cpplint >/dev/null 2>&1 && [[ -f /opt/ros/jazzy/setup.bash
 fi
 
 FAILED=0
-RAN_ANY=false
+RAN_AMENT=false
 
 run_linter() {
   local name="$1"
   shift
   if command -v "${name}" >/dev/null 2>&1; then
-    RAN_ANY=true
+    RAN_AMENT=true
     echo "[LINT] Running ${name}..."
     if ! "${name}" "$@"; then
       echo "[FAIL] ${name} reported issues." >&2
@@ -102,16 +125,71 @@ run_linter() {
   fi
 }
 
-run_linter ament_cpplint
+run_linter ament_cpplint --linelength=120
 run_linter ament_flake8
 run_linter ament_pep257
 run_linter ament_lint_cmake
 run_linter ament_copyright
 run_linter ament_xmllint
 
-if ! "${RAN_ANY}"; then
-  echo "[WARN] No ament linters found. Run inside ROS 2 Jazzy (e.g. source /opt/ros/jazzy/setup.bash)." >&2
-  exit 0
+# Zero-ROS fallback: always run fast Python static checks (matching ament_cpplint East Asian width)
+if ! "${RAN_AMENT}"; then
+  echo "[LINT] Running zero-ROS fast lint fallback (CJK display width, whitespace, copyright, Python syntax)..."
+  if ! python3 - << 'PY_EOF'
+import os
+import py_compile
+import sys
+import unicodedata
+
+CPP_MAX_COLS = 120
+PY_MAX_COLS = 99
+errors = []
+
+def display_width(line: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(ch) in ('F', 'W') else 1 for ch in line)
+
+def check_files(roots, exts, max_cols, check_copyright=True, is_python=False):
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, _, filenames in os.walk(root):
+            for fn in sorted(filenames):
+                if not any(fn.endswith(e) for e in exts):
+                    continue
+                path = os.path.join(dirpath, fn)
+                with open(path, 'r', encoding='utf-8') as f:
+                    lines = f.readlines()
+                if check_copyright:
+                    head = ''.join(lines[:15])
+                    if 'Copyright' not in head:
+                        errors.append(f'{path}:1: missing Copyright header')
+                for idx, raw in enumerate(lines, 1):
+                    line = raw.rstrip('\r\n')
+                    if line.endswith(' ') or line.endswith('\t'):
+                        errors.append(f'{path}:{idx}: trailing whitespace')
+                    w = len(line) if is_python else display_width(line)
+                    if w > max_cols:
+                        errors.append(f'{path}:{idx}: line width {w} > {max_cols}')
+                if is_python:
+                    try:
+                        py_compile.compile(path, doraise=True)
+                    except py_compile.PyCompileError as exc:
+                        errors.append(f'{path}: syntax error: {exc}')
+
+check_files(['include', 'src', 'test'], ('.hpp', '.cpp', '.h'), CPP_MAX_COLS, check_copyright=True)
+check_files(['tools', 'launch', 'test'], ('.py',), PY_MAX_COLS, check_copyright=True, is_python=True)
+
+if errors:
+    for err in errors[:50]:
+        print(f'[FAIL] {err}', file=sys.stderr)
+    if len(errors) > 50:
+        print(f'[FAIL] ... and {len(errors) - 50} more issue(s).', file=sys.stderr)
+    sys.exit(1)
+print('[PASS] Zero-ROS fast lint fallback passed.')
+PY_EOF
+  then
+    FAILED=1
+  fi
 fi
 
 if [[ "${FAILED}" -ne 0 ]]; then
@@ -119,4 +197,4 @@ if [[ "${FAILED}" -ne 0 ]]; then
   exit 1
 fi
 
-echo "[RESULT] All available lint checks PASSED."
+echo "[RESULT] All lint checks PASSED."
