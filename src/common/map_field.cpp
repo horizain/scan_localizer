@@ -389,6 +389,49 @@ bool MapField::build(
     map_hash_ = oss.str();
   }
 
+  // 预计算地图墙面法向 36-bin 方向直方图（[0, pi)，L2 归一化）
+  {
+    wall_ori_hist_.fill(0.0f);
+    const int w = grid_->width;
+    const int h = grid_->height;
+    constexpr double kBinScale = static_cast<double>(kWallOriBins) / kPi;
+    for (int y = 1; y + 1 < h; ++y) {
+      const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+      for (int x = 1; x + 1 < w; ++x) {
+        const std::size_t idx = row + static_cast<std::size_t>(x);
+        if (grid_->cells[idx] <= occupied_thresh_) {
+          continue;
+        }
+        const float gx = sdf_cells_[idx + 1u] - sdf_cells_[idx - 1u];
+        const float gy = sdf_cells_[idx + static_cast<std::size_t>(w)] -
+          sdf_cells_[idx - static_cast<std::size_t>(w)];
+        const float g2 = gx * gx + gy * gy;
+        if (g2 < 1e-6f) {
+          continue;
+        }
+        double ang = std::atan2(static_cast<double>(gy), static_cast<double>(gx));
+        if (ang < 0.0) {
+          ang += kPi;
+        }
+        int bin = static_cast<int>(std::floor(ang * kBinScale)) % kWallOriBins;
+        if (bin < 0) {
+          bin += kWallOriBins;
+        }
+        wall_ori_hist_[static_cast<std::size_t>(bin)] += std::sqrt(g2);
+      }
+    }
+    double norm2 = 0.0;
+    for (float v : wall_ori_hist_) {
+      norm2 += static_cast<double>(v) * static_cast<double>(v);
+    }
+    if (norm2 > 1e-12) {
+      const float inv_norm = static_cast<float>(1.0 / std::sqrt(norm2));
+      for (float & v : wall_ori_hist_) {
+        v *= inv_norm;
+      }
+    }
+  }
+
   valid_ = true;
   buildMapPrior();
   return true;

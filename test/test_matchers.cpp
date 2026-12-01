@@ -723,3 +723,53 @@ TEST(MatchersTest, Large100mMapRespectsWallClockBudgetAndAllUnknownMapSafe)
   EXPECT_LT(elapsed_ms, 800.0);  // generous bound for ASan/debug CI runners
   (void)res;
 }
+
+TEST(MatchersTest, WallOrientationHistPeaksAndPrioritizedGlobalSearch)
+{
+  using sloc::GlobalResult;
+  using sloc::MapField;
+  using sloc::OccupancyGrid;
+  using sloc::Pose2;
+  using sloc::Scan;
+  using sloc::global_correlative;
+  using sloc::wrap_angle;
+  namespace sim = sloc::sim;
+  auto grid = std::make_shared<OccupancyGrid>(sim::make_warehouse(0.05));
+  MapField field;
+  ASSERT_TRUE(field.build(grid, 0.20));
+
+  const auto & hist = field.wallOrientationHist();
+  double norm2 = 0.0;
+  float max_bin = 0.0f;
+  for (float v : hist) {
+    norm2 += static_cast<double>(v) * static_cast<double>(v);
+    max_bin = std::max(max_bin, v);
+  }
+  EXPECT_NEAR(norm2, 1.0, 1e-4);
+  // 仓库墙面主要沿正交方向分布，峰值显著高于均匀分布 (1/sqrt(36) ≈ 0.167)
+  EXPECT_GT(max_bin, 0.35f);
+
+  // 真值朝向 270°（位于线性遍历后 1/4 区间）在全局搜索中应被墙向优先播种并准确召回
+  const Pose2 gt{8.5, 6.5, -M_PI / 2.0};
+  std::mt19937 rng(404);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.01;
+  const Scan scan = sim::make_scan(*grid, gt, scfg, rng);
+
+  const GlobalResult gr = global_correlative(field, scan, 3, 0.05, 5, 80.0);
+  ASSERT_TRUE(gr.valid);
+  auto matches_gt = [&](const Pose2 & p) {
+      return std::hypot(p.x - gt.x, p.y - gt.y) < 0.30 &&
+             std::abs(wrap_angle(p.theta - gt.theta)) < 0.12;
+    };
+  bool found_gt = matches_gt(gr.pose);
+  for (const auto & alt : gr.alternates) {
+    if (matches_gt(alt)) {
+      found_gt = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_gt);
+}
