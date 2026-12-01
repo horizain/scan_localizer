@@ -44,6 +44,8 @@ struct SubmapConfig
   double free_thresh{0.45};       // 导出空闲阈值
   int padding_cells{32};          // 扩容单侧预留边距 (cells)
   double max_ray_range{25.0};     // 参与建图的最大激光距离 (m)
+  double tsdf_trunc_m{0.15};      // 2D 连续 TSDF 截断带宽 (m)，解耦分辨率与捕获盆
+  bool use_tsdf_matching{true};   // 活跃子图前端配准是否启用连续 TSDF 亚栅格精修
 };
 
 class SubmapGrid
@@ -89,6 +91,10 @@ public:
   double probabilityAtWorld(
     double wx, double wy, Eigen::Vector2d * grad = nullptr) const;
 
+  // 查询世界系坐标 (wx, wy) 处的连续 2D TSDF 有符号距离 (m) 与解析梯度（有效返回 true）
+  bool tsdfAtWorld(
+    double wx, double wy, double & dist_m, Eigen::Vector2d * grad = nullptr) const;
+
   // 计算扫描端点落在已观测栅格（prob_u8 != 255）内的比例 [0, 1]
   double computeKnownOverlapRatio(const Pose2 & pose_in_world, const Scan & scan) const;
 
@@ -120,7 +126,9 @@ private:
 
   void ensureBounds(double min_wx, double min_wy, double max_wx, double max_wy);
   void updateCell(int ix, int iy, float delta_l);
+  void updateTsdfCell(int ix, int iy, float sd_m, float weight);
   void traceRay(int x0, int y0, int x1, int y1);
+  void updateRayTsdf(double ox, double oy, double hx, double hy);
 
   int id_{0};
   Pose2 anchor_pose_{};
@@ -129,6 +137,7 @@ private:
   float l_miss_{0.0f};
   float l_min_{0.0f};
   float l_max_{0.0f};
+  float tsdf_trunc_{0.15f};
 
   int width_{0};
   int height_{0};
@@ -137,6 +146,8 @@ private:
   std::vector<float> log_odds_;
   std::vector<std::uint8_t> prob_u8_;  // 量化概率缓存 [0..254]（255 表示未观测，冻结后唯一保留）
   std::vector<std::uint8_t> observed_;
+  std::vector<float> tsdf_;            // 活跃期连续 2D TSDF 有符号距离 (m)，冻结后释放
+  std::vector<float> tsdf_w_;          // 活跃期 TSDF 融合权重（0 表示未观测），冻结后释放
   bool compressed_{false};
   int num_inserts_{0};
 

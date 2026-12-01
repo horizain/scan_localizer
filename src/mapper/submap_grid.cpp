@@ -42,6 +42,7 @@ SubmapGrid::SubmapGrid(int id, const Pose2 & anchor_pose, const SubmapConfig & c
   l_miss_ = probToLogOdds(cfg_.miss_prob);
   l_min_ = probToLogOdds(cfg_.min_prob);
   l_max_ = probToLogOdds(cfg_.max_prob);
+  tsdf_trunc_ = static_cast<float>(std::max(cfg_.tsdf_trunc_m, 3.0 * cfg_.resolution));
 }
 
 std::shared_ptr<SubmapGrid> SubmapGrid::fromCompressed(
@@ -91,6 +92,8 @@ void SubmapGrid::ensureBounds(
     log_odds_.assign(n, 0.0f);
     prob_u8_.assign(n, 255u);
     observed_.assign(n, 0);
+    tsdf_.assign(n, tsdf_trunc_);
+    tsdf_w_.assign(n, 0.0f);
     return;
   }
 
@@ -121,6 +124,13 @@ void SubmapGrid::ensureBounds(
   std::vector<float> new_lo(new_n, 0.0f);
   std::vector<std::uint8_t> new_p8(new_n, 255u);
   std::vector<std::uint8_t> new_obs(new_n, 0);
+  const bool has_tsdf = (tsdf_.size() == log_odds_.size() && !tsdf_.empty());
+  std::vector<float> new_tsdf;
+  std::vector<float> new_tw;
+  if (has_tsdf) {
+    new_tsdf.assign(new_n, tsdf_trunc_);
+    new_tw.assign(new_n, 0.0f);
+  }
 
   for (int y = 0; y < height_; ++y) {
     const std::size_t old_row = static_cast<std::size_t>(y) * width_;
@@ -129,6 +139,10 @@ void SubmapGrid::ensureBounds(
     std::copy_n(log_odds_.data() + old_row, width_, new_lo.data() + dst_row);
     std::copy_n(prob_u8_.data() + old_row, width_, new_p8.data() + dst_row);
     std::copy_n(observed_.data() + old_row, width_, new_obs.data() + dst_row);
+    if (has_tsdf) {
+      std::copy_n(tsdf_.data() + old_row, width_, new_tsdf.data() + dst_row);
+      std::copy_n(tsdf_w_.data() + old_row, width_, new_tw.data() + dst_row);
+    }
   }
 
   origin_x_ += static_cast<double>(new_min_ix) * res;
@@ -138,6 +152,10 @@ void SubmapGrid::ensureBounds(
   log_odds_.swap(new_lo);
   prob_u8_.swap(new_p8);
   observed_.swap(new_obs);
+  if (has_tsdf) {
+    tsdf_.swap(new_tsdf);
+    tsdf_w_.swap(new_tw);
+  }
 }
 
 void SubmapGrid::updateCell(int ix, int iy, float delta_l)
@@ -151,6 +169,74 @@ void SubmapGrid::updateCell(int ix, int iy, float delta_l)
   const double p = logOddsToProb(lo);
   prob_u8_[idx] = static_cast<std::uint8_t>(std::clamp(std::lround(p * 254.0), 0L, 254L));
   observed_[idx] = 1;
+  // 动态障碍擦除：自由空间射线穿透已有负/零 TSDF 障碍时，向 +tau 推回清除残影
+  if (delta_l < 0.0f && !tsdf_.empty() && tsdf_w_[idx] > 0.0f && tsdf_[idx] < tsdf_trunc_) {
+    const float w_old = tsdf_w_[idx];
+    const float w_erase = 0.65f;
+    const float w_new = std::min(w_old + w_erase, 30.0f);
+    tsdf_[idx] = (tsdf_[idx] * w_old + tsdf_trunc_ * w_erase) / (w_old + w_erase);
+    tsdf_w_[idx] = w_new;
+  }
+}
+
+void SubmapGrid::updateTsdfCell(int ix, int iy, float sd_m, float weight)
+{
+  if (ix < 0 || iy < 0 || ix >= width_ || iy >= height_ || tsdf_.empty()) {
+    return;
+  }
+  const std::size_t idx = static_cast<std::size_t>(iy) * width_ + ix;
+  const float clamped = std::clamp(sd_m, -tsdf_trunc_, tsdf_trunc_);
+  const float w_old = tsdf_w_[idx];
+  if (w_old <= 0.0f) {
+    tsdf_[idx] = clamped;
+    tsdf_w_[idx] = weight;
+  } else {
+    const float denom = w_old + weight;
+    tsdf_[idx] = (tsdf_[idx] * w_old + clamped * weight) / denom;
+    tsdf_w_[idx] = std::min(denom, 30.0f);
+  }
+}
+
+void SubmapGrid::updateRayTsdf(double ox, double oy, double hx, double hy)
+{
+  if (tsdf_.empty()) {
+    return;
+  }
+  const double dx = hx - ox;
+  const double dy = hy - oy;
+  const double r = std::hypot(dx, dy);
+  if (r < 1e-3) {
+    return;
+  }
+  const double ux = dx / r;
+  const double uy = dy / r;
+  const double res = cfg_.resolution;
+  const double inv_res = 1.0 / res;
+  const double tau = static_cast<double>(tsdf_trunc_);
+  const double t_start = std::max(0.0, r - tau);
+  const double t_end = r + tau;
+  const double step = 0.5 * res;
+
+  int last_ix = std::numeric_limits<int>::min();
+  int last_iy = std::numeric_limits<int>::min();
+  for (double t = t_start; t <= t_end + 1e-9; t += step) {
+    const double px = ox + ux * t;
+    const double py = oy + uy * t;
+    const int ix = static_cast<int>(std::floor((px - origin_x_) * inv_res));
+    const int iy = static_cast<int>(std::floor((py - origin_y_) * inv_res));
+    if (ix == last_ix && iy == last_iy) {
+      continue;
+    }
+    last_ix = ix;
+    last_iy = iy;
+    const double cx = origin_x_ + (static_cast<double>(ix) + 0.5) * res;
+    const double cy = origin_y_ + (static_cast<double>(iy) + 0.5) * res;
+    const double proj = (cx - ox) * ux + (cy - oy) * uy;
+    const float sd = static_cast<float>(r - proj);
+    // 墙前与墙面保持满权 1.0，墙后薄带略降权以减轻薄隔断双面串扰
+    const float w = (sd >= -0.5f * static_cast<float>(res)) ? 1.0f : 0.5f;
+    updateTsdfCell(ix, iy, sd, w);
+  }
 }
 
 void SubmapGrid::traceRay(int x0, int y0, int x1, int y1)
@@ -236,6 +322,7 @@ void SubmapGrid::insertScan(const Pose2 & pose_in_world, const Scan & scan)
     const int y1 = static_cast<int>(std::floor((r.hy - origin_y_) * inv_res));
     traceRay(x0, y0, x1, y1);
     updateCell(x1, y1, l_hit_);
+    updateRayTsdf(r.ox, r.oy, r.hx, r.hy);
   }
   ++num_inserts_;
 }
@@ -282,6 +369,45 @@ double SubmapGrid::computeKnownOverlapRatio(
     }
   }
   return (valid > 0) ? (static_cast<double>(known) / static_cast<double>(valid)) : 0.0;
+}
+
+bool SubmapGrid::tsdfAtWorld(
+  double wx, double wy, double & dist_m, Eigen::Vector2d * grad) const
+{
+  if (tsdf_.empty() || width_ < 2 || height_ < 2) {
+    return false;
+  }
+  const double inv_res = 1.0 / cfg_.resolution;
+  const double gx = (wx - origin_x_) * inv_res - 0.5;
+  const double gy = (wy - origin_y_) * inv_res - 0.5;
+  const int ix = static_cast<int>(std::floor(gx));
+  const int iy = static_cast<int>(std::floor(gy));
+  if (ix < 0 || iy < 0 || ix + 1 >= width_ || iy + 1 >= height_) {
+    return false;
+  }
+  const std::size_t i00 = static_cast<std::size_t>(iy) * width_ + ix;
+  const std::size_t i10 = i00 + 1u;
+  const std::size_t i01 = i00 + static_cast<std::size_t>(width_);
+  const std::size_t i11 = i01 + 1u;
+  if (tsdf_w_[i00] <= 0.0f || tsdf_w_[i10] <= 0.0f ||
+    tsdf_w_[i01] <= 0.0f || tsdf_w_[i11] <= 0.0f)
+  {
+    return false;
+  }
+  const double fx = gx - ix;
+  const double fy = gy - iy;
+  const double d00 = static_cast<double>(tsdf_[i00]);
+  const double d10 = static_cast<double>(tsdf_[i10]);
+  const double d01 = static_cast<double>(tsdf_[i01]);
+  const double d11 = static_cast<double>(tsdf_[i11]);
+  dist_m = (1.0 - fx) * (1.0 - fy) * d00 + fx * (1.0 - fy) * d10 +
+    (1.0 - fx) * fy * d01 + fx * fy * d11;
+  if (grad) {
+    (*grad) <<
+      ((1.0 - fy) * (d10 - d00) + fy * (d11 - d01)) * inv_res,
+      ((1.0 - fx) * (d01 - d00) + fx * (d11 - d10)) * inv_res;
+  }
+  return true;
 }
 
 double SubmapGrid::probabilityAtCell(int ix, int iy) const
@@ -446,70 +572,199 @@ MatchResult SubmapGrid::matchScan(
 
   const int max_iters = std::max(1, opt.max_iterations);
   const double huber_d = std::max(0.05, opt.huber_delta);
-
-  for (int iter = 0; iter < max_iters; ++iter) {
-    const double c = std::cos(cur.theta);
-    const double s = std::sin(cur.theta);
-    Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
-    Eigen::Vector3d b = Eigen::Vector3d::Zero();
-    double cost = 0.0;
-
-    for (const auto & pt : scan.points) {
-      const double rx = c * pt.x() - s * pt.y();
-      const double ry = s * pt.x() + c * pt.y();
-      const double wx = cur.x + rx;
-      const double wy = cur.y + ry;
-
-      Eigen::Vector2d grad;
-      const double p = match_prob_world(wx, wy, &grad);
-      const double r = 1.0 - p;
-      const double ar = std::abs(r);
-      const double w = (ar <= huber_d) ? 1.0 : (huber_d / ar);
-
-      // J = ∂r/∂(x, y, θ) = -∇P · ∂(wx, wy)/∂(x, y, θ)
-      Eigen::RowVector3d J;
-      J(0) = -grad.x();
-      J(1) = -grad.y();
-      J(2) = -(-grad.x() * ry + grad.y() * rx);
-
-      H.noalias() += w * (J.transpose() * J);
-      b.noalias() += w * J.transpose() * r;
-      cost += w * r * r;
+  // 检测扫描自身 2D 几何可观性：纯平行墙 1D 退化走廊下射线投影 TSDF 存在掠射伪纵向梯度，
+  // 自动回退至 prob_u8_ 概率场配准以严格保持纵向零伪刚度
+  bool scan_1d_degenerate = false;
+  if (cfg_.use_tsdf_matching && !tsdf_.empty() && scan.points.size() >= 16u) {
+    const std::size_t stride = std::max<std::size_t>(1u, scan.points.size() / 90u);
+    Eigen::Matrix2d M_scan = Eigen::Matrix2d::Zero();
+    int chord_used = 0;
+    for (std::size_t i = 0; i + stride < scan.points.size(); ++i) {
+      const Vec2 d = scan.points[i + stride] - scan.points[i];
+      const double len = d.norm();
+      if (len < 0.08 || len > 1.20) {
+        continue;
+      }
+      const Eigen::Vector2d n(-d.y() / len, d.x() / len);
+      M_scan.noalias() += n * n.transpose();
+      ++chord_used;
     }
-
-    last_H_undamped = H;
-    Eigen::Matrix3d H_damped = H;
-    H_damped(0, 0) += lambda * std::max(1.0, H(0, 0));
-    H_damped(1, 1) += lambda * std::max(1.0, H(1, 1));
-    H_damped(2, 2) += lambda * std::max(1.0, H(2, 2));
-
-    const Eigen::Vector3d dx = H_damped.ldlt().solve(-b);
-    if (!dx.allFinite()) {
-      break;
+    if (chord_used >= 12) {
+      Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_sc(M_scan);
+      if (eig_sc.info() == Eigen::Success) {
+        const double lmin = std::max(0.0, eig_sc.eigenvalues()(0));
+        const double lmax = std::max(1e-6, eig_sc.eigenvalues()(1));
+        if (lmin / lmax < 0.095) {
+          scan_1d_degenerate = true;
+        }
+      }
     }
+  }
+  const bool try_tsdf =
+    cfg_.use_tsdf_matching && !tsdf_.empty() && num_inserts_ >= 1 && !scan_1d_degenerate;
+  bool used_tsdf_gn = false;
 
-    const Pose2 cand(cur.x + dx(0), cur.y + dx(1), wrap_angle(cur.theta + dx(2)));
-    // 检验步长是否降低目标代价
-    double cand_cost = 0.0;
-    const double cc = std::cos(cand.theta);
-    const double cs = std::sin(cand.theta);
-    for (const auto & pt : scan.points) {
-      const double wx = cand.x + cc * pt.x() - cs * pt.y();
-      const double wy = cand.y + cs * pt.x() + cc * pt.y();
-      const double r = 1.0 - match_prob_world(wx, wy, nullptr);
-      const double ar = std::abs(r);
-      const double w = (ar <= huber_d) ? 1.0 : (huber_d / ar);
-      cand_cost += w * r * r;
-    }
+  if (try_tsdf) {
+    const double tau = static_cast<double>(tsdf_trunc_);
+    const double tsdf_huber = std::min(0.05, 0.4 * tau);
+    int valid_tsdf_iters = 0;
+    for (int iter = 0; iter < max_iters; ++iter) {
+      const double c = std::cos(cur.theta);
+      const double s = std::sin(cur.theta);
+      Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+      Eigen::Vector3d b = Eigen::Vector3d::Zero();
+      double cost = 0.0;
+      int used_pts = 0;
 
-    if (cand_cost <= cost + 1e-9) {
-      cur = cand;
-      lambda = std::max(1e-6, lambda * 0.5);
-      if (std::hypot(dx(0), dx(1)) < opt.converg_t && std::abs(dx(2)) < opt.converg_r) {
+      for (const auto & pt : scan.points) {
+        const double rx = c * pt.x() - s * pt.y();
+        const double ry = s * pt.x() + c * pt.y();
+        const double wx = cur.x + rx;
+        const double wy = cur.y + ry;
+
+        double d = 0.0;
+        Eigen::Vector2d grad;
+        if (!tsdfAtWorld(wx, wy, d, &grad)) {
+          continue;
+        }
+        if (std::abs(d) >= 0.98 * tau) {
+          continue;
+        }
+        const double ad = std::abs(d);
+        const double w = (ad <= tsdf_huber) ? 1.0 : (tsdf_huber / ad);
+
+        // J = ∂d/∂(x, y, θ) = ∇TSDF · ∂(wx, wy)/∂(x, y, θ)
+        Eigen::RowVector3d J;
+        J(0) = grad.x();
+        J(1) = grad.y();
+        J(2) = -grad.x() * ry + grad.y() * rx;
+
+        H.noalias() += w * (J.transpose() * J);
+        b.noalias() += w * J.transpose() * d;
+        cost += w * d * d;
+        ++used_pts;
+      }
+
+      if (used_pts < 12) {
         break;
       }
-    } else {
-      lambda = std::min(1e4, lambda * 5.0);
+      used_tsdf_gn = true;
+      ++valid_tsdf_iters;
+      last_H_undamped = H;
+
+      Eigen::Matrix3d H_damped = H;
+      H_damped(0, 0) += lambda * std::max(1.0, H(0, 0));
+      H_damped(1, 1) += lambda * std::max(1.0, H(1, 1));
+      H_damped(2, 2) += lambda * std::max(1.0, H(2, 2));
+
+      const Eigen::Vector3d dx = H_damped.ldlt().solve(-b);
+      if (!dx.allFinite()) {
+        break;
+      }
+
+      const Pose2 cand(cur.x + dx(0), cur.y + dx(1), wrap_angle(cur.theta + dx(2)));
+      double cand_cost = 0.0;
+      int cand_used = 0;
+      const double cc = std::cos(cand.theta);
+      const double cs = std::sin(cand.theta);
+      for (const auto & pt : scan.points) {
+        const double wx = cand.x + cc * pt.x() - cs * pt.y();
+        const double wy = cand.y + cs * pt.x() + cc * pt.y();
+        double d = 0.0;
+        if (!tsdfAtWorld(wx, wy, d, nullptr) || std::abs(d) >= 0.98 * tau) {
+          continue;
+        }
+        const double ad = std::abs(d);
+        const double w = (ad <= tsdf_huber) ? 1.0 : (tsdf_huber / ad);
+        cand_cost += w * d * d;
+        ++cand_used;
+      }
+
+      if (cand_used >= 12 &&
+        (cand_cost / static_cast<double>(cand_used)) <=
+        (cost / static_cast<double>(used_pts)) + 1e-9)
+      {
+        cur = cand;
+        lambda = std::max(1e-6, lambda * 0.5);
+        if (std::hypot(dx(0), dx(1)) < opt.converg_t && std::abs(dx(2)) < opt.converg_r) {
+          break;
+        }
+      } else {
+        lambda = std::min(1e4, lambda * 5.0);
+      }
+    }
+    if (valid_tsdf_iters == 0) {
+      used_tsdf_gn = false;
+      cur = best_pose;
+      lambda = 1e-3;
+    }
+  }
+
+  if (!used_tsdf_gn) {
+    for (int iter = 0; iter < max_iters; ++iter) {
+      const double c = std::cos(cur.theta);
+      const double s = std::sin(cur.theta);
+      Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+      Eigen::Vector3d b = Eigen::Vector3d::Zero();
+      double cost = 0.0;
+
+      for (const auto & pt : scan.points) {
+        const double rx = c * pt.x() - s * pt.y();
+        const double ry = s * pt.x() + c * pt.y();
+        const double wx = cur.x + rx;
+        const double wy = cur.y + ry;
+
+        Eigen::Vector2d grad;
+        const double p = match_prob_world(wx, wy, &grad);
+        const double r = 1.0 - p;
+        const double ar = std::abs(r);
+        const double w = (ar <= huber_d) ? 1.0 : (huber_d / ar);
+
+        // J = ∂r/∂(x, y, θ) = -∇P · ∂(wx, wy)/∂(x, y, θ)
+        Eigen::RowVector3d J;
+        J(0) = -grad.x();
+        J(1) = -grad.y();
+        J(2) = -(-grad.x() * ry + grad.y() * rx);
+
+        H.noalias() += w * (J.transpose() * J);
+        b.noalias() += w * J.transpose() * r;
+        cost += w * r * r;
+      }
+
+      last_H_undamped = H;
+      Eigen::Matrix3d H_damped = H;
+      H_damped(0, 0) += lambda * std::max(1.0, H(0, 0));
+      H_damped(1, 1) += lambda * std::max(1.0, H(1, 1));
+      H_damped(2, 2) += lambda * std::max(1.0, H(2, 2));
+
+      const Eigen::Vector3d dx = H_damped.ldlt().solve(-b);
+      if (!dx.allFinite()) {
+        break;
+      }
+
+      const Pose2 cand(cur.x + dx(0), cur.y + dx(1), wrap_angle(cur.theta + dx(2)));
+      // 检验步长是否降低目标代价
+      double cand_cost = 0.0;
+      const double cc = std::cos(cand.theta);
+      const double cs = std::sin(cand.theta);
+      for (const auto & pt : scan.points) {
+        const double wx = cand.x + cc * pt.x() - cs * pt.y();
+        const double wy = cand.y + cs * pt.x() + cc * pt.y();
+        const double r = 1.0 - match_prob_world(wx, wy, nullptr);
+        const double ar = std::abs(r);
+        const double w = (ar <= huber_d) ? 1.0 : (huber_d / ar);
+        cand_cost += w * r * r;
+      }
+
+      if (cand_cost <= cost + 1e-9) {
+        cur = cand;
+        lambda = std::max(1e-6, lambda * 0.5);
+        if (std::hypot(dx(0), dx(1)) < opt.converg_t && std::abs(dx(2)) < opt.converg_r) {
+          break;
+        }
+      } else {
+        lambda = std::min(1e4, lambda * 5.0);
+      }
     }
   }
 
@@ -547,8 +802,9 @@ MatchResult SubmapGrid::matchScan(
 
   // 将概率场梯度按栅格分辨率归一化至米制尺度（与 FieldGnMatcher SDF 量纲对齐）
   // 并基于未阻尼 Hessian 求诚实各向异性协方差：退化方向方差如实膨胀至 ~12 m^2
+  // TSDF 梯度天然满足 ||∇TSDF||≈1（量纲无关分辨率），按 0.25 映射到与概率场一致的米制信息尺度
   const double res_sq = cfg_.resolution * cfg_.resolution;
-  const Eigen::Matrix3d H_metric = last_H_undamped * res_sq;
+  const Eigen::Matrix3d H_metric = last_H_undamped * (used_tsdf_gn ? 0.25 : res_sq);
 
   // 检测 2D 平移几何退化（如无特征长走廊沿轴方向特征值显著弱于法向）
   Eigen::Matrix2d H_xy = H_metric.topLeftCorner(2, 2);
@@ -686,6 +942,8 @@ void SubmapGrid::compressOnFreeze()
   compressed_ = true;
   std::vector<float>().swap(log_odds_);
   std::vector<std::uint8_t>().swap(observed_);
+  std::vector<float>().swap(tsdf_);
+  std::vector<float>().swap(tsdf_w_);
 }
 
 std::shared_ptr<MapField> SubmapGrid::freezeToMapField(
