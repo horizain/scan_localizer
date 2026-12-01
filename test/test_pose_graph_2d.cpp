@@ -195,3 +195,43 @@ TEST(PoseGraph2DTest, PcmRejectsIsolatedOutlierLoopEdge)
     EXPECT_LT(std::abs(sloc::wrap_angle(p.theta - gt[i].theta)), 0.03);
   }
 }
+
+TEST(PoseGraph2DTest, MultiFrameConfirmedLargeLoopPullsBackMultiMeterDrift)
+{
+  // 构造 12 节点开环链，末端累计 6.0m 漂移；普通局部 Cauchy(1.0) 会压死大残差，
+  // 而 multi_frame_confirmed=true 经两阶段 GNC 渐进拉合后应显著闭合大环路。
+  sloc::PoseGraph2D g;
+  const int N = 12;
+  for (int i = 0; i < N; ++i) {
+    const double drift = (6.0 * static_cast<double>(i)) / static_cast<double>(N - 1);
+    g.addNode(sloc::Pose2(static_cast<double>(i) + drift, 0.0, 0.0), i == 0);
+  }
+  const Eigen::Matrix3d odom_info = Eigen::Matrix3d::Identity() * 20.0;
+  for (int i = 1; i < N; ++i) {
+    sloc::PoseEdge2D e;
+    e.from_id = i - 1;
+    e.to_id = i;
+    e.measurement = sloc::Pose2(1.0, 0.0, 0.0);
+    e.information = odom_info;
+    e.is_loop_closure = false;
+    g.addEdge(e);
+  }
+
+  sloc::PoseEdge2D loop;
+  loop.from_id = 0;
+  loop.to_id = N - 1;
+  loop.measurement = sloc::Pose2(static_cast<double>(N - 1), 0.0, 0.0);
+  loop.information = Eigen::Matrix3d::Identity() * 400.0;
+  loop.is_loop_closure = true;
+  loop.multi_frame_confirmed = true;
+  g.addEdge(loop);
+
+  sloc::PoseGraphOptions opt;
+  opt.cauchy_delta = 1.0;
+  opt.max_iterations = 60;
+  const auto stats = g.optimize(opt);
+  EXPECT_TRUE(stats.converged);
+
+  const auto p_end = g.nodePose(N - 1);
+  EXPECT_LT(std::abs(p_end.x - static_cast<double>(N - 1)), 0.15);
+}
