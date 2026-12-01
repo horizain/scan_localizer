@@ -646,9 +646,9 @@ void MapperNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr msg)
       scan.points.reserve(scan.points.size() + n_sec_pts);
       scan.origins.reserve(scan.origins.size() + n_sec_pts);
       for (std::size_t i = 0; i < n_sec_pts; ++i) {
-        scan.points.push_back(delta_p_to_s.transform(sec.scan.points[i]));
+        scan.points.push_back(delta_p_to_s * sec.scan.points[i]);
         const Vec2 orig = (i < sec.scan.origins.size()) ? sec.scan.origins[i] : Vec2::Zero();
-        scan.origins.push_back(delta_p_to_s.transform(orig));
+        scan.origins.push_back(delta_p_to_s * orig);
         if (keep_rel) {
           rel_times.push_back(sec.rel_times[i] + dt);
         }
