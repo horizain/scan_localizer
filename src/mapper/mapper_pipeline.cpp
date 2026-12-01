@@ -259,11 +259,19 @@ bool MapperPipeline::finalize_and_save_map(
 }
 
 bool MapperPipeline::save_session(
-  const std::string & ssmap_path, std::string & err, int wait_timeout_ms)
+  const std::string & ssmap_path, std::string & err,
+  int wait_timeout_ms, bool * async_idle_out)
 {
-  (void)loop_worker_.wait_idle(wait_timeout_ms);
+  const bool idle = loop_worker_.wait_idle(wait_timeout_ms);
+  if (async_idle_out != nullptr) {
+    *async_idle_out = idle;
+  }
   std::lock_guard<std::mutex> lk(state_mtx_);
   (void)drain_and_apply_async_loops_locked();
+  if (!idle) {
+    err = "MapperPipeline::save_session: timed out waiting for pending async loop work";
+    return false;
+  }
   if (core_.numLoopClosures() > 0u) {
     (void)core_.optimizeGraph();
     if (has_last_scan_odom_) {

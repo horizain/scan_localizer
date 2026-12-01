@@ -50,6 +50,8 @@ TEST_F(MapperNodeTest, LifecycleBuildMapAndSaveMapService)
 {
   const auto out_base =
     (std::filesystem::temp_directory_path() / "sloc_test_mapper_node_map").string();
+  const auto out_session =
+    (std::filesystem::temp_directory_path() / "sloc_test_mapper_node.ssmap").string();
 
   rclcpp::NodeOptions opts;
   const std::vector<rclcpp::Parameter> overrides = {
@@ -57,6 +59,7 @@ TEST_F(MapperNodeTest, LifecycleBuildMapAndSaveMapService)
     rclcpp::Parameter("tf_broadcast", false),
     rclcpp::Parameter("map_publish_period_s", 0.2),
     rclcpp::Parameter("save_map_path", out_base),
+    rclcpp::Parameter("save_session_path", out_session),
     rclcpp::Parameter("submap_num_scans", 12),
     rclcpp::Parameter("async_loop_closure", true),
   };
@@ -85,6 +88,7 @@ TEST_F(MapperNodeTest, LifecycleBuildMapAndSaveMapService)
       }
     });
   auto save_cli = helper->create_client<std_srvs::srv::Trigger>("mapper/save_map");
+  auto session_cli = helper->create_client<std_srvs::srv::Trigger>("mapper/save_session");
 
   rclcpp::executors::SingleThreadedExecutor exec;
   exec.add_node(mapper->get_node_base_interface());
@@ -149,6 +153,19 @@ TEST_F(MapperNodeTest, LifecycleBuildMapAndSaveMapService)
   EXPECT_GT(saved.width, 10);
   EXPECT_GT(saved.height, 10);
 
+  ASSERT_TRUE(session_cli->wait_for_service(std::chrono::seconds(2)));
+  auto sfut = session_cli->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
+  for (int i = 0; i < 50; ++i) {
+    if (sfut.wait_for(std::chrono::milliseconds(20)) == std::future_status::ready) {
+      break;
+    }
+    exec.spin_some();
+  }
+  ASSERT_EQ(sfut.wait_for(std::chrono::milliseconds(10)), std::future_status::ready);
+  const auto sresp = sfut.get();
+  EXPECT_TRUE(sresp->success) << sresp->message;
+  EXPECT_TRUE(std::filesystem::exists(out_session));
+
   EXPECT_EQ(
     mapper->deactivate().id(),
     lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
@@ -159,6 +176,7 @@ TEST_F(MapperNodeTest, LifecycleBuildMapAndSaveMapService)
   std::error_code ec;
   std::filesystem::remove(out_base + ".yaml", ec);
   std::filesystem::remove(out_base + ".pgm", ec);
+  std::filesystem::remove(out_session, ec);
 }
 
 }  // namespace

@@ -37,6 +37,9 @@ MapperNode::MapperNode(const rclcpp::NodeOptions & opts)
 : rclcpp_lifecycle::LifecycleNode("scan_mapper", opts)
 {
   declareParameters();
+  sensor_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  work_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  map_pub_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   autostart_ = get_parameter("autostart").as_bool();
 
   if (autostart_) {
@@ -73,6 +76,7 @@ Pose2 MapperNode::odomToPose(const nav_msgs::msg::Odometry & msg)
 void MapperNode::declareParameters()
 {
   declare_parameter<bool>("autostart", false);
+  declare_parameter<bool>("enable_bond", false);
   declare_parameter<std::string>("map_frame", "map");
   declare_parameter<std::string>("odom_frame", "odom");
   declare_parameter<std::string>("base_frame", "base_link");
@@ -84,7 +88,10 @@ void MapperNode::declareParameters()
   declare_parameter<double>("tf_publish_rate", 10.0);
   declare_parameter<double>("tf_lookup_timeout", 0.05);
   declare_parameter<double>("map_publish_period_s", 2.0);
+  declare_parameter<double>("scan_timeout", 5.0);
   declare_parameter<std::string>("save_map_path", "/tmp/scan_mapper_map");
+  declare_parameter<std::string>("save_session_path", "/tmp/scan_mapper_session.ssmap");
+  declare_parameter<std::string>("load_session_path", "");
   declare_parameter<int>("min_scan_points", 10);
 
   // Submap 与前端参数
@@ -109,6 +116,9 @@ void MapperNode::declareParameters()
   // 配准、各向异性先验融合与闭环参数
   declare_parameter<double>("match_window_lin", 0.20);
   declare_parameter<double>("match_window_ang", 0.15);
+  declare_parameter<double>("min_match_score", 0.35);
+  declare_parameter<double>("min_match_inlier_ratio", 0.05);
+  declare_parameter<double>("min_write_overlap_ratio", 0.15);
   declare_parameter<bool>("use_anisotropic_prior_fusion", true);
   declare_parameter<double>("prior_trans_var", 2.5e-3);
   declare_parameter<double>("prior_rot_var", 1.5e-3);
@@ -144,8 +154,12 @@ void MapperNode::readParameters()
   transform_tolerance_ = std::max(0.0, get_parameter("transform_tolerance").as_double());
   tf_publish_rate_ = std::max(0.0, get_parameter("tf_publish_rate").as_double());
   tf_lookup_timeout_ = std::max(0.0, get_parameter("tf_lookup_timeout").as_double());
+  enable_bond_ = get_parameter("enable_bond").as_bool();
   map_publish_period_s_ = std::max(0.2, get_parameter("map_publish_period_s").as_double());
+  scan_timeout_ = get_parameter("scan_timeout").as_double();
   save_map_path_ = get_parameter("save_map_path").as_string();
+  save_session_path_ = get_parameter("save_session_path").as_string();
+  load_session_path_ = get_parameter("load_session_path").as_string();
   min_scan_points_ = std::max(5, static_cast<int>(get_parameter("min_scan_points").as_int()));
   pipe_cfg_ = buildPipelineConfig();
 }
@@ -173,6 +187,9 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
 
   cfg.core.match_window_lin = get_parameter("match_window_lin").as_double();
   cfg.core.match_window_ang = get_parameter("match_window_ang").as_double();
+  cfg.core.min_match_score = get_parameter("min_match_score").as_double();
+  cfg.core.min_match_inlier_ratio = get_parameter("min_match_inlier_ratio").as_double();
+  cfg.core.min_write_overlap_ratio = get_parameter("min_write_overlap_ratio").as_double();
   cfg.core.use_anisotropic_prior_fusion =
     get_parameter("use_anisotropic_prior_fusion").as_bool();
   cfg.core.prior_trans_var = get_parameter("prior_trans_var").as_double();
@@ -212,9 +229,29 @@ MapperNode::CallbackReturn MapperNode::on_configure(const rclcpp_lifecycle::Stat
 {
   readParameters();
 
+  auto next_pipe = std::make_shared<MapperPipeline>(pipe_cfg_);
+  if (!load_session_path_.empty()) {
+    std::string err;
+    if (!next_pipe->load_session(load_session_path_, err)) {
+      RCLCPP_ERROR(
+        get_logger(), "Failed to load .ssmap session '%s': %s",
+        load_session_path_.c_str(), err.c_str());
+      return CallbackReturn::FAILURE;
+    }
+    RCLCPP_INFO(
+      get_logger(), "Loaded .ssmap session '%s' for continuation",
+      load_session_path_.c_str());
+  }
   {
     std::lock_guard<std::mutex> lk(pipeline_mtx_);
-    pipeline_ = std::make_shared<MapperPipeline>(pipe_cfg_);
+    pipeline_ = std::move(next_pipe);
+  }
+  {
+    std::lock_guard<std::mutex> lk(tf_cache_mtx_);
+    has_tf_cache_ = false;
+    has_scan_received_ = false;
+    scan_timed_out_ = false;
+    last_scan_rx_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
   }
 
   tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
@@ -228,34 +265,52 @@ MapperNode::CallbackReturn MapperNode::on_configure(const rclcpp_lifecycle::Stat
   status_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
     "mapper/status", rclcpp::QoS(10));
 
+  rclcpp::SubscriptionOptions sensor_sub_opts;
+  sensor_sub_opts.callback_group = sensor_cb_group_;
+  rclcpp::SubscriptionOptions work_sub_opts;
+  work_sub_opts.callback_group = work_cb_group_;
+
   scan_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
     "scan", rclcpp::SensorDataQoS(),
-    std::bind(&MapperNode::onScan, this, std::placeholders::_1));
+    std::bind(&MapperNode::onScan, this, std::placeholders::_1),
+    work_sub_opts);
   odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
     "odom", rclcpp::SensorDataQoS(),
-    std::bind(&MapperNode::onOdom, this, std::placeholders::_1));
+    std::bind(&MapperNode::onOdom, this, std::placeholders::_1),
+    sensor_sub_opts);
   imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
     "imu", rclcpp::SensorDataQoS(),
-    std::bind(&MapperNode::onImu, this, std::placeholders::_1));
+    std::bind(&MapperNode::onImu, this, std::placeholders::_1),
+    sensor_sub_opts);
   save_path_sub_ = create_subscription<std_msgs::msg::String>(
     "mapper/save_map_path", rclcpp::QoS(1),
-    std::bind(&MapperNode::onSaveMapPath, this, std::placeholders::_1));
+    std::bind(&MapperNode::onSaveMapPath, this, std::placeholders::_1),
+    work_sub_opts);
 
   save_map_srv_ = create_service<std_srvs::srv::Trigger>(
     "mapper/save_map",
     std::bind(
       &MapperNode::onSaveMapSrv, this,
-      std::placeholders::_1, std::placeholders::_2));
+      std::placeholders::_1, std::placeholders::_2),
+    rclcpp::ServicesQoS(), work_cb_group_);
+  save_session_srv_ = create_service<std_srvs::srv::Trigger>(
+    "mapper/save_session",
+    std::bind(
+      &MapperNode::onSaveSessionSrv, this,
+      std::placeholders::_1, std::placeholders::_2),
+    rclcpp::ServicesQoS(), work_cb_group_);
   optimize_srv_ = create_service<std_srvs::srv::Trigger>(
     "mapper/optimize_graph",
     std::bind(
       &MapperNode::onOptimizeSrv, this,
-      std::placeholders::_1, std::placeholders::_2));
+      std::placeholders::_1, std::placeholders::_2),
+    rclcpp::ServicesQoS(), work_cb_group_);
   reset_srv_ = create_service<std_srvs::srv::Trigger>(
     "mapper/reset",
     std::bind(
       &MapperNode::onResetSrv, this,
-      std::placeholders::_1, std::placeholders::_2));
+      std::placeholders::_1, std::placeholders::_2),
+    rclcpp::ServicesQoS(), work_cb_group_);
 
   RCLCPP_INFO(
     get_logger(),
@@ -278,14 +333,30 @@ MapperNode::CallbackReturn MapperNode::on_activate(const rclcpp_lifecycle::State
   map_timer_ = create_wall_timer(
     std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::duration<double>(map_publish_period_s_)),
-    std::bind(&MapperNode::publishMap, this));
+    std::bind(&MapperNode::publishMap, this),
+    map_pub_cb_group_);
 
   if (tf_broadcast_ && tf_publish_rate_ > 0.0) {
     tf_timer_ = create_wall_timer(
       std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::duration<double>(1.0 / tf_publish_rate_)),
-      std::bind(&MapperNode::onTfKeepalive, this));
+      std::bind(&MapperNode::onTfKeepalive, this),
+      work_cb_group_);
   }
+
+  watchdog_timer_ = create_wall_timer(
+    std::chrono::seconds(1),
+    std::bind(&MapperNode::onWatchdogTimer, this),
+    work_cb_group_);
+
+#ifdef SLOC_HAS_BOND
+  if (enable_bond_) {
+    bond_ = std::make_unique<bond::Bond>("bond", get_name(), shared_from_this());
+    bond_->setHeartbeatPeriod(0.10);
+    bond_->setHeartbeatTimeout(4.0);
+    bond_->start();
+  }
+#endif
 
   RCLCPP_INFO(get_logger(), "scan_mapper activated");
   return CallbackReturn::SUCCESS;
@@ -294,8 +365,15 @@ MapperNode::CallbackReturn MapperNode::on_activate(const rclcpp_lifecycle::State
 MapperNode::CallbackReturn MapperNode::on_deactivate(const rclcpp_lifecycle::State &)
 {
   active_.store(false, std::memory_order_release);
+#ifdef SLOC_HAS_BOND
+  if (bond_) {
+    bond_->breakBond();
+    bond_.reset();
+  }
+#endif
   if (map_timer_) {map_timer_->cancel();}
   if (tf_timer_) {tf_timer_->cancel();}
+  if (watchdog_timer_) {watchdog_timer_->cancel();}
   if (map_pub_) {map_pub_->on_deactivate();}
   if (pose_pub_) {pose_pub_->on_deactivate();}
   if (status_pub_) {status_pub_->on_deactivate();}
@@ -306,13 +384,21 @@ MapperNode::CallbackReturn MapperNode::on_deactivate(const rclcpp_lifecycle::Sta
 MapperNode::CallbackReturn MapperNode::on_cleanup(const rclcpp_lifecycle::State &)
 {
   active_.store(false, std::memory_order_release);
+#ifdef SLOC_HAS_BOND
+  if (bond_) {
+    bond_->breakBond();
+    bond_.reset();
+  }
+#endif
   map_timer_.reset();
   tf_timer_.reset();
+  watchdog_timer_.reset();
   scan_sub_.reset();
   odom_sub_.reset();
   imu_sub_.reset();
   save_path_sub_.reset();
   save_map_srv_.reset();
+  save_session_srv_.reset();
   optimize_srv_.reset();
   reset_srv_.reset();
   map_pub_.reset();
@@ -464,10 +550,14 @@ void MapperNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr msg)
   }
 
   const Pose2 m2o = pipe->map_to_odom();
+  const rclcpp::Time rx_now = now();
   {
     std::lock_guard<std::mutex> lk(tf_cache_mtx_);
     cached_map_to_odom_ = m2o;
     has_tf_cache_ = true;
+    has_scan_received_ = true;
+    scan_timed_out_ = false;
+    last_scan_rx_stamp_ = rx_now;
   }
 
   if (tf_broadcast_) {
@@ -513,6 +603,30 @@ void MapperNode::onSaveMapSrv(
     publishMap();
     res->success = true;
     res->message = "Saved map to " + save_map_path_ + ".yaml/.pgm";
+  } else {
+    res->success = false;
+    res->message = err;
+  }
+}
+
+void MapperNode::onSaveSessionSrv(
+  const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+  std::shared_ptr<std_srvs::srv::Trigger::Response> res)
+{
+  std::shared_ptr<MapperPipeline> pipe;
+  {
+    std::lock_guard<std::mutex> lk(pipeline_mtx_);
+    pipe = pipeline_;
+  }
+  if (!pipe) {
+    res->success = false;
+    res->message = "MapperPipeline not configured";
+    return;
+  }
+  std::string err;
+  if (pipe->save_session(save_session_path_, err)) {
+    res->success = true;
+    res->message = "Saved session to " + save_session_path_;
   } else {
     res->success = false;
     res->message = err;
@@ -684,10 +798,56 @@ void MapperNode::onTfKeepalive()
   Pose2 m2o;
   {
     std::lock_guard<std::mutex> lk(tf_cache_mtx_);
-    if (!has_tf_cache_) {return;}
+    if (!has_tf_cache_ || scan_timed_out_) {return;}
     m2o = cached_map_to_odom_;
   }
   broadcastMapToOdom(now(), m2o);
+}
+
+void MapperNode::onWatchdogTimer()
+{
+  if (!active_.load(std::memory_order_acquire) || scan_timeout_ <= 0.0) {return;}
+  const rclcpp::Time t_now = now();
+  double scan_age_s = 0.0;
+  bool timed_out = false;
+  {
+    std::lock_guard<std::mutex> lk(tf_cache_mtx_);
+    if (!has_scan_received_) {
+      scan_timed_out_ = false;
+      return;
+    }
+    scan_age_s = (t_now - last_scan_rx_stamp_).seconds();
+    if (scan_age_s > scan_timeout_) {
+      scan_timed_out_ = true;
+      timed_out = true;
+    } else {
+      scan_timed_out_ = false;
+    }
+  }
+  if (!timed_out || !status_pub_ || !status_pub_->is_activated()) {
+    return;
+  }
+  RCLCPP_WARN_THROTTLE(
+    get_logger(), *get_clock(), 2000,
+    "scan stream timeout: %.2f s since last scan (> %.2f s)",
+    scan_age_s, scan_timeout_);
+
+  diagnostic_msgs::msg::DiagnosticArray arr;
+  arr.header.stamp = t_now;
+  diagnostic_msgs::msg::DiagnosticStatus st;
+  st.name = "scan_mapper";
+  st.hardware_id = base_frame_;
+  st.level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
+  st.message = "SCAN_TIMEOUT";
+  diagnostic_msgs::msg::KeyValue kv;
+  kv.key = "scan_age_s";
+  kv.value = std::to_string(scan_age_s);
+  st.values.push_back(kv);
+  kv.key = "scan_timeout_s";
+  kv.value = std::to_string(scan_timeout_);
+  st.values.push_back(kv);
+  arr.status.push_back(std::move(st));
+  status_pub_->publish(arr);
 }
 
 }  // namespace sloc
