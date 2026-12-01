@@ -303,6 +303,65 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
       };
     pick_from(tier_confirm, false);
     if (!job.global_confirm_only) {
+      // 先保留 1 个最近距离优先名额（保障小/中地图近邻回环不退化）
+      if (!tier0.empty() && static_cast<int>(selected.size()) < job.global_max_candidates) {
+        const int target_cap = std::min(
+          job.global_max_candidates, static_cast<int>(selected.size()) + 1);
+        for (std::size_t idx : tier0) {
+          if (static_cast<int>(selected.size()) >= target_cap) {
+            break;
+          }
+          if (std::find(selected.begin(), selected.end(), idx) != selected.end()) {
+            continue;
+          }
+          bool too_close = false;
+          for (std::size_t sidx : selected) {
+            if (std::abs(
+                resolved_candidates[idx].submap_id -
+                resolved_candidates[sidx].submap_id) < min_sep)
+            {
+              too_close = true;
+              break;
+            }
+          }
+          if (!too_close) {
+            selected.push_back(idx);
+          }
+        }
+      }
+      // 再为大外环远拓扑分支预留 1 个高置信旋转不变描述子召回名额（突破大漂移先验距离排序瓶颈）
+      if (static_cast<int>(selected.size()) < job.global_max_candidates &&
+        job.global_min_descriptor_sim > 0.0)
+      {
+        std::size_t best_desc_idx = resolved_candidates.size();
+        double best_desc_sim = job.global_min_descriptor_sim;
+        for (std::size_t idx : tier0) {
+          const auto & c = resolved_candidates[idx];
+          if (c.submap_gap < 10) {
+            continue;
+          }
+          if (std::find(selected.begin(), selected.end(), idx) != selected.end()) {
+            continue;
+          }
+          bool too_close = false;
+          for (std::size_t sidx : selected) {
+            if (std::abs(c.submap_id - resolved_candidates[sidx].submap_id) < min_sep) {
+              too_close = true;
+              break;
+            }
+          }
+          if (too_close) {
+            continue;
+          }
+          if (c.descriptor_sim >= best_desc_sim) {
+            best_desc_sim = c.descriptor_sim;
+            best_desc_idx = idx;
+          }
+        }
+        if (best_desc_idx < resolved_candidates.size()) {
+          selected.push_back(best_desc_idx);
+        }
+      }
       pick_from(tier0, true);
       pick_from(tier0, false);
       pick_from(tier1, true);
