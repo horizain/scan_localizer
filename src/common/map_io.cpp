@@ -18,11 +18,12 @@
 #include "scan_slam/common/map_io.hpp"
 
 #ifdef __unix__
-#include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+
 #include <algorithm>
+#include <cerrno>
 #include <cctype>
 #include <cmath>
 #include <cstdint>

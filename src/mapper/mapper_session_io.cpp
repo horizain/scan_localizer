@@ -14,17 +14,18 @@
 
 #include "scan_slam/mapper/mapper_core.hpp"
 
+#ifdef __unix__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
-#ifdef __unix__
-#include <cerrno>
-#include <fcntl.h>
-#include <unistd.h>
-#endif
 #include <string>
 #include <utility>
 #include <vector>
