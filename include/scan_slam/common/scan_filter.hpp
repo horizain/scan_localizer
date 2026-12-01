@@ -54,4 +54,7 @@ struct ScanFilterConfig
 // 执行前处理过滤（均关闭时直接返回拷贝；保留原始激光顺序）
 Scan filter_scan(const Scan & in, const ScanFilterConfig & cfg);
 
+// 基于 6-DoF IMU 横滚/俯仰角将 2D 激光平面点云水平投影至重力对齐平面（z=0）
+Scan project_scan_horizontal(const Scan & in, double roll_rad, double pitch_rad);
+
 }  // namespace sloc

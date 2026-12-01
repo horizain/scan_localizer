@@ -61,7 +61,9 @@ struct MapperConfig
   double imu_bias_alpha{0.08};       // 兼容旧配置保留（主路径使用 4D EKF 协方差自适应增益）
   double max_gyro_bias{0.5};         // 陀螺零偏安全限幅 (rad/s)
   double imu_rot_var_per_rad{2.0e-5};      // 陀螺角增量过程方差
-  double gyro_bias_init_var{0.25};         // 初始陀螺零偏方差 (rad/s)^2（σ=0.20 rad/s）
+  double imu_rot_var_floor{1.5e-3};        // 增量 4D EKF 航向过程方差下界（防激光航向观测饥饿）
+  bool enable_tilt_projection{false};      // 默认关闭：开启后按 IMU 横滚/俯仰角做水平投影
+  double gyro_bias_init_var{1.0};         // 初始陀螺零偏方差 (rad/s)^2（σ=0.20 rad/s）
   double gyro_bias_rw_var_per_s{1.0e-5};   // 陀螺零偏随机游走过程方差 (rad/s)^2/s
 
   // 前端 Scan-to-Submap 配准参数
@@ -176,6 +178,9 @@ public:
   // 喂入 IMU 陀螺角速度 wz (rad/s) 与步长 dt_s (s)，供下一帧扫描预测与零偏估计
   void onImuGyro(double wz, double dt_s);
 
+  // 可选：喂入 IMU 横滚/俯仰角（仅 enable_tilt_projection=true 时用于水平投影）
+  void onImuTilt(double roll_rad, double pitch_rad);
+
   // 以里程计增量 odom_delta 驱动一帧建图（has_odom=false 时用零平移先验）
   MapperUpdate processScanWithDelta(
     double stamp_s,
@@ -272,6 +277,9 @@ private:
   double imu_dyaw_{0.0};
   double imu_dt_accum_{0.0};
   bool has_imu_delta_{false};
+  bool has_imu_tilt_{false};
+  double imu_roll_{0.0};
+  double imu_pitch_{0.0};
   double gyro_bias_{0.0};
   Eigen::Matrix4d P4_{Eigen::Matrix4d::Identity()};
 

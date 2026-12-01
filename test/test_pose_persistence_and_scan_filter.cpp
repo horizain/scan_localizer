@@ -158,3 +158,29 @@ TEST(MultiLidarOriginTest, FilterAndBeamPhysicsHonorPerBeamOrigins)
 }
 
 }  // namespace
+
+TEST(ScanFilterTest, ProjectScanHorizontalCompensatesPitchAndRoll)
+{
+  sloc::Scan in;
+  in.points.emplace_back(10.0, 0.0);
+  in.points.emplace_back(0.0, 10.0);
+  in.origins.emplace_back(0.0, 0.0);
+  in.origins.emplace_back(0.0, 0.0);
+
+  // 零倾角直通
+  const sloc::Scan flat = sloc::project_scan_horizontal(in, 0.0, 0.0);
+  ASSERT_EQ(flat.points.size(), 2u);
+  EXPECT_NEAR(flat.points[0].x(), 10.0, 1e-9);
+  EXPECT_NEAR(flat.points[1].y(), 10.0, 1e-9);
+
+  // 15° 俯仰 + 10° 横滚应按 cos(pitch) / cos(roll) 投影收缩至水平面
+  const double roll = 10.0 * M_PI / 180.0;
+  const double pitch = 15.0 * M_PI / 180.0;
+  const sloc::Scan proj = sloc::project_scan_horizontal(in, roll, pitch);
+  ASSERT_EQ(proj.points.size(), 2u);
+  ASSERT_EQ(proj.origins.size(), 2u);
+  EXPECT_NEAR(proj.points[0].x(), 10.0 * std::cos(pitch), 1e-6);
+  EXPECT_NEAR(proj.points[0].y(), 0.0, 1e-6);
+  EXPECT_NEAR(proj.points[1].x(), 10.0 * std::sin(pitch) * std::sin(roll), 1e-6);
+  EXPECT_NEAR(proj.points[1].y(), 10.0 * std::cos(roll), 1e-6);
+}

@@ -125,7 +125,7 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
     if (!rel_times_s.empty() && rel_times_s.size() == scan.points.size()) {
       have_twist = odom_sync_.estimate_twist(stamp_s, vx, vy, wz);
       if (has_last_imu_ && std::abs(stamp_s - last_imu_stamp_s_) <= cfg_.max_imu_dt_s) {
-        wz = last_imu_wz_;
+        wz = last_imu_wz_ - core_.gyroBias();
       }
     }
   }
