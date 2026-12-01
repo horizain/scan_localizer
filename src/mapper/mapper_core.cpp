@@ -1017,46 +1017,6 @@ OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(const GlobalMapSnapshot & s
   u8_to_lo[255] = 0.0f;
 
   const std::size_t n_cells = static_cast<std::size_t>(W) * static_cast<std::size_t>(H);
-  std::vector<float> sum_lo(n_cells, 0.0f);
-  std::vector<std::uint16_t> hit_cnt(n_cells, 0u);
-
-  for (const auto & it : items) {
-    const int gx0 = std::max(0, static_cast<int>(std::floor((it.min_wx - ox) * inv_res)));
-    const int gy0 = std::max(0, static_cast<int>(std::floor((it.min_wy - oy) * inv_res)));
-    const int gx1 = std::min(W - 1, static_cast<int>(std::ceil((it.max_wx - ox) * inv_res)));
-    const int gy1 = std::min(H - 1, static_cast<int>(std::ceil((it.max_wy - oy) * inv_res)));
-
-    const double c = std::cos(it.w2sm.theta);
-    const double sn = std::sin(it.w2sm.theta);
-    const double step_sx = c * res * it.s_inv_res;
-    const double step_sy = sn * res * it.s_inv_res;
-
-    for (int gy = gy0; gy <= gy1; ++gy) {
-      const double wy = oy + (static_cast<double>(gy) + 0.5) * res;
-      const double wx0 = ox + (static_cast<double>(gx0) + 0.5) * res;
-      double sx_f = (it.w2sm.x + c * wx0 - sn * wy - it.s_ox) * it.s_inv_res;
-      double sy_f = (it.w2sm.y + sn * wx0 + c * wy - it.s_oy) * it.s_inv_res;
-      const std::size_t dst_row = static_cast<std::size_t>(gy) * static_cast<std::size_t>(W);
-      for (int gx = gx0; gx <= gx1; ++gx) {
-        const int sx = static_cast<int>(std::floor(sx_f));
-        const int sy = static_cast<int>(std::floor(sy_f));
-        if (static_cast<unsigned>(sx) < static_cast<unsigned>(it.sw) &&
-          static_cast<unsigned>(sy) < static_cast<unsigned>(it.sh))
-        {
-          const std::uint8_t v =
-            it.p8[static_cast<std::size_t>(sy) * static_cast<std::size_t>(it.sw) + sx];
-          if (v != 255u) {
-            const std::size_t dst_idx = dst_row + static_cast<std::size_t>(gx);
-            sum_lo[dst_idx] += u8_to_lo[v];
-            ++hit_cnt[dst_idx];
-          }
-        }
-        sx_f += step_sx;
-        sy_f += step_sy;
-      }
-    }
-  }
-
   OccupancyGrid grid;
   grid.width = W;
   grid.height = H;
@@ -1071,15 +1031,75 @@ OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(const GlobalMapSnapshot & s
     };
   const float lo_occ = to_lo(snap.occ_thresh);
   const float lo_free = to_lo(snap.free_thresh);
-  for (std::size_t i = 0; i < n_cells; ++i) {
-    if (hit_cnt[i] == 0u) {
-      continue;
+
+  // 按行条带流式累加 Log-Odds，避免高分辨率大图一次性分配 W*H*(4+2) 字节瞬时内存峰值
+  constexpr int kStripRows = 128;
+  const int strip_h_max = std::min(H, kStripRows);
+  const std::size_t strip_cap =
+    static_cast<std::size_t>(W) * static_cast<std::size_t>(strip_h_max);
+  std::vector<float> sum_lo(strip_cap, 0.0f);
+  std::vector<std::uint16_t> hit_cnt(strip_cap, 0u);
+
+  for (int strip_y0 = 0; strip_y0 < H; strip_y0 += kStripRows) {
+    const int strip_y1 = std::min(H - 1, strip_y0 + kStripRows - 1);
+    const std::size_t strip_cells =
+      static_cast<std::size_t>(strip_y1 - strip_y0 + 1) * static_cast<std::size_t>(W);
+    std::fill_n(sum_lo.begin(), strip_cells, 0.0f);
+    std::fill_n(hit_cnt.begin(), strip_cells, static_cast<std::uint16_t>(0u));
+
+    for (const auto & it : items) {
+      const int gy0 = std::max(strip_y0, static_cast<int>(std::floor((it.min_wy - oy) * inv_res)));
+      const int gy1 = std::min(strip_y1, static_cast<int>(std::ceil((it.max_wy - oy) * inv_res)));
+      if (gy0 > gy1) {
+        continue;
+      }
+      const int gx0 = std::max(0, static_cast<int>(std::floor((it.min_wx - ox) * inv_res)));
+      const int gx1 = std::min(W - 1, static_cast<int>(std::ceil((it.max_wx - ox) * inv_res)));
+
+      const double c = std::cos(it.w2sm.theta);
+      const double sn = std::sin(it.w2sm.theta);
+      const double step_sx = c * res * it.s_inv_res;
+      const double step_sy = sn * res * it.s_inv_res;
+
+      for (int gy = gy0; gy <= gy1; ++gy) {
+        const double wy = oy + (static_cast<double>(gy) + 0.5) * res;
+        const double wx0 = ox + (static_cast<double>(gx0) + 0.5) * res;
+        double sx_f = (it.w2sm.x + c * wx0 - sn * wy - it.s_ox) * it.s_inv_res;
+        double sy_f = (it.w2sm.y + sn * wx0 + c * wy - it.s_oy) * it.s_inv_res;
+        const std::size_t local_row =
+          static_cast<std::size_t>(gy - strip_y0) * static_cast<std::size_t>(W);
+        for (int gx = gx0; gx <= gx1; ++gx) {
+          const int sx = static_cast<int>(std::floor(sx_f));
+          const int sy = static_cast<int>(std::floor(sy_f));
+          if (static_cast<unsigned>(sx) < static_cast<unsigned>(it.sw) &&
+            static_cast<unsigned>(sy) < static_cast<unsigned>(it.sh))
+          {
+            const std::uint8_t v =
+              it.p8[static_cast<std::size_t>(sy) * static_cast<std::size_t>(it.sw) + sx];
+            if (v != 255u) {
+              const std::size_t local_idx = local_row + static_cast<std::size_t>(gx);
+              sum_lo[local_idx] += u8_to_lo[v];
+              ++hit_cnt[local_idx];
+            }
+          }
+          sx_f += step_sx;
+          sy_f += step_sy;
+        }
+      }
     }
-    const float avg_lo = sum_lo[i] / static_cast<float>(hit_cnt[i]);
-    if (avg_lo >= lo_occ) {
-      grid.cells[i] = 100;
-    } else if (avg_lo <= lo_free) {
-      grid.cells[i] = 0;
+
+    const std::size_t global_offset =
+      static_cast<std::size_t>(strip_y0) * static_cast<std::size_t>(W);
+    for (std::size_t i = 0; i < strip_cells; ++i) {
+      if (hit_cnt[i] == 0u) {
+        continue;
+      }
+      const float avg_lo = sum_lo[i] / static_cast<float>(hit_cnt[i]);
+      if (avg_lo >= lo_occ) {
+        grid.cells[global_offset + i] = 100;
+      } else if (avg_lo <= lo_free) {
+        grid.cells[global_offset + i] = 0;
+      }
     }
   }
   return grid;
