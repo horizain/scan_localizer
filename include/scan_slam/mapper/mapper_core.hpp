@@ -259,6 +259,7 @@ private:
     std::shared_ptr<MapField> field;  // 冻结后填充
     bool build_dispatched{false};
     std::vector<ScanDescriptor> descriptors;  // 子图起/中/末代表关键帧的旋转不变几何描述子
+    std::shared_ptr<std::vector<SubmapMemberKf>> member_kfs;  // 子图内各关键帧入图时的局部精确位姿
   };
 
   Scan preprocessScan(const Scan & raw_scan) const;
@@ -293,12 +294,13 @@ private:
 
   struct PendingGlobalLoop
   {
+    int submap_id{-1};
     int from_id{-1};
     int to_id{-1};
     Pose2 measurement{};
   };
 
-  bool verifyGlobalLoopConsistency(const PoseEdge2D & edge);
+  bool verifyGlobalLoopConsistency(const PoseEdge2D & edge, int submap_id = -1);
 
   int next_submap_id_{0};
   int loop_check_counter_{0};

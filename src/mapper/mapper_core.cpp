@@ -304,6 +304,8 @@ MapperUpdate MapperCore::processScanWithDelta(
     sm.grid = std::make_shared<SubmapGrid>(sm.id, current_pose_, cfg_.submap);
     sm.grid->insertScan(current_pose_, scan);
     sm.descriptors.push_back(computeScanDescriptor(scan));
+    sm.member_kfs = std::make_shared<std::vector<SubmapMemberKf>>();
+    sm.member_kfs->push_back({kf_id, current_pose_});
     active_submaps_.push_back(std::move(sm));
 
     keyframes_.push_back({kf_id, stamp_s, active_submaps_.front().id, scan});
@@ -337,6 +339,8 @@ MapperUpdate MapperCore::processScanWithDelta(
     sm.grid = std::make_shared<SubmapGrid>(sm.id, current_pose_, cfg_.submap);
     sm.grid->insertScan(current_pose_, scan);
     sm.descriptors.push_back(computeScanDescriptor(scan));
+    sm.member_kfs = std::make_shared<std::vector<SubmapMemberKf>>();
+    sm.member_kfs->push_back({kf_id, current_pose_});
     active_submaps_.push_back(std::move(sm));
 
     keyframes_.push_back({kf_id, stamp_s, active_submaps_.front().id, scan});
@@ -600,6 +604,10 @@ MapperUpdate MapperCore::processScanWithDelta(
     const Pose2 pose_in_sm =
       sm.anchor_pose_at_creation * (sm_anchor_now.inverse() * current_pose_);
     sm.grid->insertScan(pose_in_sm, scan);
+    if (!sm.member_kfs) {
+      sm.member_kfs = std::make_shared<std::vector<SubmapMemberKf>>();
+    }
+    sm.member_kfs->push_back({kf_id, pose_in_sm});
     const int n_ins = sm.grid->numInserts();
     if (sm.descriptors.size() < 2u && n_ins >= cfg_.submap_num_scans / 2) {
       sm.descriptors.push_back(kf_desc);
@@ -623,6 +631,8 @@ MapperUpdate MapperCore::processScanWithDelta(
     next_sm.grid = std::make_shared<SubmapGrid>(next_sm.id, current_pose_, cfg_.submap);
     next_sm.grid->insertScan(current_pose_, scan);
     next_sm.descriptors.push_back(computeScanDescriptor(scan));
+    next_sm.member_kfs = std::make_shared<std::vector<SubmapMemberKf>>();
+    next_sm.member_kfs->push_back({kf_id, current_pose_});
     active_submaps_.push_back(std::move(next_sm));
   }
 
@@ -876,6 +886,7 @@ bool MapperCore::buildLoopJob(
     snap.submap_id = sm.id;
     snap.anchor_kf_id = sm.anchor_kf_id;
     snap.anchor_pose_at_creation = sm.anchor_pose_at_creation;
+    snap.member_kfs = sm.member_kfs;
     snap.prior_in_sm = sm.anchor_pose_at_creation * (sm_anchor_opt.inverse() * cur_pose);
     snap.local_window_eligible = local_ok;
     snap.dist_to_prior = dist;
@@ -886,7 +897,8 @@ bool MapperCore::buildLoopJob(
     }
     snap.descriptor_sim = best_dsim;
     for (const auto & pg : pending_global_loops_) {
-      if (pg.from_id == sm.anchor_kf_id && std::abs(kf_id - pg.to_id) <= 25) {
+      if (((pg.submap_id >= 0 && pg.submap_id == sm.id) || pg.from_id == sm.anchor_kf_id) &&
+        std::abs(kf_id - pg.to_id) <= 25) {
         snap.pending_global_confirm = true;
         break;
       }
@@ -959,7 +971,7 @@ std::vector<PendingSubmapBuild> MapperCore::takePendingSubmapBuilds()
   return out;
 }
 
-bool MapperCore::verifyGlobalLoopConsistency(const PoseEdge2D & edge)
+bool MapperCore::verifyGlobalLoopConsistency(const PoseEdge2D & edge, int submap_id)
 {
   // 全局闭环兜底要求至少两条近邻关键帧闭环成对几何一致
   // （拦截对称走廊单帧 180° 假闭环）
@@ -990,11 +1002,13 @@ bool MapperCore::verifyGlobalLoopConsistency(const PoseEdge2D & edge)
     pending_global_loops_.erase(
       std::remove_if(
         pending_global_loops_.begin(), pending_global_loops_.end(),
-        [&](const PendingGlobalLoop & p) {return p.from_id == edge.from_id;}),
+        [&](const PendingGlobalLoop & p) {
+          return (submap_id >= 0 && p.submap_id == submap_id) || p.from_id == edge.from_id;
+        }),
       pending_global_loops_.end());
     return true;
   }
-  pending_global_loops_.push_back({edge.from_id, edge.to_id, edge.measurement});
+  pending_global_loops_.push_back({submap_id, edge.from_id, edge.to_id, edge.measurement});
   while (pending_global_loops_.size() > 12u) {
     pending_global_loops_.pop_front();
   }
@@ -1038,7 +1052,7 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
     {
       PoseEdge2D edge_to_add = e;
       if (r.used_global_fallback) {
-        if (!verifyGlobalLoopConsistency(edge_to_add)) {
+        if (!verifyGlobalLoopConsistency(edge_to_add, r.matched_submap_id)) {
           continue;
         }
         edge_to_add.multi_frame_confirmed = true;
@@ -1123,7 +1137,7 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, bool allow_global_fallback)
   }
   PoseEdge2D edge_to_add = res.edge;
   if (res.used_global_fallback) {
-    if (!verifyGlobalLoopConsistency(edge_to_add)) {
+    if (!verifyGlobalLoopConsistency(edge_to_add, res.matched_submap_id)) {
       return 0;
     }
     edge_to_add.multi_frame_confirmed = true;
