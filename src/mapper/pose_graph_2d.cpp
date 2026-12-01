@@ -257,7 +257,7 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
   std::vector<double> loop_delta_scale;
   computePcmLoopWeights(nodes_.size(), edges_, loop_delta_scale);
 
-  // 对经多帧一致性检验确认且初值残差较大的大环路闭环，在 GNC 第一阶段按初始马氏残差渐进放宽 Cauchy 尺度
+  // 对经多帧一致性确认且初值残差较大的大环路闭环，GNC 第一阶段按初始残差放宽 Cauchy 尺度，
   // 使其在数米级大环路处仍能提供足够梯度拉回位姿，随后第二阶段切回标准 cauchy_delta 精细收敛。
   std::vector<double> stage1_scale = loop_delta_scale;
   bool has_large_confirmed_loop = false;
