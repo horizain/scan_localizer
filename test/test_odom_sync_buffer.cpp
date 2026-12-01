@@ -16,7 +16,7 @@
 
 #include <cmath>
 
-#include "scan_slam/odom_sync_buffer.hpp"
+#include "scan_slam/common/odom_sync_buffer.hpp"
 
 namespace
 {

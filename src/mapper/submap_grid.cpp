@@ -1,0 +1,680 @@
+// Copyright 2026 ruijianding
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "scan_slam/mapper/submap_grid.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+#include "scan_slam/common/thread_utils.hpp"
+
+namespace sloc
+{
+
+float SubmapGrid::probToLogOdds(double p)
+{
+  const double clamped = std::clamp(p, 1e-4, 1.0 - 1e-4);
+  return static_cast<float>(std::log(clamped / (1.0 - clamped)));
+}
+
+double SubmapGrid::logOddsToProb(float l)
+{
+  return 1.0 / (1.0 + std::exp(-static_cast<double>(l)));
+}
+
+SubmapGrid::SubmapGrid(int id, const Pose2 & anchor_pose, const SubmapConfig & cfg)
+: id_(id), anchor_pose_(anchor_pose), cfg_(cfg)
+{
+  cfg_.resolution = std::max(1e-3, cfg_.resolution);
+  l_hit_ = probToLogOdds(cfg_.hit_prob);
+  l_miss_ = probToLogOdds(cfg_.miss_prob);
+  l_min_ = probToLogOdds(cfg_.min_prob);
+  l_max_ = probToLogOdds(cfg_.max_prob);
+}
+
+std::shared_ptr<SubmapGrid> SubmapGrid::fromCompressed(
+  int id,
+  const Pose2 & anchor_pose,
+  const SubmapConfig & cfg,
+  int width,
+  int height,
+  double origin_x,
+  double origin_y,
+  int num_inserts,
+  std::vector<std::uint8_t> prob_u8)
+{
+  auto sm = std::make_shared<SubmapGrid>(id, anchor_pose, cfg);
+  if (width <= 0 || height <= 0 ||
+    prob_u8.size() != static_cast<std::size_t>(width) * static_cast<std::size_t>(height))
+  {
+    return sm;
+  }
+  sm->width_ = width;
+  sm->height_ = height;
+  sm->origin_x_ = origin_x;
+  sm->origin_y_ = origin_y;
+  sm->num_inserts_ = std::max(0, num_inserts);
+  sm->prob_u8_ = std::move(prob_u8);
+  sm->finished_ = true;
+  sm->compressed_ = true;
+  return sm;
+}
+
+void SubmapGrid::ensureBounds(
+  double min_wx, double min_wy, double max_wx, double max_wy)
+{
+  const double res = cfg_.resolution;
+  const int pad = std::max(4, cfg_.padding_cells);
+
+  if (empty()) {
+    const int min_ix = static_cast<int>(std::floor(min_wx / res)) - pad;
+    const int min_iy = static_cast<int>(std::floor(min_wy / res)) - pad;
+    const int max_ix = static_cast<int>(std::floor(max_wx / res)) + pad;
+    const int max_iy = static_cast<int>(std::floor(max_wy / res)) + pad;
+    width_ = std::max(1, max_ix - min_ix + 1);
+    height_ = std::max(1, max_iy - min_iy + 1);
+    origin_x_ = static_cast<double>(min_ix) * res;
+    origin_y_ = static_cast<double>(min_iy) * res;
+    const std::size_t n = static_cast<std::size_t>(width_) * height_;
+    log_odds_.assign(n, 0.0f);
+    prob_u8_.assign(n, 255u);
+    observed_.assign(n, 0);
+    return;
+  }
+
+  const int cur_min_ix = 0;
+  const int cur_min_iy = 0;
+  const int req_min_ix = static_cast<int>(std::floor((min_wx - origin_x_) / res));
+  const int req_min_iy = static_cast<int>(std::floor((min_wy - origin_y_) / res));
+  const int req_max_ix = static_cast<int>(std::floor((max_wx - origin_x_) / res));
+  const int req_max_iy = static_cast<int>(std::floor((max_wy - origin_y_) / res));
+
+  if (req_min_ix >= cur_min_ix && req_min_iy >= cur_min_iy &&
+    req_max_ix < width_ && req_max_iy < height_)
+  {
+    return;
+  }
+
+  const int new_min_ix = std::min(0, req_min_ix - pad);
+  const int new_min_iy = std::min(0, req_min_iy - pad);
+  const int new_max_ix = std::max(width_ - 1, req_max_ix + pad);
+  const int new_max_iy = std::max(height_ - 1, req_max_iy + pad);
+
+  const int new_w = new_max_ix - new_min_ix + 1;
+  const int new_h = new_max_iy - new_min_iy + 1;
+  const int shift_x = -new_min_ix;
+  const int shift_y = -new_min_iy;
+
+  const std::size_t new_n = static_cast<std::size_t>(new_w) * new_h;
+  std::vector<float> new_lo(new_n, 0.0f);
+  std::vector<std::uint8_t> new_p8(new_n, 255u);
+  std::vector<std::uint8_t> new_obs(new_n, 0);
+
+  for (int y = 0; y < height_; ++y) {
+    const std::size_t old_row = static_cast<std::size_t>(y) * width_;
+    const std::size_t dst_row =
+      static_cast<std::size_t>(y + shift_y) * new_w + static_cast<std::size_t>(shift_x);
+    std::copy_n(log_odds_.data() + old_row, width_, new_lo.data() + dst_row);
+    std::copy_n(prob_u8_.data() + old_row, width_, new_p8.data() + dst_row);
+    std::copy_n(observed_.data() + old_row, width_, new_obs.data() + dst_row);
+  }
+
+  origin_x_ += static_cast<double>(new_min_ix) * res;
+  origin_y_ += static_cast<double>(new_min_iy) * res;
+  width_ = new_w;
+  height_ = new_h;
+  log_odds_.swap(new_lo);
+  prob_u8_.swap(new_p8);
+  observed_.swap(new_obs);
+}
+
+void SubmapGrid::updateCell(int ix, int iy, float delta_l)
+{
+  if (ix < 0 || iy < 0 || ix >= width_ || iy >= height_) {
+    return;
+  }
+  const std::size_t idx = static_cast<std::size_t>(iy) * width_ + ix;
+  const float lo = std::clamp(log_odds_[idx] + delta_l, l_min_, l_max_);
+  log_odds_[idx] = lo;
+  const double p = logOddsToProb(lo);
+  prob_u8_[idx] = static_cast<std::uint8_t>(std::clamp(std::lround(p * 254.0), 0L, 254L));
+  observed_[idx] = 1;
+}
+
+void SubmapGrid::traceRay(int x0, int y0, int x1, int y1)
+{
+  int dx = std::abs(x1 - x0);
+  int dy = std::abs(y1 - y0);
+  const int sx = (x0 < x1) ? 1 : -1;
+  const int sy = (y0 < y1) ? 1 : -1;
+  int err = dx - dy;
+
+  int x = x0;
+  int y = y0;
+  while (x != x1 || y != y1) {
+    updateCell(x, y, l_miss_);
+    const int e2 = 2 * err;
+    if (e2 > -dy) {
+      err -= dy;
+      x += sx;
+    }
+    if (e2 < dx) {
+      err += dx;
+      y += sy;
+    }
+  }
+}
+
+void SubmapGrid::insertScan(const Pose2 & pose_in_world, const Scan & scan)
+{
+  if (scan.points.empty()) {
+    return;
+  }
+  const double c = std::cos(pose_in_world.theta);
+  const double s = std::sin(pose_in_world.theta);
+  const bool has_origins = (scan.origins.size() == scan.points.size());
+
+  double min_x = pose_in_world.x;
+  double max_x = pose_in_world.x;
+  double min_y = pose_in_world.y;
+  double max_y = pose_in_world.y;
+
+  struct RayWorld
+  {
+    double ox, oy, hx, hy;
+  };
+  std::vector<RayWorld> rays;
+  rays.reserve(scan.points.size());
+
+  const double max_r2 = cfg_.max_ray_range * cfg_.max_ray_range;
+  for (std::size_t i = 0; i < scan.points.size(); ++i) {
+    const Vec2 & pt = scan.points[i];
+    if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {
+      continue;
+    }
+    const double ox_b = has_origins ? scan.origins[i].x() : 0.0;
+    const double oy_b = has_origins ? scan.origins[i].y() : 0.0;
+    const double dx_b = pt.x() - ox_b;
+    const double dy_b = pt.y() - oy_b;
+    const double r2 = dx_b * dx_b + dy_b * dy_b;
+    if (r2 < 1e-4 || r2 > max_r2) {
+      continue;
+    }
+    const double ox = pose_in_world.x + c * ox_b - s * oy_b;
+    const double oy = pose_in_world.y + s * ox_b + c * oy_b;
+    const double hx = pose_in_world.x + c * pt.x() - s * pt.y();
+    const double hy = pose_in_world.y + s * pt.x() + c * pt.y();
+    min_x = std::min({min_x, ox, hx});
+    max_x = std::max({max_x, ox, hx});
+    min_y = std::min({min_y, oy, hy});
+    max_y = std::max({max_y, oy, hy});
+    rays.push_back({ox, oy, hx, hy});
+  }
+
+  if (rays.empty()) {
+    return;
+  }
+  ensureBounds(min_x, min_y, max_x, max_y);
+
+  const double inv_res = 1.0 / cfg_.resolution;
+  for (const auto & r : rays) {
+    const int x0 = static_cast<int>(std::floor((r.ox - origin_x_) * inv_res));
+    const int y0 = static_cast<int>(std::floor((r.oy - origin_y_) * inv_res));
+    const int x1 = static_cast<int>(std::floor((r.hx - origin_x_) * inv_res));
+    const int y1 = static_cast<int>(std::floor((r.hy - origin_y_) * inv_res));
+    traceRay(x0, y0, x1, y1);
+    updateCell(x1, y1, l_hit_);
+  }
+  ++num_inserts_;
+}
+
+double SubmapGrid::computeKnownOverlapRatio(
+  const Pose2 & pose_in_world, const Scan & scan) const
+{
+  if (empty() || scan.points.empty()) {
+    return 0.0;
+  }
+  const double inv_res = 1.0 / cfg_.resolution;
+  const double c = std::cos(pose_in_world.theta);
+  const double s = std::sin(pose_in_world.theta);
+  int known = 0;
+  int valid = 0;
+  for (const auto & pt : scan.points) {
+    if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {
+      continue;
+    }
+    ++valid;
+    const double wx = pose_in_world.x + c * pt.x() - s * pt.y();
+    const double wy = pose_in_world.y + s * pt.x() + c * pt.y();
+    const int ix = static_cast<int>(std::floor((wx - origin_x_) * inv_res));
+    const int iy = static_cast<int>(std::floor((wy - origin_y_) * inv_res));
+    bool near_known = false;
+    for (int dy = -2; dy <= 2 && !near_known; ++dy) {
+      const int ny = iy + dy;
+      if (static_cast<unsigned>(ny) >= static_cast<unsigned>(height_)) {
+        continue;
+      }
+      const std::size_t row = static_cast<std::size_t>(ny) * static_cast<std::size_t>(width_);
+      for (int dx = -2; dx <= 2; ++dx) {
+        const int nx = ix + dx;
+        if (static_cast<unsigned>(nx) < static_cast<unsigned>(width_) &&
+          prob_u8_[row + static_cast<std::size_t>(nx)] != 255u)
+        {
+          near_known = true;
+          break;
+        }
+      }
+    }
+    if (near_known) {
+      ++known;
+    }
+  }
+  return (valid > 0) ? (static_cast<double>(known) / static_cast<double>(valid)) : 0.0;
+}
+
+double SubmapGrid::probabilityAtCell(int ix, int iy) const
+{
+  if (ix < 0 || iy < 0 || ix >= width_ || iy >= height_) {
+    return 0.5;
+  }
+  const std::size_t idx = static_cast<std::size_t>(iy) * width_ + ix;
+  const std::uint8_t v = prob_u8_[idx];
+  if (v == 255u) {
+    return 0.5;
+  }
+  return static_cast<double>(v) * (1.0 / 254.0);
+}
+
+double SubmapGrid::probabilityAtWorld(
+  double wx, double wy, Eigen::Vector2d * grad) const
+{
+  if (empty()) {
+    if (grad) {
+      grad->setZero();
+    }
+    return 0.5;
+  }
+  const double inv_res = 1.0 / cfg_.resolution;
+  // 对齐栅格中心 (ix + 0.5) * res
+  const double gx = (wx - origin_x_) * inv_res - 0.5;
+  const double gy = (wy - origin_y_) * inv_res - 0.5;
+  const int ix = static_cast<int>(std::floor(gx));
+  const int iy = static_cast<int>(std::floor(gy));
+  const double fx = gx - ix;
+  const double fy = gy - iy;
+
+  const double p00 = probabilityAtCell(ix, iy);
+  const double p10 = probabilityAtCell(ix + 1, iy);
+  const double p01 = probabilityAtCell(ix, iy + 1);
+  const double p11 = probabilityAtCell(ix + 1, iy + 1);
+
+  const double val =
+    (1.0 - fx) * (1.0 - fy) * p00 +
+    fx * (1.0 - fy) * p10 +
+    (1.0 - fx) * fy * p01 +
+    fx * fy * p11;
+
+  if (grad) {
+    const double dpx = ((1.0 - fy) * (p10 - p00) + fy * (p11 - p01)) * inv_res;
+    const double dpy = ((1.0 - fx) * (p01 - p00) + fx * (p11 - p10)) * inv_res;
+    (*grad) << dpx, dpy;
+  }
+  return val;
+}
+
+MatchResult SubmapGrid::matchScan(
+  const Pose2 & prior, const Scan & scan, const MatchOptions & opt) const
+{
+  MatchResult res;
+  res.pose = prior;
+  if (empty() || scan.points.empty()) {
+    return res;
+  }
+
+  // Stage 1: 两级由粗到精 Correlative 捕获（uint8 零 exp() 查表，自动适配 5cm/2.5cm 高分栅格）
+  Pose2 best_pose = prior;
+  const double inv_res = 1.0 / cfg_.resolution;
+  const double coarse_lin = std::max(cfg_.resolution, opt.step_lin);
+  const double coarse_ang = std::max(0.005, opt.step_ang);
+  std::vector<Vec2> rot_pts(scan.points.size());
+  const std::uint8_t * const p8 = prob_u8_.data();
+  const double inv_n255 = 1.0 / (255.0 * static_cast<double>(scan.points.size()));
+
+  auto run_correlative_window = [&](
+    const Pose2 & center, double wlin, double wang, double slin, double sang, double pen_w) {
+      const int nx = static_cast<int>(std::ceil(wlin / slin));
+      const int na = static_cast<int>(std::ceil(wang / sang));
+      double best_score = -1.0;
+      Pose2 local_best = center;
+      for (int ia = -na; ia <= na; ++ia) {
+        const double th = wrap_angle(center.theta + ia * sang);
+        const double c = std::cos(th);
+        const double s = std::sin(th);
+        for (std::size_t i = 0; i < scan.points.size(); ++i) {
+          const double px = scan.points[i].x();
+          const double py = scan.points[i].y();
+          rot_pts[i] = Vec2(c * px - s * py, s * px + c * py);
+        }
+        const double dth_p = wrap_angle(th - prior.theta);
+        for (int iy = -nx; iy <= nx; ++iy) {
+          const double wy_base = center.y + iy * slin;
+          const double dy_p = wy_base - prior.y;
+          for (int ix = -nx; ix <= nx; ++ix) {
+            const double wx_base = center.x + ix * slin;
+            const double dx_p = wx_base - prior.x;
+            std::uint32_t sum_u8 = 0u;
+            for (const auto & rp : rot_pts) {
+              const int gx = static_cast<int>(
+                std::floor((wx_base + rp.x() - origin_x_) * inv_res));
+              const int gy = static_cast<int>(
+                std::floor((wy_base + rp.y() - origin_y_) * inv_res));
+              if (static_cast<unsigned>(gx) < static_cast<unsigned>(width_) &&
+                static_cast<unsigned>(gy) < static_cast<unsigned>(height_))
+              {
+                const std::uint8_t v = p8[static_cast<std::size_t>(gy) * width_ + gx];
+                sum_u8 += (v == 255u) ? 127u : v;
+              } else {
+                sum_u8 += 127u;
+              }
+            }
+            const double dist_pen = pen_w * (
+              (dx_p * dx_p + dy_p * dy_p) / std::max(0.01, opt.window_lin * opt.window_lin) +
+              (dth_p * dth_p) / std::max(0.005, opt.window_ang * opt.window_ang));
+            const double avg_p = static_cast<double>(sum_u8) * inv_n255 - dist_pen;
+            if (avg_p > best_score) {
+              best_score = avg_p;
+              local_best = Pose2(wx_base, wy_base, th);
+            }
+          }
+        }
+      }
+      return local_best;
+    };
+
+  best_pose = run_correlative_window(
+    prior, opt.window_lin, opt.window_ang, coarse_lin, coarse_ang, 2.0e-3);
+  // 细搜轮：在粗最优 ±1 粗步长内以单格分辨率 & 1/3 角步长重扫，避免高分栅格漏掉单格薄墙
+  const double fine_lin = std::max(cfg_.resolution * 0.75, coarse_lin * 0.5);
+  const double fine_ang = std::max(0.004, coarse_ang / 3.0);
+  best_pose = run_correlative_window(
+    best_pose, coarse_lin, coarse_ang, fine_lin, fine_ang, 2.0e-3);
+
+  // Stage 2: 连续概率场 Gauss-Newton 精修（残差 r_i = 1 - P(T * p_i)，Huber 鲁棒核）
+  Pose2 cur = best_pose;
+  double lambda = 1e-3;
+  Eigen::Matrix3d last_H_undamped = Eigen::Matrix3d::Zero();
+
+  const int max_iters = std::max(1, opt.max_iterations);
+  const double huber_d = std::max(0.05, opt.huber_delta);
+
+  for (int iter = 0; iter < max_iters; ++iter) {
+    const double c = std::cos(cur.theta);
+    const double s = std::sin(cur.theta);
+    Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+    Eigen::Vector3d b = Eigen::Vector3d::Zero();
+    double cost = 0.0;
+
+    for (const auto & pt : scan.points) {
+      const double rx = c * pt.x() - s * pt.y();
+      const double ry = s * pt.x() + c * pt.y();
+      const double wx = cur.x + rx;
+      const double wy = cur.y + ry;
+
+      Eigen::Vector2d grad;
+      const double p = probabilityAtWorld(wx, wy, &grad);
+      const double r = 1.0 - p;
+      const double ar = std::abs(r);
+      const double w = (ar <= huber_d) ? 1.0 : (huber_d / ar);
+
+      // J = ∂r/∂(x, y, θ) = -∇P · ∂(wx, wy)/∂(x, y, θ)
+      Eigen::RowVector3d J;
+      J(0) = -grad.x();
+      J(1) = -grad.y();
+      J(2) = -(-grad.x() * ry + grad.y() * rx);
+
+      H.noalias() += w * (J.transpose() * J);
+      b.noalias() += w * J.transpose() * r;
+      cost += w * r * r;
+    }
+
+    last_H_undamped = H;
+    Eigen::Matrix3d H_damped = H;
+    H_damped(0, 0) += lambda * std::max(1.0, H(0, 0));
+    H_damped(1, 1) += lambda * std::max(1.0, H(1, 1));
+    H_damped(2, 2) += lambda * std::max(1.0, H(2, 2));
+
+    const Eigen::Vector3d dx = H_damped.ldlt().solve(-b);
+    if (!dx.allFinite()) {
+      break;
+    }
+
+    const Pose2 cand(cur.x + dx(0), cur.y + dx(1), wrap_angle(cur.theta + dx(2)));
+    // 检验步长是否降低目标代价
+    double cand_cost = 0.0;
+    const double cc = std::cos(cand.theta);
+    const double cs = std::sin(cand.theta);
+    for (const auto & pt : scan.points) {
+      const double wx = cand.x + cc * pt.x() - cs * pt.y();
+      const double wy = cand.y + cs * pt.x() + cc * pt.y();
+      const double r = 1.0 - probabilityAtWorld(wx, wy, nullptr);
+      const double ar = std::abs(r);
+      const double w = (ar <= huber_d) ? 1.0 : (huber_d / ar);
+      cand_cost += w * r * r;
+    }
+
+    if (cand_cost <= cost + 1e-9) {
+      cur = cand;
+      lambda = std::max(1e-6, lambda * 0.5);
+      if (std::hypot(dx(0), dx(1)) < opt.converg_t && std::abs(dx(2)) < opt.converg_r) {
+        break;
+      }
+    } else {
+      lambda = std::min(1e4, lambda * 5.0);
+    }
+  }
+
+  // 评估最终得分、内点率与未阻尼 Hessian 诚实协方差
+  double final_score = 0.0;
+  int inliers = 0;
+  const double c = std::cos(cur.theta);
+  const double s = std::sin(cur.theta);
+  for (const auto & pt : scan.points) {
+    const double wx = cur.x + c * pt.x() - s * pt.y();
+    const double wy = cur.y + s * pt.x() + c * pt.y();
+    const double p = probabilityAtWorld(wx, wy, nullptr);
+    final_score += p;
+    bool hit_inlier = (p >= 0.53);
+    if (!hit_inlier) {
+      const int nix = static_cast<int>(std::floor((wx - origin_x_) * inv_res));
+      const int niy = static_cast<int>(std::floor((wy - origin_y_) * inv_res));
+      for (int dy = -1; dy <= 1 && !hit_inlier; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+          if (probabilityAtCell(nix + dx, niy + dy) >= cfg_.occ_thresh) {
+            hit_inlier = true;
+            break;
+          }
+        }
+      }
+    }
+    if (hit_inlier) {
+      ++inliers;
+    }
+  }
+
+  res.pose = cur;
+  res.score = final_score / static_cast<double>(scan.points.size());
+  res.inlier_ratio = static_cast<double>(inliers) / static_cast<double>(scan.points.size());
+
+  // 将概率场梯度按栅格分辨率归一化至米制尺度（与 FieldGnMatcher SDF 量纲对齐）
+  // 并基于未阻尼 Hessian 求诚实各向异性协方差：退化方向方差如实膨胀至 ~12 m^2
+  const double res_sq = cfg_.resolution * cfg_.resolution;
+  const Eigen::Matrix3d H_metric = last_H_undamped * res_sq;
+
+  // 检测 2D 平移几何退化（如无特征长走廊沿轴方向特征值显著弱于法向）
+  Eigen::Matrix2d H_xy = H_metric.topLeftCorner(2, 2);
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_xy(H_xy);
+  bool corridor_degenerate = false;
+  Eigen::Vector2d deg_dir(1.0, 0.0);
+  if (eig_xy.info() == Eigen::Success) {
+    const double lmin = std::max(0.0, eig_xy.eigenvalues()(0));
+    const double lmax = std::max(1e-6, eig_xy.eigenvalues()(1));
+    if (lmin / lmax < 0.08) {
+        corridor_degenerate = true;
+        deg_dir = eig_xy.eigenvectors().col(0);
+    }
+  }
+
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(H_metric);
+  if (eig.info() == Eigen::Success) {
+    const Eigen::Vector3d vals = eig.eigenvalues();
+    const Eigen::Matrix3d vecs = eig.eigenvectors();
+    Eigen::Vector3d inv_vals;
+    constexpr double kNoiseScale = 0.02;  // 约 1.5cm 量级物理观测缩放
+    for (int k = 0; k < 3; ++k) {
+      const double v = std::max(vals(k), 1e-4);
+      inv_vals(k) = std::clamp(kNoiseScale / v, 1e-4, 12.0);
+    }
+    res.covariance = vecs * inv_vals.asDiagonal() * vecs.transpose();
+    if (corridor_degenerate) {
+      // 沿几何退化主轴显式注入高方差，保证上游各向异性先验融合沿退化轴信任里程计
+      Eigen::Vector3d u3(deg_dir.x(), deg_dir.y(), 0.0);
+      res.covariance.noalias() += 12.0 * (u3 * u3.transpose());
+    }
+  } else {
+    res.covariance = Eigen::Matrix3d::Identity() * 0.25;
+  }
+  res.valid = std::isfinite(res.pose.x) && std::isfinite(res.pose.y) &&
+    std::isfinite(res.pose.theta) && res.score > 0.25;
+  return res;
+}
+
+Vec2 SubmapGrid::centerWorld() const
+{
+  if (empty()) {
+    return anchor_pose_.trans();
+  }
+  return Vec2(
+    origin_x_ + 0.5 * width_ * cfg_.resolution,
+    origin_y_ + 0.5 * height_ * cfg_.resolution);
+}
+
+OccupancyGrid SubmapGrid::toOccupancyGrid() const
+{
+  OccupancyGrid grid;
+  grid.width = width_;
+  grid.height = height_;
+  grid.resolution = cfg_.resolution;
+  grid.origin_x = origin_x_;
+  grid.origin_y = origin_y_;
+  const std::size_t n = static_cast<std::size_t>(width_) * height_;
+  grid.cells.assign(n, static_cast<std::int8_t>(-1));
+
+  for (std::size_t i = 0; i < n; ++i) {
+    const std::uint8_t v = prob_u8_[i];
+    if (v == 255u) {
+      continue;
+    }
+    const double p = compressed_ ?
+      (static_cast<double>(v) * (1.0 / 254.0)) :
+      logOddsToProb(log_odds_[i]);
+    if (p >= cfg_.occ_thresh) {
+      grid.cells[i] = 100;
+    } else if (p <= cfg_.free_thresh) {
+      grid.cells[i] = 0;
+    }
+  }
+  return grid;
+}
+
+OccupancyGrid SubmapGrid::toOccupancyGridForLoop(double target_res) const
+{
+  if (empty() || target_res <= cfg_.resolution * 1.15) {
+    return toOccupancyGrid();
+  }
+  const int factor = std::max(1, static_cast<int>(std::lround(target_res / cfg_.resolution)));
+  if (factor <= 1) {
+    return toOccupancyGrid();
+  }
+  const OccupancyGrid fine = toOccupancyGrid();
+  OccupancyGrid coarse;
+  coarse.resolution = cfg_.resolution * static_cast<double>(factor);
+  coarse.origin_x = fine.origin_x;
+  coarse.origin_y = fine.origin_y;
+  coarse.width = (fine.width + factor - 1) / factor;
+  coarse.height = (fine.height + factor - 1) / factor;
+  coarse.cells.assign(
+    static_cast<std::size_t>(coarse.width) * coarse.height, static_cast<std::int8_t>(-1));
+
+  for (int cy = 0; cy < coarse.height; ++cy) {
+    for (int cx = 0; cx < coarse.width; ++cx) {
+      bool any_occ = false;
+      bool any_free = false;
+      const int y0 = cy * factor;
+      const int x0 = cx * factor;
+      const int y1 = std::min(fine.height, y0 + factor);
+      const int x1 = std::min(fine.width, x0 + factor);
+      for (int y = y0; y < y1 && !any_occ; ++y) {
+        const std::size_t row = static_cast<std::size_t>(y) * fine.width;
+        for (int x = x0; x < x1; ++x) {
+          const std::int8_t c = fine.cells[row + static_cast<std::size_t>(x)];
+          if (c == 100) {
+            any_occ = true;
+            break;
+          } else if (c == 0) {
+            any_free = true;
+          }
+        }
+      }
+      std::int8_t val = -1;
+      if (any_occ) {
+        val = 100;
+      } else if (any_free) {
+        val = 0;
+      }
+      coarse.cells[static_cast<std::size_t>(cy) * coarse.width + cx] = val;
+    }
+  }
+  return coarse;
+}
+
+void SubmapGrid::compressOnFreeze()
+{
+  finished_ = true;
+  if (compressed_) {
+    return;
+  }
+  compressed_ = true;
+  std::vector<float>().swap(log_odds_);
+  std::vector<std::uint8_t>().swap(observed_);
+}
+
+std::shared_ptr<MapField> SubmapGrid::freezeToMapField(
+  double sigma_m, double target_res)
+{
+  const ScopedThreadName scoped_name("smap_mapbuild");
+  compressOnFreeze();
+  if (frozen_field_ && frozen_field_->valid()) {
+    return frozen_field_;
+  }
+  auto grid_ptr = std::make_shared<OccupancyGrid>(
+    (target_res > 0.0) ? toOccupancyGridForLoop(target_res) : toOccupancyGrid());
+  auto field = std::make_shared<MapField>();
+  if (field->build(grid_ptr, sigma_m)) {
+    frozen_field_ = field;
+  }
+  return frozen_field_;
+}
+
+}  // namespace sloc

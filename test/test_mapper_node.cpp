@@ -28,9 +28,9 @@
 #include <std_srvs/srv/trigger.hpp>
 
 #include "gtest/gtest.h"
-#include "scan_slam/map_io.hpp"
-#include "scan_slam/mapper_node.hpp"
-#include "scan_slam/sim_world.hpp"
+#include "scan_slam/common/map_io.hpp"
+#include "scan_slam/common/sim_world.hpp"
+#include "scan_slam/ros/mapper_node.hpp"
 
 namespace
 {

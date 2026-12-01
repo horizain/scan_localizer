@@ -1,0 +1,305 @@
+// Copyright 2026 ruijianding
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#pragma once
+// ============================================================================
+// MapperCore —— 零 ROS 依赖的 2D 激光子图建图与闭环优化核心引擎
+//
+// 架构（与 scan_localizer 共用同一套 SE(2)/MapField/Matchers/MapIO 底座）：
+//   1. 前端：双活跃交叠 SubmapGrid + 关键帧门控 + 两级 Scan-to-Submap 配准
+//            + 可选 IMU 陀螺航向融合与在线零偏估计 b_g；
+//   2. 闭环：冻结子图转 sloc::MapField（SDF + 似然场 + 滑窗栈），支持局部宽窗
+//            与大漂移 global_correlative B&B 全局无先验兜底，同步/异步统一内核；
+//   3. 后端：纯 Eigen Sparse LM 2D SE(2) PoseGraph2D（闭环边挂 Cauchy 鲁棒核）；
+//   4. 交付：按优化后关键帧位姿重投影合成标准 OccupancyGrid，直接导出给
+//            scan_localizer 加载定位。
+// ============================================================================
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <unordered_map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "scan_slam/common/map_field.hpp"
+#include "scan_slam/common/map_io.hpp"
+#include "scan_slam/common/scan_filter.hpp"
+#include "scan_slam/common/se2.hpp"
+#include "scan_slam/mapper/async_loop_worker.hpp"
+#include "scan_slam/mapper/pose_graph_2d.hpp"
+#include "scan_slam/mapper/submap_grid.hpp"
+#include "scan_slam/matching/matchers.hpp"
+
+namespace sloc
+{
+
+struct MapperConfig
+{
+  SubmapConfig submap{};
+  ScanFilterConfig scan_filter{};
+
+  // 前端子图与关键帧采样
+  int submap_num_scans{45};          // 每个子图冻结前的关键帧数
+  double keyframe_dist_m{0.25};      // 关键帧平移门限 (m)
+  double keyframe_ang_rad{0.15};     // 关键帧旋转门限 (rad)
+  int scan_subsample{1};             // 激光降采样步长（>=1）
+
+  // IMU 陀螺航向融合与 4D 各向异性 EKF 在线零偏估计
+  bool use_imu{false};
+  double imu_bias_alpha{0.08};       // 兼容旧配置保留（主路径使用 4D EKF 协方差自适应增益）
+  double max_gyro_bias{0.5};         // 陀螺零偏安全限幅 (rad/s)
+  double imu_rot_var_per_rad{2.0e-5};      // 陀螺角增量过程方差
+  double gyro_bias_init_var{0.25};         // 初始陀螺零偏方差 (rad/s)^2（σ=0.20 rad/s）
+  double gyro_bias_rw_var_per_s{1.0e-5};   // 陀螺零偏随机游走过程方差 (rad/s)^2/s
+
+  // 前端 Scan-to-Submap 配准参数
+  double match_window_lin{0.20};     // ±m
+  double match_window_ang{0.15};     // ±rad
+  double match_step_lin{0.05};       // 粗搜平移步长 (m)
+  double match_step_ang{0.03};       // 粗搜角步长 (rad)
+  double match_huber_delta{0.15};
+  int match_max_iterations{15};
+  double min_match_score{0.35};            // 低于此得分回退先验预测
+  double min_match_inlier_ratio{0.05};     // 前端匹配内点率门限（拦截零重叠/图外假高分）
+  double min_write_overlap_ratio{0.15};    // 写图所需已知区域最小重叠率（保留可信扩图能力）
+  bool use_anisotropic_prior_fusion{true};  // 启用各向异性先验融合（长走廊沿轴信任里程计）
+  double prior_trans_var{2.5e-3};    // 单步预测平移基准方差 (m^2，σ≈5cm)
+  double prior_rot_var{1.5e-3};      // 单步预测航向基准方差 (rad^2，σ≈2.2°)
+
+  // 闭环检测参数
+  bool enable_loop_closure{true};
+  bool async_loop_closure{false};    // true 时由外层 AsyncLoopWorker 异步执行
+  int loop_min_submap_gap{2};        // 跳过最近若干个子图避免局部重复闭环
+  double loop_search_radius_m{6.0};  // 候选历史子图空间检索半径 (m)
+  double loop_window_lin{1.5};       // 闭环粗搜平移窗 (±m)
+  double loop_window_ang{0.45};      // 闭环粗搜角窗 (±rad)
+  double loop_step_lin{0.10};        // 闭环粗搜平移步长 (m)
+  double loop_step_ang{0.04};        // 闭环粗搜角步长 (rad)
+  double loop_min_score{0.58};       // 闭环得分门限
+  double loop_min_inlier_ratio{0.55};
+  double loop_min_visibility{0.65};  // beam_physics 穿墙一致性门限
+  double loop_max_cov_eig{0.50};     // 闭环平移最大协方差特征值门限（拦截长走廊退化假闭环）
+  int loop_check_every_n_keyframes{3};
+  int loop_max_local_candidates{6};  // 每次闭环最多评估的局部候选子图数（取最优非共线约束）
+  int loop_max_edges_per_check{2};   // 单次闭环最多添加的成对一致约束边数
+  double map_field_sigma{0.20};      // 冻结子图 MapField 似然场尺度 (m)
+  double loop_map_resolution_m{0.05};  // 闭环 MapField 分辨率（与 2.5cm 建图解耦，降内存提速 4×）
+  int max_cached_loop_fields{32};      // 冻结子图 MapField LRU 常驻上限（<=0 不限制）
+
+  // 大漂移无先验 B&B 全局闭环兜底参数（仅在局部宽窗未命中时按周期触发）
+  bool enable_global_loop_fallback{true};
+  double global_loop_search_radius_m{20.0};  // <=0 表示检查全部符合间隔的历史子图
+  int global_loop_every_n_checks{4};         // 每 N 次闭环检查允许触发一次全局 B&B 兜底
+  int global_loop_beams_subsample{3};
+  double global_loop_max_time_ms{60.0};      // 单子图 B&B 墙钟预算 (ms)
+  double global_loop_min_score{0.70};
+  double global_loop_min_inlier_ratio{0.68};
+  double global_loop_min_visibility{0.80};
+  double global_loop_min_peak_margin{0.04};
+  int global_loop_max_candidates{3};
+
+  // 位姿图权重与优化器参数
+  double odom_info_xy{100.0};        // 相邻帧里程计/前端平移信息权重
+  double odom_info_theta{200.0};     // 相邻帧旋转信息权重
+  double loop_info_scale{0.5};       // 闭环 Hessian 信息缩放因子
+  bool final_map_reproject{false};    // saveMapYaml 时是否启用全关键帧终态重投影
+  PoseGraphOptions graph_opt{};
+};
+
+struct Keyframe
+{
+  int id{0};
+  double stamp_s{0.0};
+  int submap_id{0};
+  Scan scan;
+};
+
+struct GlobalMapSubmapSlice
+{
+  std::shared_ptr<const SubmapGrid> immutable_grid;
+  std::vector<std::uint8_t> copied_prob_u8;
+  int width{0};
+  int height{0};
+  double origin_x{0.0};
+  double origin_y{0.0};
+  double resolution{0.05};
+  Pose2 sm_to_world{};
+};
+
+struct GlobalMapSnapshot
+{
+  std::uint64_t version{0};
+  double resolution{0.05};
+  double occ_thresh{0.65};
+  double free_thresh{0.25};
+  std::vector<GlobalMapSubmapSlice> slices;
+};
+
+struct MapperUpdate
+{
+  Pose2 pose{};
+  bool keyframe_inserted{false};
+  int keyframe_id{-1};
+  bool loop_check_due{false};         // async_loop_closure=true 时提示外层提交 LoopJob
+  bool global_loop_check_due{false};  // 本次闭环任务是否允许触发大漂移 B&B 全局兜底
+  int new_loop_closures{0};
+  int total_loop_closures{0};
+  int num_finished_submaps{0};
+  double match_score{0.0};
+  double match_inlier_ratio{0.0};
+  double known_overlap_ratio{0.0};
+  bool match_accepted{true};
+  bool map_write_allowed{true};
+  int consecutive_match_failures{0};
+  double gyro_bias{0.0};
+};
+
+class MapperCore
+{
+public:
+  explicit MapperCore(const MapperConfig & cfg = {});
+
+  void reset();
+
+  // 喂入 IMU 陀螺角速度 wz (rad/s) 与步长 dt_s (s)，供下一帧扫描预测与零偏估计
+  void onImuGyro(double wz, double dt_s);
+
+  // 以里程计增量 odom_delta 驱动一帧建图（has_odom=false 时用零平移先验）
+  MapperUpdate processScanWithDelta(
+    double stamp_s,
+    const Scan & raw_scan,
+    const Pose2 & odom_delta,
+    bool has_odom = true);
+
+  // 直接喂入连续里程计世界位姿 odom_pose（内部自动差分计算 odom_delta）
+  MapperUpdate processScan(
+    double stamp_s,
+    const Scan & raw_scan,
+    const Pose2 & odom_pose);
+
+  // 为指定关键帧生成不可变闭环搜索快照（供 AsyncLoopWorker 无锁后台消费）
+  bool buildLoopJob(int kf_id, LoopJob & out, bool allow_global_fallback = false) const;
+
+  // 应用后台异步闭环线程返回的闭环约束并触发位姿图优化
+  int applyLoopClosureEdges(const std::vector<PoseEdge2D> & edges);
+
+  // 应用后台异步闭环线程返回的预构建 MapField 与后台已求解位姿（前端 O(N) 零求解阻塞）
+  int applyAsyncLoopResults(const std::vector<LoopWorkerResult> & results);
+
+  // 取出尚未派发后台构建 MapField 的冻结子图任务（每个子图仅派发一次）
+  std::vector<PendingSubmapBuild> takePendingSubmapBuilds();
+
+  // 触发一次全局位姿图优化并同步当前位姿
+  PoseGraphStats optimizeGraph();
+
+  // 合成全局 OccupancyGrid（默认子图级逆向 Log-Odds 拼图；force_reproject=true 时全关键帧重投影）
+  OccupancyGrid buildGlobalMap(bool force_reproject = false) const;
+
+  // 锁内轻量抓取全局地图不可变快照（冻结子图零拷贝共享，活跃子图按值拷贝），供锁外无阻塞出图
+  GlobalMapSnapshot captureGlobalMapSnapshot() const;
+
+  // 纯只读、锁外从快照合成全局 OccupancyGrid
+  static OccupancyGrid buildGlobalMapFromSnapshot(const GlobalMapSnapshot & snap);
+
+  std::uint64_t mapVersion() const {return map_version_;}
+
+  // 执行最终优化并将全局地图保存为 nav2/scan_slam 兼容的 YAML + PGM
+  bool saveMapYaml(const std::string & base_path, std::string & err);
+
+  // 将位姿图与全部 1B/格压缩子图保存为二进制 .ssmap（支持断电续建与多会话增量更新）
+  bool saveSession(const std::string & ssmap_path, std::string & err);
+
+  // 加载 .ssmap 二进制会话文件，恢复位姿图与历史子图并准备新会话续建
+  bool loadSession(
+    const std::string & ssmap_path,
+    std::string & err,
+    const Pose2 & resume_pose_hint = Pose2{},
+    bool has_resume_hint = false);
+
+  const Pose2 & currentPose() const {return current_pose_;}
+  double gyroBias() const {return gyro_bias_;}
+  std::size_t numKeyframes() const {return keyframes_.size();}
+  std::size_t numFinishedSubmaps() const {return finished_submaps_.size();}
+  std::size_t numLoopClosures() const {return graph_.numLoopEdges();}
+  std::size_t numGlobalLoopClosures() const {return global_loop_closures_;}
+  Pose2 keyframePose(int kf_id) const {return graph_.nodePose(kf_id);}
+  const PoseGraph2D & poseGraph() const {return graph_;}
+
+private:
+  struct SubmapRecord
+  {
+    int id{0};
+    int anchor_kf_id{0};
+    Pose2 anchor_pose_at_creation{};
+    std::shared_ptr<SubmapGrid> grid;
+    std::shared_ptr<MapField> field;  // 冻结后填充
+    bool build_dispatched{false};
+  };
+
+  Scan preprocessScan(const Scan & raw_scan) const;
+  bool shouldInsertKeyframe(const Pose2 & pose) const;
+  int detectAndAddLoopClosures(int kf_id, bool allow_global_fallback);
+  void enforceLoopFieldLru(int keep_submap_id = -1);
+  void rebuildSubmapSpatialHash();
+  void indexFinishedSubmap(std::size_t sm_idx);
+  Vec2 submapWorldCenter(std::size_t sm_idx) const;
+  static std::int64_t spatialBucketKey(int bx, int by);
+  static Eigen::Matrix3d covarianceToInfo(const Cov3 & cov, double scale);
+
+  MapperConfig cfg_{};
+  Pose2 current_pose_{};
+  Pose2 last_kf_pose_{};
+  Pose2 last_odom_pose_{};
+  bool initialized_{false};
+  bool resuming_session_{false};
+  bool has_last_odom_{false};
+
+  void resetPoseCovarianceKeepBias();
+
+  // IMU 航向增量累积与 4D 各向异性 EKF [x, y, theta, b_g]
+  double imu_dyaw_{0.0};
+  double imu_dt_accum_{0.0};
+  bool has_imu_delta_{false};
+  double gyro_bias_{0.0};
+  Eigen::Matrix4d P4_{Eigen::Matrix4d::Identity()};
+
+  struct PendingGlobalLoop
+  {
+    int from_id{-1};
+    int to_id{-1};
+    Pose2 measurement{};
+  };
+
+  bool verifyGlobalLoopConsistency(const PoseEdge2D & edge);
+
+  int next_submap_id_{0};
+  int loop_check_counter_{0};
+  int consecutive_match_failures_{0};
+  std::size_t global_loop_closures_{0};
+  std::uint64_t map_version_{0};
+  std::deque<PendingGlobalLoop> pending_global_loops_;
+  std::deque<SubmapRecord> active_submaps_;
+  std::vector<SubmapRecord> finished_submaps_;
+  std::deque<int> field_lru_order_;
+  double spatial_cell_size_m_{8.0};
+  std::unordered_map<std::int64_t, std::vector<std::size_t>> submap_spatial_hash_;
+  std::vector<Keyframe> keyframes_;
+  PoseGraph2D graph_;
+
+  std::shared_ptr<Matcher> loop_fine_matcher_;
+  std::shared_ptr<Matcher> loop_matcher_;
+};
+
+}  // namespace sloc

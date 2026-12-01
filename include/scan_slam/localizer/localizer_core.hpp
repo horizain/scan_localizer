@@ -1,0 +1,262 @@
+// Copyright 2026 ruijianding
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#pragma once
+// ============================================================================
+// LocalizerCore —— 定位核心状态机（ROS 无关，可独立单测）
+//
+//   UNINIT ──initial_pose──► TRACKING ──连续拒绝──► DEGRADED ──连续拒绝──► LOST
+//                              ▲  │                    │                     │
+//                              └──┼────────────────────┘ 匹配恢复            │
+//                                 └─► GLOBAL ◄─────────┴─── request_global() ┘
+//                                      (全局搜索 / 多假设验证恢复)
+//
+// 4 状态各向异性 EKF：[x, y, theta, b_g]^T（在线估计陀螺零偏 b_g），
+// 完整 SE(2) 雅可比预测 + Joseph 形式协方差更新 + 4 道门控 +
+// 多假设队列 + 滑动窗口主动绑架检测。
+// ============================================================================
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <vector>
+
+#include "scan_slam/common/se2.hpp"
+#include "scan_slam/matching/matchers.hpp"
+
+namespace sloc
+{
+
+using Cov4 = Eigen::Matrix4d;
+
+enum class LocState { UNINIT, TRACKING, DEGRADED, LOST, GLOBAL };
+
+struct CoreConfig
+{
+  // 正交门限（几何 / 硬物理矛盾 / 协方差 / 马氏距离各自独立判门）
+  double min_inlier_ratio{0.60};
+  double min_score{0.35};
+  double min_wall_visibility{0.50};  // 硬物理一致性门限（仅拦截穿墙/穿墙入未知矛盾）
+  double mahal_gate{9.0};            // χ²(3) 3σ ≈ 9.35
+  double max_cov_eig{1.0};           // 匹配协方差最小特征值上限 (m²)
+  // 预测协方差（odom 滑移 + 速度耦合时序抖动物理模型）
+  double odom_trans_var_per_m{4e-4};     // (0.02m/m)²
+  double odom_trans_var_per_rad{2e-3};   // 原地旋转引起的横向平移过程噪声 (m²/rad)
+  double odom_rot_var_per_rad{1e-3};
+  double odom_rot_var_per_m{2e-3};
+  double sync_jitter_ratio{0.15};        // 传感器-里程计时钟相对抖动比例 σ_t / Δt
+  // 预测协方差下限 + 高置信度 kMahal 软门控 + 里程计跳变防护
+  double min_pred_trans_var{2.25e-4};    // 预测平移方差下限 (0.015 m)²，防静止坍缩
+  double min_pred_rot_var{2.25e-4};      // 预测航向方差下限 (0.015 rad)²
+  double max_pred_trans_var{4.0};        // 连续拒帧外推平移方差上界 (m²)，<=0 关闭
+  double max_pred_rot_var{1.0};          // 连续拒帧外推航向方差上界 (rad²)，<=0 关闭
+  double mahal_soft_min_score{0.85};     // 仅触发 kMahal 时允许软化门控的最低几何得分
+  double mahal_soft_min_inlier{0.80};    // 仅触发 kMahal 时允许软化门控的最低内点率
+  double mahal_soft_max_cond{25.0};      // 仅非退化匹配（λ_max/λ_min <= 上限）才允许软化
+  double odom_jump_max_trans{0.30};      // 单帧里程计位移突变阈值 (m)，<=0 关闭
+  double odom_jump_max_rot{0.45};        // 单帧里程计转角突变阈值 (rad)，<=0 关闭
+  // IMU 融合（可选）：陀螺积分 Δyaw 替换轮式 Δθ（平移仍取轮式）
+  bool use_imu_yaw{false};
+  double imu_rot_var_per_rad{2e-5};      // MEMS 陀螺短时精度高两个数量级
+  // 4D EKF 陀螺零偏估计（状态 [x, y, theta, b_g]^T）
+  double gyro_bias_init_var{1e-2};       // 初始零偏方差 (rad/s)²
+  double gyro_bias_rw_var_per_s{1e-6};   // 零偏随机游走过程噪声 (rad²/s³)
+  double max_gyro_bias{0.5};             // 零偏物理限幅 (rad/s)
+  // 无里程计模式（无 /odom 时以恒定平移 + 可选 IMU 航向预测）
+  bool allow_odomless{true};
+  double odomless_trans_var{0.04};       // 无 odom 每帧平移过程噪声 (m²)
+  double odomless_rot_var{0.01};         // 无 odom 且无 IMU 每帧航向过程噪声 (rad²)
+  // 状态机
+  int degraded_after{5};           // 连续拒绝 N 帧进 DEGRADED
+  int lost_after{60};              // 累计连续拒绝达到 N 帧进 LOST（应 >= degraded_after）
+  int recover_confirm_frames{1};   // DEGRADED 恢复至 TRACKING 需连续通过帧数（量产建议 2~3）
+  int global_timeout_scans{0};     // GLOBAL 无活跃竞争假设且持续未恢复升级 LOST 帧数（<=0 关闭）
+  // 修正平滑 / 可选步长限幅
+  double slew_alpha{0.7};          // 保留兼容字段（已由各向异性 EKF 取代）
+  double max_update_trans{0.0};    // 可选单帧最大平移修正 (m)，<=0 不限幅
+  double max_update_rot{0.0};      // 可选单帧最大航向修正 (rad)，<=0 不限幅
+  // 运动门控序贯贝叶斯多假设队列（兼容保留历史确认帧参数以适配外部显式覆写）
+  double hyp_promote_posterior{0.95};    // 贝叶斯后验晋升置信度门槛 (1 - α)
+  int hyp_confirm_frames{2};             // 候选假设最小确认帧数下限
+  int hyp_ambiguous_confirm_frames{6};   // 无真实几何扫描时的兼容歧义确认帧数
+  double hyp_ambiguity_margin{0.08};     // 初始播种多峰平手判定裕度
+  double hyp_min_score{0.70};            // 候选假设得分门槛
+  double hyp_min_inlier{0.65};           // 候选假设内点率门槛
+  std::size_t max_hypotheses{8};         // 候选假设数量上限
+  // 主动绑架检测（滑动窗口低分 / 匹配失效监测）
+  int anomaly_window{10};          // 滑动窗口长度（<=0 关闭）
+  int anomaly_bad_threshold{8};    // 窗口内异常帧数达到阈值即主动触发 GLOBAL
+  double anomaly_low_score{0.25};  // 极低分异常阈值
+  // 自动全局重定位远距离跳变安全保护（防对称走廊误跳）
+  double global_jump_min_dist{1.0};       // 远距离跳变判定阈值 (m)
+  double global_jump_score_margin{0.10};  // 远距离候选需显著优于当前局部匹配的得分裕度
+  // 射线物理可见性一致性校验与自动地图先验/自适应搜窗
+  bool use_visibility_check{true};
+  bool use_map_prior{true};        // 启用 MapField 离线结构张量退化先验与孪生主动播种
+  bool adaptive_window{true};      // 按先验协方差 sqrt(P_pred) 动态缩放局部粗搜窗
+  // 匹配器选项（跟踪窗口基准）
+  MatchOptions match_opt{};
+};
+
+namespace GateFlag
+{
+constexpr std::uint32_t kNone = 0u;
+constexpr std::uint32_t kInvalid = 1u << 0;   // 匹配失效或非有限值
+constexpr std::uint32_t kInlier = 1u << 1;    // 几何内点率不足
+constexpr std::uint32_t kScore = 1u << 2;     // 几何拟合似然不足
+constexpr std::uint32_t kWallPhys = 1u << 3;  // 穿墙/穿墙入未知硬物理矛盾
+constexpr std::uint32_t kCov = 1u << 4;       // 匹配协方差病态/过大
+constexpr std::uint32_t kMahal = 1u << 5;     // 马氏距离超门限
+}  // namespace GateFlag
+
+// 结构化诊断快照：每次决策保留各正交物理因子原始值与门控位掩码，消除黑盒排查
+struct FrameDiagnostics
+{
+  std::uint32_t reject_flags{GateFlag::kNone};
+  double raw_score{0.0};
+  double raw_inlier{0.0};
+  double wall_visibility{1.0};
+  double frontier_visibility{1.0};
+  double short_ratio{0.0};
+  double frontier_ratio{0.0};
+  double mahal_dist{0.0};
+};
+
+struct CoreOutput
+{
+  Pose2 pose;                  // map 系 base 位姿
+  Cov3 covariance{Cov3::Identity()};
+  LocState state{LocState::UNINIT};
+  bool accepted{false};        // 本帧匹配是否被采纳
+  double score{0.0}, inlier_ratio{0.0};
+  int reject_streak{0};
+  FrameDiagnostics diag{};     // 正交因子与门控诊断明细
+};
+
+class LocalizerCore {
+public:
+  explicit LocalizerCore(CoreConfig cfg = {});
+
+  void set_map(std::shared_ptr<const MapField> field);
+  void set_matcher(std::shared_ptr<const Matcher> m);
+  void set_initial_pose(const Pose2 & p);
+  void set_initial_pose(const Pose2 & p, const Cov3 & cov);
+  void set_options(const CoreConfig & cfg);     // 热更新（fine mode 等）
+
+  // 请求进入全局重定位：
+  // - 无 map/matcher 或已处于 GLOBAL 时返回 false
+  // - manual=true 允许跨区重定位；manual=false 为自动异常恢复（启用连续性保护）
+  bool request_global(bool manual = true);
+
+  // 全局搜索回调（UNINIT / LOST / GLOBAL 时由外层驱动或启用内置多峰 B&B 搜索）
+  using GlobalFn =
+    std::function<bool(const Scan &, Pose2 & out, double & score)>;
+  using GlobalMultiFn =
+    std::function<GlobalResult(const Scan &)>;
+  void set_global_fn(GlobalFn fn);
+  void set_global_multi_fn(GlobalMultiFn fn);
+  // ang_step <= 0.0 表示按扫描量程 p90 与 σ 自动推导物理角步长
+  void enable_builtin_global(
+    bool enable = true, int beams_subsample = 3,
+    double ang_step = 0.0, int n_hypotheses = 8,
+    double max_time_ms = 0.0);
+
+  // 多假设候选队列（随 odom/IMU 传播，DEGRADED/LOST/GLOBAL 下多帧验证晋升）
+  void add_hypotheses(const std::vector<Pose2> & hyps);
+  void clear_hypotheses();
+  std::size_t hypothesis_count() const {return hypotheses_.size();}
+  std::vector<Pose2> hypothesis_poses() const;
+
+  // odom：odom 系 base 位姿（消息时刻）
+  void on_odom(const Pose2 & odom_pose);
+  void on_odom_unavailable();
+
+  // IMU：陀螺积分 yaw（任意固定系；首帧双锚定杜绝跳变）
+  void on_imu_yaw(double integrated_yaw);
+  void on_imu_yaw(double integrated_yaw, double dt);
+  // IMU：原始角速度 wz (rad/s) 与步长 dt (s)
+  void on_imu_gyro(double wz, double dt);
+
+  // 每帧扫描处理；scan 为传感器系（= base 系，安装偏移由外层处理）
+  CoreOutput on_scan(const Scan & scan);
+
+  LocState state() const {return state_;}
+  bool is_manual_global() const {return manual_global_;}
+  Pose2 pose() const {return last_pose_;}
+  Cov3 last_cov() const {return P4_.topLeftCorner<3, 3>();}
+  double gyro_bias() const {return gyro_bias_;}
+  double gyro_bias_var() const {return P4_(3, 3);}
+  // map→odom TF（供 ROS 层发布；基于上一帧扫描时刻锚定的 odom，不受帧间 odom 抖动影响）
+  Pose2 map_to_odom() const;
+
+private:
+  struct Hypothesis
+  {
+    Pose2 pose;
+    double log_weight{0.0};
+    int confirm_count{0};
+    double last_score{0.0};
+    double ema_score{0.0};
+    int eval_count{0};
+    Pose2 seed_pose{};
+    bool seeded_ambiguous{false};
+    bool from_timed_out_weak{false};
+  };
+
+  void compute_motion_delta(Pose2 & delta, bool & imu_used, double & dt_imu);
+  bool handle_recovery_scan(const Scan & active_scan, CoreOutput & out);
+  bool try_promote_hypotheses(
+    const Scan & scan, const Pose2 & motion_delta, CoreOutput & out);
+  void propagate_hypotheses(const Pose2 & delta);
+  void record_anomaly(bool is_bad);
+  int anomaly_count() const;
+
+  CoreConfig cfg_;
+  std::shared_ptr<const MapField> field_;
+  std::shared_ptr<const Matcher> matcher_;
+  GlobalFn global_fn_;
+  GlobalMultiFn global_multi_fn_;
+  bool builtin_global_enabled_{false};
+  int builtin_beams_sub_{3};
+  double builtin_ang_step_{0.0};
+  int builtin_n_hyps_{8};
+  double builtin_max_time_ms_{0.0};
+
+  LocState state_{LocState::UNINIT};
+  Pose2 last_pose_{};          // map 系
+  Cov4 P4_{Cov4::Identity()};  // 4×4 协方差 [x, y, theta, b_g]
+  double gyro_bias_{0.0};      // 在线估计陀螺零偏 (rad/s)
+  Pose2 last_odom_{};          // 最新 odom 位姿
+  Pose2 odom_at_last_scan_{};  // 上一帧扫描时刻锚定的 odom 位姿
+  bool has_odom_{false};
+  // IMU 状态
+  double imu_yaw_{0.0};
+  double imu_yaw_at_last_scan_{0.0};
+  double imu_dt_accum_{0.0};
+  bool has_imu_{false};
+  bool imu_consumed_{true};    // true=上一帧已消费，新帧需重新积累
+  int reject_streak_{0};
+  int stable_tracking_streak_{0};
+  int global_fail_streak_{0};
+  bool first_fix_{false};
+  bool manual_global_{false};
+  bool has_mahal_soft_cand_{false};
+  Pose2 mahal_soft_cand_pose_{};
+
+  std::vector<Hypothesis> hypotheses_;
+  std::deque<bool> anomaly_window_;
+};
+
+}  // namespace sloc

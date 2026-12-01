@@ -18,7 +18,7 @@
 #include <thread>
 
 #include "gtest/gtest.h"
-#include "scan_slam/thread_utils.hpp"
+#include "scan_slam/common/thread_utils.hpp"
 
 using namespace sloc;  // NOLINT
 

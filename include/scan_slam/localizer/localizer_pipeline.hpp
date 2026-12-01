@@ -1,0 +1,218 @@
+// Copyright 2026 ruijianding
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#pragma once
+// ============================================================================
+// LocalizerPipeline —— 零 ROS 依赖的线程安全端到端定位编排外观类
+//
+// 同时作为 LocalizerNode (ROS 2) 与无 ROS 宿主（如 SDP 桥接或嵌入式进程）的
+// 统一核心编排引擎：双锁并发安全、运动去畸变、Odom/IMU 同步、语义区域策略、
+// 精修模式、外部假设验证、异步全局重定位、黑匣子录制与断电锚点持久化。
+// ============================================================================
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "scan_slam/common/map_field.hpp"
+#include "scan_slam/common/map_io.hpp"
+#include "scan_slam/common/odom_sync_buffer.hpp"
+#include "scan_slam/common/scan_filter.hpp"
+#include "scan_slam/common/se2.hpp"
+#include "scan_slam/localizer/async_global_worker.hpp"
+#include "scan_slam/localizer/blackbox_recorder.hpp"
+#include "scan_slam/localizer/localizer_core.hpp"
+#include "scan_slam/localizer/online_calib_monitor.hpp"
+#include "scan_slam/localizer/pose_persistence.hpp"
+#include "scan_slam/localizer/semantic_zone.hpp"
+#include "scan_slam/matching/matchers.hpp"
+
+namespace sloc
+{
+
+struct PipelineConfig
+{
+  CoreConfig core{};
+  ScanFilterConfig filter{};
+  std::string matcher_name{"composed"};
+  double likelihood_sigma{0.20};
+  double ndt_voxel{0.5};
+  int map_max_pool_levels{8};
+  std::size_t map_max_memory_mb{0};
+  bool map_release_before_load{false};
+  bool use_global_search{true};
+  bool global_async{true};
+  GlobalWorkerConfig global_worker{};
+  double global_retry_cooldown_s{1.5};
+  double global_retry_move_m{0.15};
+  double odom_timeout_s{1.0};
+  BlackboxConfig blackbox{};
+  std::string pose_persist_path{};
+  double pose_persist_interval_s{15.0};
+  std::string semantic_zones_path{};
+  bool semantic_zones_strict_hash{false};
+  OnlineCalibConfig online_calib{};
+};
+
+struct PipelineDiagnostics
+{
+  LocState state{LocState::UNINIT};
+  Pose2 map_to_odom{};
+  bool fine_on{false};
+  double gyro_bias{0.0};
+  bool worker_busy{false};
+  std::uint64_t worker_completed{0};
+  std::uint64_t worker_dropped{0};
+  std::size_t blackbox_dumps{0};
+  std::string map_hash;
+  std::string active_zones;
+  bool last_map_load_ok{true};
+  std::string last_map_load_error;
+  std::vector<Pose2> hypotheses;
+  OnlineCalibStatus calib{};
+  double match_cpu_ms{0.0};
+  double global_cpu_ms{0.0};
+  double mapbuild_cpu_ms{0.0};
+};
+
+class LocalizerPipeline {
+public:
+  explicit LocalizerPipeline(PipelineConfig cfg = {});
+  ~LocalizerPipeline();
+
+  LocalizerPipeline(const LocalizerPipeline &) = delete;
+  LocalizerPipeline & operator=(const LocalizerPipeline &) = delete;
+
+  static CoreConfig build_fine_config(const CoreConfig & base);
+
+  bool load_map(
+    const OccupancyGrid & grid, bool keep_pose = true,
+    const std::string & zones_json_path = "");
+  bool load_map(
+    std::shared_ptr<OccupancyGrid> grid, bool keep_pose = true,
+    const std::string & zones_json_path = "",
+    const std::string & map_yaml_hint = "");
+  bool load_map_yaml(
+    const std::string & yaml_path, bool keep_pose = true,
+    const std::string & zones_json_path = "");
+
+  void set_initial_pose(const Pose2 & pose, const Cov3 & cov = Cov3::Zero());
+  void add_hypotheses(const std::vector<Pose2> & poses);
+  bool request_global(bool manual = true, double trigger_stamp_s = 0.0);
+  void set_fine_mode(bool on);
+  bool set_matcher(const std::string & name);
+  void update_runtime_config(
+    const CoreConfig & core_cfg,
+    const ScanFilterConfig & filter_cfg,
+    bool use_global_search,
+    double global_retry_cooldown_s,
+    double global_retry_move_m,
+    double odom_timeout_s,
+    double pose_persist_interval_s,
+    bool semantic_zones_strict_hash);
+  void update_global_worker(const GlobalWorkerConfig & wcfg);
+  void set_online_calib_config(const OnlineCalibConfig & cfg);
+  void reset_online_calib();
+
+  void push_odom(
+    double stamp_s, const Pose2 & odom_pose,
+    double vx = 0.0, double vy = 0.0, double wz = 0.0);
+  bool push_imu_gyro(
+    double stamp_s, double wz, double max_dt_s = 0.5,
+    double * rejected_dt_out = nullptr);
+
+  bool lookup_odom(
+    double stamp_s, Pose2 & out, double timeout_s,
+    bool & stale, double & stale_age_s) const;
+  void estimate_twist(
+    double stamp_s, double max_imu_dt_s,
+    double & vx, double & vy, double & wz) const;
+
+  CoreOutput process_scan(
+    double stamp_s, const Scan & scan,
+    const std::vector<double> & rel_times_s = {});
+  CoreOutput process_scan_with_odom(
+    double stamp_s, const Scan & scan,
+    bool have_odom, const Pose2 & odom_at_scan,
+    bool prefiltered_base_scan = false,
+    double * scan_ms_out = nullptr);
+  bool nomotion_update(
+    double stamp_s, CoreOutput & out, double * scan_ms_out = nullptr);
+
+  bool has_map() const;
+  bool fine_mode() const;
+  LocState state() const;
+  Pose2 pose() const;
+  Pose2 map_to_odom() const;
+  std::string map_hash() const;
+  std::string active_zones() const;
+  PipelineDiagnostics diagnostics_snapshot(
+    const CoreOutput * out = nullptr) const;
+
+private:
+  GlobalResult run_global_locked(const Scan & scan, double cur_stamp_s);
+  double effective_global_budget_ms_locked() const;
+  void sync_effective_config_locked();
+
+  PipelineConfig cfg_;
+  // 严格锁序：state_mtx_ -> sensor_mtx_
+  mutable std::mutex state_mtx_;
+  mutable std::mutex sensor_mtx_;
+
+  OdomSyncBuffer odom_sync_{200};
+  double imu_yaw_{0.0};
+  double last_imu_wz_{0.0};
+  double last_imu_stamp_s_{0.0};
+  double pending_imu_dt_{0.0};
+  bool has_pending_imu_{false};
+  bool imu_started_{false};
+
+  std::shared_ptr<OccupancyGrid> grid_;
+  std::shared_ptr<MapField> field_;
+  std::shared_ptr<Matcher> matcher_;
+  std::unique_ptr<LocalizerCore> core_;
+  std::unique_ptr<AsyncGlobalWorker> global_worker_;
+  std::shared_ptr<BlackboxRecorder> blackbox_;
+  std::shared_ptr<SemanticZoneMap> zone_map_;
+  GlobalRetryGate retry_gate_{};
+  OnlineCalibMonitor calib_monitor_{};
+
+  bool fine_on_{false};
+  bool last_map_load_ok_{true};
+  std::string last_map_load_error_;
+  int stable_tracking_count_{0};
+  std::vector<Pose2> pending_hypotheses_;
+  std::vector<Pose2> global_alternates_;
+  Scan last_scan_{};
+  bool has_last_scan_{false};
+
+  ZoneMask active_zone_mask_{};
+  std::string active_zones_str_;
+  ScanFilterConfig effective_filter_cfg_{};
+  LocState last_zone_eval_state_{LocState::UNINIT};
+  bool last_zone_manual_global_{false};
+  double last_pose_persist_s_{-1e18};
+  double active_scan_stamp_s_{0.0};
+  int global_timeout_streak_{0};
+  bool global_capture_active_{false};
+  double last_global_checkpoint_s_{0.0};
+  double last_global_fail_log_s_{-1e18};
+  double last_match_cpu_ms_{0.0};
+  double last_sync_global_cpu_ms_{0.0};
+  double last_mapbuild_cpu_ms_{0.0};
+};
+
+}  // namespace sloc

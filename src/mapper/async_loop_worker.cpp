@@ -1,0 +1,488 @@
+// Copyright 2026 ruijianding
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "scan_slam/mapper/async_loop_worker.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <utility>
+
+#include "scan_slam/common/thread_utils.hpp"
+
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <sys/resource.h>
+#endif
+
+namespace sloc
+{
+
+AsyncLoopWorker::AsyncLoopWorker(LoopWorkerConfig cfg)
+: cfg_(std::move(cfg))
+{
+  worker_ = std::thread(&AsyncLoopWorker::worker_loop, this);
+}
+
+AsyncLoopWorker::~AsyncLoopWorker()
+{
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    stop_ = true;
+    has_pending_ = false;
+    pending_builds_.clear();
+  }
+  job_cv_.notify_all();
+  idle_cv_.notify_all();
+  if (worker_.joinable()) {
+    worker_.join();
+  }
+}
+
+void AsyncLoopWorker::apply_thread_isolation()
+{
+  if (!cfg_.thread_name.empty()) {
+    (void)set_current_thread_name(cfg_.thread_name);
+  }
+#if defined(__linux__)
+  if (!cfg_.cpu_affinity.empty()) {
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    for (int cpu : cfg_.cpu_affinity) {
+      if (cpu >= 0 && cpu < CPU_SETSIZE) {
+        CPU_SET(cpu, &cpuset);
+      }
+    }
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+  }
+  if (cfg_.nice_value != 0) {
+    (void)setpriority(PRIO_PROCESS, 0, cfg_.nice_value);
+  }
+#endif
+}
+
+Eigen::Matrix3d AsyncLoopWorker::covarianceToInfo(const Cov3 & cov, double scale)
+{
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(0.5 * (cov + cov.transpose()));
+  if (eig.info() != Eigen::Success) {
+    return Eigen::Matrix3d::Identity() * 50.0 * scale;
+  }
+  Eigen::Vector3d inv_vals;
+  for (int k = 0; k < 3; ++k) {
+    const double v = std::clamp(eig.eigenvalues()(k), 1e-4, 25.0);
+    inv_vals(k) = scale / v;
+  }
+  return eig.eigenvectors() * inv_vals.asDiagonal() * eig.eigenvectors().transpose();
+}
+
+namespace
+{
+
+// 基于多束跨距弦法向结构张量计算扫描自身 2D 几何可观性比值 λ_min / λ_max（抗 1cm 测距噪声）
+double scanObservabilityRatio(const Scan & scan)
+{
+  if (scan.points.size() < 16u) {
+    return 0.0;
+  }
+  const std::size_t stride = std::max<std::size_t>(1u, scan.points.size() / 90u);
+  Eigen::Matrix2d M = Eigen::Matrix2d::Zero();
+  int used = 0;
+  for (std::size_t i = 0; i + stride < scan.points.size(); ++i) {
+    const Vec2 d = scan.points[i + stride] - scan.points[i];
+    const double len = d.norm();
+    if (len < 0.08 || len > 1.20) {
+      continue;
+    }
+    const Vec2 n(-d.y() / len, d.x() / len);
+    M.noalias() += n * n.transpose();
+    ++used;
+  }
+  if (used < 12) {
+    return 0.0;
+  }
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig(M);
+  if (eig.info() != Eigen::Success) {
+    return 0.0;
+  }
+  const double lmin = std::max(0.0, eig.eigenvalues()(0));
+  const double lmax = std::max(1e-6, eig.eigenvalues()(1));
+  return lmin / lmax;
+}
+
+}  // namespace
+
+bool AsyncLoopWorker::isWellConditionedCov(const Cov3 & cov, double max_eig)
+{
+  const Eigen::Matrix2d cov_block = cov.topLeftCorner(2, 2);
+  const Eigen::Matrix2d cov_xy = 0.5 * (cov_block + cov_block.transpose());
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_cov(cov_xy);
+  if (eig_cov.info() != Eigen::Success) {
+    return false;
+  }
+  const double cov_min = std::max(1e-5, eig_cov.eigenvalues()(0));
+  const double cov_max = eig_cov.eigenvalues()(1);
+      return cov_max <= max_eig && cov_max <= 10.0 * cov_min;
+}
+
+LoopWorkerResult AsyncLoopWorker::evaluateJob(
+  const LoopJob & job,
+  const Matcher & local_matcher,
+  const Matcher & fine_matcher)
+{
+  const auto t0 = std::chrono::steady_clock::now();
+  const ThreadCpuTimer cpu_timer;
+  LoopWorkerResult res;
+  res.request_id = job.request_id;
+  res.epoch = job.epoch;
+  res.kf_id = job.kf_id;
+
+  auto accept_match = [&](
+    const LoopCandidateSnapshot & cand,
+    const MatchResult & mr,
+    double min_score,
+    double min_inlier,
+    double min_vis,
+    bool is_global) -> bool
+    {
+      if (!mr.valid || mr.score < min_score || mr.inlier_ratio < min_inlier) {
+        return false;
+      }
+      if (!isWellConditionedCov(mr.covariance, job.max_cov_eig)) {
+        return false;
+      }
+      const BeamPhysicsStats bp = evaluate_beam_physics(
+        *cand.field, mr.pose, job.scan, job.match_opt.inlier_gate, true);
+      if (bp.wall_visibility < min_vis) {
+        return false;
+      }
+
+      PoseEdge2D edge;
+      edge.from_id = cand.anchor_kf_id;
+      edge.to_id = job.kf_id;
+      edge.measurement = cand.anchor_pose_at_creation.inverse() * mr.pose;
+      edge.information = covarianceToInfo(mr.covariance, job.info_scale);
+      edge.is_loop_closure = true;
+
+      res.found = true;
+      res.used_global_fallback = is_global;
+      res.edge = edge;
+      res.score = mr.score;
+      res.visibility = bp.wall_visibility;
+      return true;
+    };
+
+  // Pass 0: 后台异步构建冻结子图 MapField（严格只读消费 SubmapGrid，零数据竞争）
+  for (const auto & pb : job.pending_submap_builds) {
+    if (!pb.grid || pb.grid->empty()) {
+      continue;
+    }
+    auto occ = std::make_shared<OccupancyGrid>(
+      (pb.target_res > 0.0) ?
+          pb.grid->toOccupancyGridForLoop(pb.target_res) :
+          pb.grid->toOccupancyGrid());
+    auto field = std::make_shared<MapField>();
+    if (field->build(occ, pb.sigma_m)) {
+      res.built_fields.emplace_back(pb.submap_id, std::move(field));
+    }
+  }
+
+  // 物理退化拦截：仅含平行侧墙的 1D 退化扫描不得建立全秩 2D 闭环边（避免子图截断边界假刚度）
+  const double scan_obs_ratio = scanObservabilityRatio(job.scan);
+  const bool local_obs_ok = (scan_obs_ratio >= 0.08);
+  const bool global_obs_ok = (scan_obs_ratio >= 0.18);
+
+  // Pass 1: 局部宽窗多候选择优（在预算内跨候选比较综合质量，避免首个弱候选早停）
+  if (local_obs_ok) {
+    const int max_eval = std::max(1, job.max_local_candidates_eval);
+    int evaluated = 0;
+    double best_quality = -1.0;
+    LoopWorkerResult best_local;
+    for (const auto & cand : job.candidates) {
+      if (!cand.local_window_eligible || !cand.field || !cand.field->valid()) {
+        continue;
+      }
+      if (evaluated >= max_eval) {
+        break;
+      }
+      ++evaluated;
+      const MatchResult mr = local_matcher.match(
+        *cand.field, cand.prior_in_sm, job.scan, job.match_opt);
+      LoopWorkerResult saved = res;
+      res.found = false;
+      if (accept_match(
+          cand, mr, job.min_score, job.min_inlier_ratio, job.min_visibility, false))
+      {
+        const double q = res.score + 0.25 * res.visibility;
+        if (q > best_quality) {
+          best_quality = q;
+          best_local = res;
+        }
+      }
+      res = std::move(saved);
+    }
+    if (best_local.found) {
+      res = std::move(best_local);
+    }
+  }
+
+  // Pass 2: 大漂移无先验 B&B 全局重定位兜底（按与当前先验由近及远排序，在预算内触发）
+  if (global_obs_ok && !res.found && job.allow_global_fallback && job.global_max_candidates > 0) {
+    std::vector<std::size_t> order(job.candidates.size());
+    for (std::size_t i = 0; i < order.size(); ++i) {
+      order[i] = i;
+    }
+    std::sort(
+      order.begin(), order.end(),
+      [&](std::size_t a, std::size_t b) {
+        return job.candidates[a].dist_to_prior < job.candidates[b].dist_to_prior;
+      });
+    int tried = 0;
+    const int beams_sub = std::max(1, job.global_beams_subsample);
+    for (std::size_t idx : order) {
+      const auto & cand = job.candidates[idx];
+      if (tried >= job.global_max_candidates) {
+        break;
+      }
+      if (!cand.field || !cand.field->valid()) {
+        continue;
+      }
+      ++tried;
+      const double ang_step = compute_adaptive_ang_step(*cand.field, job.scan);
+      const GlobalResult gr = global_correlative(
+        *cand.field, job.scan, beams_sub, ang_step, 4, job.global_max_time_ms);
+      if (!gr.valid) {
+        continue;
+      }
+
+      // 精修 B&B 主峰与全部次优峰，检查对称歧义峰间距（拦截走廊/对称货架 180° 假闭环）
+      std::vector<Pose2> seeds;
+      seeds.reserve(1 + gr.alternates.size());
+      seeds.push_back(gr.pose);
+      for (const auto & alt : gr.alternates) {
+        seeds.push_back(alt);
+      }
+
+      MatchResult best_mr;
+      double best_score = -1.0;
+      double runner_up_score = -1.0;
+      for (const auto & seed : seeds) {
+        const MatchResult mr = fine_matcher.match(*cand.field, seed, job.scan, job.match_opt);
+        if (!mr.valid) {
+          continue;
+        }
+        if (mr.score > best_score) {
+          // 仅把空间上明显分离 (>0.5m 或 >20°) 的次优峰计为对称竞争峰
+          if (best_score > 0.0) {
+            const double dp = std::hypot(mr.pose.x - best_mr.pose.x, mr.pose.y - best_mr.pose.y);
+            const double da = std::abs(wrap_angle(mr.pose.theta - best_mr.pose.theta));
+            if (dp > 0.5 || da > 0.35) {
+              runner_up_score = std::max(runner_up_score, best_score);
+            }
+          }
+          best_score = mr.score;
+          best_mr = mr;
+        } else {
+          const double dp = std::hypot(mr.pose.x - best_mr.pose.x, mr.pose.y - best_mr.pose.y);
+          const double da = std::abs(wrap_angle(mr.pose.theta - best_mr.pose.theta));
+          if (dp > 0.5 || da > 0.35) {
+            runner_up_score = std::max(runner_up_score, mr.score);
+          }
+        }
+      }
+
+      const bool unique_peak =
+        (runner_up_score < 0.0) ||
+        ((best_score - runner_up_score) >= job.global_min_peak_margin);
+      if (unique_peak && best_score > 0.0) {
+        (void)accept_match(
+          cand, best_mr,
+          job.global_min_score,
+          job.global_min_inlier_ratio,
+          job.global_min_visibility,
+          true);
+      }
+      if (res.found) {
+        break;
+      }
+    }
+  }
+
+  // 命中闭环且启用异步图优化时，直接在后台线程完成稀疏 LM 求解并回传优化位姿
+  if (res.found && job.run_async_opt && job.graph_snapshot.numNodes() >= 2u) {
+    PoseGraph2D g = job.graph_snapshot;
+    g.addEdge(res.edge);
+    (void)g.optimize(job.graph_opt);
+    const std::size_t n_nodes = g.numNodes();
+    res.optimized_poses.reserve(n_nodes);
+    for (std::size_t i = 0; i < n_nodes; ++i) {
+      res.optimized_poses.push_back(g.nodePose(static_cast<int>(i)));
+    }
+  }
+
+  const auto t1 = std::chrono::steady_clock::now();
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  res.cpu_ms = cpu_timer.elapsed_ms();
+  return res;
+}
+
+void AsyncLoopWorker::enqueue_submap_build(PendingSubmapBuild build_job)
+{
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    pending_builds_.push_back(std::move(build_job));
+    busy_.store(true, std::memory_order_release);
+  }
+  job_cv_.notify_one();
+}
+
+std::uint64_t AsyncLoopWorker::submit(LoopJob job)
+{
+  std::uint64_t id = 0;
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (has_pending_) {
+      dropped_.fetch_add(1, std::memory_order_relaxed);
+    }
+    id = next_id_++;
+    job.request_id = id;
+    job.epoch = epoch_;
+    pending_job_ = std::move(job);
+    has_pending_ = true;
+    busy_.store(true, std::memory_order_release);
+  }
+  job_cv_.notify_one();
+  return id;
+}
+
+std::vector<LoopWorkerResult> AsyncLoopWorker::drain_results()
+{
+  std::vector<LoopWorkerResult> out;
+  std::lock_guard<std::mutex> lk(mtx_);
+  while (!results_.empty()) {
+    if (results_.front().epoch == epoch_) {
+      out.push_back(std::move(results_.front()));
+    }
+    results_.pop_front();
+  }
+  return out;
+}
+
+bool AsyncLoopWorker::wait_idle(int timeout_ms)
+{
+  std::unique_lock<std::mutex> lk(mtx_);
+  return idle_cv_.wait_for(
+    lk,
+    std::chrono::milliseconds(std::max(1, timeout_ms)),
+    [&]() {return !has_pending_ && pending_builds_.empty() && !running_;});
+}
+
+void AsyncLoopWorker::invalidate()
+{
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    ++epoch_;
+    if (has_pending_) {
+      dropped_.fetch_add(1, std::memory_order_relaxed);
+      has_pending_ = false;
+    }
+    pending_builds_.clear();
+    results_.clear();
+    last_cpu_us_.store(0u, std::memory_order_release);
+  }
+  idle_cv_.notify_all();
+}
+
+void AsyncLoopWorker::worker_loop()
+{
+  apply_thread_isolation();
+
+  auto fine = std::make_shared<FieldGnMatcher>();
+  ComposedMatcher local_matcher(std::make_shared<CorrelativeMatcher>(), fine);
+
+  bool prefer_loop_next = false;
+  while (true) {
+    bool do_build = false;
+    PendingSubmapBuild build_item;
+    std::uint64_t build_epoch = 0;
+    LoopJob job;
+    {
+      std::unique_lock<std::mutex> lk(mtx_);
+      job_cv_.wait(lk, [&]() {return stop_ || !pending_builds_.empty() || has_pending_;});
+      if (stop_) {
+        break;
+      }
+      const bool take_loop = has_pending_ && (pending_builds_.empty() || prefer_loop_next);
+      if (!take_loop && !pending_builds_.empty()) {
+        build_item = std::move(pending_builds_.front());
+        pending_builds_.pop_front();
+        build_epoch = epoch_;
+        do_build = true;
+        prefer_loop_next = true;
+      } else {
+        job = std::move(pending_job_);
+        has_pending_ = false;
+        prefer_loop_next = false;
+      }
+      running_ = true;
+      busy_.store(true, std::memory_order_release);
+    }
+
+    LoopWorkerResult res;
+    if (do_build) {
+      res.epoch = build_epoch;
+      if (build_item.grid && !build_item.grid->empty()) {
+        auto occ = std::make_shared<OccupancyGrid>(build_item.grid->toOccupancyGrid());
+        auto field = std::make_shared<MapField>();
+        if (field->build(occ, build_item.sigma_m)) {
+          res.built_fields.emplace_back(build_item.submap_id, std::move(field));
+        }
+      }
+      completed_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      res = evaluateJob(job, local_matcher, *fine);
+      last_cpu_us_.store(
+        static_cast<std::uint64_t>(std::max(0.0, res.cpu_ms * 1e3)),
+        std::memory_order_release);
+
+      completed_.fetch_add(1, std::memory_order_relaxed);
+      if (res.found) {
+        found_.fetch_add(1, std::memory_order_relaxed);
+        if (res.used_global_fallback) {
+          global_found_.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }
+
+    bool notify_idle = false;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      if (res.epoch == epoch_ && (res.found || !res.built_fields.empty())) {
+        if (results_.size() >= cfg_.max_queued_results) {
+          results_.pop_front();
+        }
+        results_.push_back(std::move(res));
+      }
+      running_ = false;
+      if (!has_pending_ && pending_builds_.empty()) {
+        busy_.store(false, std::memory_order_release);
+        notify_idle = true;
+      }
+    }
+    if (notify_idle) {
+      idle_cv_.notify_all();
+    }
+  }
+}
+
+}  // namespace sloc
