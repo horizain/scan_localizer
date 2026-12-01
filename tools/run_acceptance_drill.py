@@ -45,14 +45,46 @@ DEFAULT_GATES = {
 
 ACCEPTANCE_PREFIX = 'ACCEPTANCE_JSON:'
 
+MAPPER_REQUIRED_UNITS = {
+    'm1_async_ate_mean_mm': 'mm',
+    'm1_async_ate_max_mm': 'mm',
+    'm1_async_ms_med': 'ms',
+    'm2_noloop_along_max_mm': 'mm',
+    'm2_loop_along_max_mm': 'mm',
+    'm2_loop_ate_mean_mm': 'mm',
+    'm3_dyn_ghost_pct': 'pct',
+    'm6_handoff_accept_pct': 'pct',
+    'm6_handoff_pos_mean_mm': 'mm',
+    'm7_5cm_ms_p99': 'ms',
+    'm7_5cm_mapbuild_ms': 'ms',
+}
 
-def parse_benchmark_metrics(output_text):
-    """Extract versioned JSON acceptance metrics from benchmark stdout."""
+MAPPER_REQUIRED_METRICS = tuple(MAPPER_REQUIRED_UNITS.keys())
+
+MAPPER_DEFAULT_GATES = {
+    'max_m1_async_ate_mean_mm': 150.0,
+    'max_m1_async_ate_max_mm': 350.0,
+    'max_m1_async_ms_med': 15.0,
+    'max_m2_loop_along_max_mm': 350.0,
+    'max_m2_loop_degrade_mm': 30.0,
+    'max_m2_loop_ate_mean_mm': 180.0,
+    'max_m3_dyn_ghost_pct': 15.0,
+    'min_m6_handoff_accept_pct': 95.0,
+    'max_m6_handoff_pos_mean_mm': 150.0,
+    'max_m7_5cm_ms_p99': 25.0,
+    'max_m7_5cm_mapbuild_ms': 600.0,
+}
+
+MAPPER_ACCEPTANCE_PREFIX = 'MAPPER_ACCEPTANCE_JSON:'
+
+
+def _parse_versioned_json_metrics(output_text, prefix, required_units):
+    """Extract versioned JSON metrics with strict schema, unit, and finite checks."""
     payload = None
     for line in output_text.splitlines():
         stripped = line.strip()
-        if stripped.startswith(ACCEPTANCE_PREFIX):
-            raw = stripped[len(ACCEPTANCE_PREFIX):].strip()
+        if stripped.startswith(prefix):
+            raw = stripped[len(prefix):].strip()
             try:
                 payload = json.loads(raw)
             except json.JSONDecodeError:
@@ -69,7 +101,7 @@ def parse_benchmark_metrics(output_text):
         return {}
 
     metrics = {}
-    for key, expected_unit in REQUIRED_UNITS.items():
+    for key, expected_unit in required_units.items():
         if units.get(key) != expected_unit:
             continue
         if key not in raw_metrics:
@@ -84,24 +116,40 @@ def parse_benchmark_metrics(output_text):
     return metrics
 
 
-def evaluate_gates(metrics, gates=None):
-    """Evaluate parsed metrics against production acceptance thresholds."""
-    cfg = dict(DEFAULT_GATES)
-    if gates:
-        cfg.update(gates)
-
-    failures = []
+def _validate_required_metrics(metrics, required_keys):
+    """Ensure metrics dict contains finite numeric values for every required key."""
     if not isinstance(metrics, dict):
-        return False, ['metrics payload is not a dict']
-
-    for key in REQUIRED_METRICS:
+        return ['metrics payload is not a dict']
+    failures = []
+    for key in required_keys:
         if key not in metrics:
             failures.append(f'missing required metric: {key}')
             continue
         val = metrics[key]
         if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
             failures.append(f'invalid non-finite metric: {key}={val}')
+    return failures
 
+
+def parse_benchmark_metrics(output_text):
+    """Extract versioned JSON acceptance metrics from localizer benchmark stdout."""
+    return _parse_versioned_json_metrics(output_text, ACCEPTANCE_PREFIX, REQUIRED_UNITS)
+
+
+def parse_mapper_metrics(output_text):
+    """Extract versioned JSON acceptance metrics from mapper benchmark stdout."""
+    return _parse_versioned_json_metrics(
+        output_text, MAPPER_ACCEPTANCE_PREFIX, MAPPER_REQUIRED_UNITS
+    )
+
+
+def evaluate_gates(metrics, gates=None):
+    """Evaluate parsed localizer metrics against production acceptance thresholds."""
+    cfg = dict(DEFAULT_GATES)
+    if gates:
+        cfg.update(gates)
+
+    failures = _validate_required_metrics(metrics, REQUIRED_METRICS)
     if failures:
         return False, failures
 
@@ -125,8 +173,48 @@ def evaluate_gates(metrics, gates=None):
     return (len(failures) == 0), failures
 
 
-def run_drill(binary_path, repeat=1, quick=True, output_json=''):
-    """Execute benchmark binary repeat times and generate acceptance report."""
+def evaluate_mapper_gates(metrics, gates=None):
+    """Evaluate parsed mapper metrics against production acceptance thresholds."""
+    cfg = dict(MAPPER_DEFAULT_GATES)
+    if gates:
+        cfg.update(gates)
+
+    failures = _validate_required_metrics(metrics, MAPPER_REQUIRED_METRICS)
+    if failures:
+        return False, failures
+
+    upper_checks = (
+        ('m1_async_ate_mean_mm', 'max_m1_async_ate_mean_mm'),
+        ('m1_async_ate_max_mm', 'max_m1_async_ate_max_mm'),
+        ('m1_async_ms_med', 'max_m1_async_ms_med'),
+        ('m2_loop_along_max_mm', 'max_m2_loop_along_max_mm'),
+        ('m2_loop_ate_mean_mm', 'max_m2_loop_ate_mean_mm'),
+        ('m3_dyn_ghost_pct', 'max_m3_dyn_ghost_pct'),
+        ('m6_handoff_pos_mean_mm', 'max_m6_handoff_pos_mean_mm'),
+        ('m7_5cm_ms_p99', 'max_m7_5cm_ms_p99'),
+        ('m7_5cm_mapbuild_ms', 'max_m7_5cm_mapbuild_ms'),
+    )
+    for key, gate_key in upper_checks:
+        if metrics[key] > cfg[gate_key]:
+            failures.append(f'{key}={metrics[key]:.2f} > {cfg[gate_key]:.2f}')
+
+    if metrics['m6_handoff_accept_pct'] < cfg['min_m6_handoff_accept_pct']:
+        failures.append(
+            f"m6_handoff_accept_pct={metrics['m6_handoff_accept_pct']:.1f} < "
+            f"{cfg['min_m6_handoff_accept_pct']:.1f}"
+        )
+
+    max_allowed_loop = metrics['m2_noloop_along_max_mm'] + cfg['max_m2_loop_degrade_mm']
+    if metrics['m2_loop_along_max_mm'] > max_allowed_loop:
+        failures.append(
+            f"m2_loop_along_max_mm={metrics['m2_loop_along_max_mm']:.2f} > "
+            f'm2_noloop_along_max_mm+tol={max_allowed_loop:.2f}'
+        )
+    return (len(failures) == 0), failures
+
+
+def _run_suite_drill(binary_path, parser_fn, eval_fn, repeat=1, quick=True, output_json=''):
+    """Execute a benchmark binary repeat times and evaluate structured acceptance gates."""
     cmd = [binary_path]
     if quick:
         cmd.append('--quick')
@@ -139,8 +227,8 @@ def run_drill(binary_path, repeat=1, quick=True, output_json=''):
             cmd, capture_output=True, text=True, check=False
         )
         elapsed_s = time.monotonic() - t0
-        metrics = parse_benchmark_metrics(proc.stdout)
-        ok_gates, failures = evaluate_gates(metrics)
+        metrics = parser_fn(proc.stdout)
+        ok_gates, failures = eval_fn(metrics)
         ok = (proc.returncode == 0) and ok_gates
         if not ok:
             all_passed = False
@@ -171,14 +259,42 @@ def run_drill(binary_path, repeat=1, quick=True, output_json=''):
     return report
 
 
+def run_drill(binary_path, repeat=1, quick=True, output_json=''):
+    """Execute localizer benchmark binary repeat times and generate acceptance report."""
+    return _run_suite_drill(
+        binary_path,
+        parse_benchmark_metrics,
+        evaluate_gates,
+        repeat=repeat,
+        quick=quick,
+        output_json=output_json,
+    )
+
+
+def run_mapper_drill(binary_path, repeat=1, quick=True, output_json=''):
+    """Execute mapper benchmark binary repeat times and generate acceptance report."""
+    return _run_suite_drill(
+        binary_path,
+        parse_mapper_metrics,
+        evaluate_mapper_gates,
+        repeat=repeat,
+        quick=quick,
+        output_json=output_json,
+    )
+
+
 def main(argv=None):
     """CLI entry point for production acceptance drill."""
     parser = argparse.ArgumentParser(
         description='Run scan_slam production acceptance and endurance drill.'
     )
     parser.add_argument(
-        '--binary', required=True,
+        '--binary', default='',
         help='Path to scan_slam_benchmark executable',
+    )
+    parser.add_argument(
+        '--mapper-binary', default='',
+        help='Path to scan_mapper_benchmark executable',
     )
     parser.add_argument(
         '--repeat', type=int, default=1,
@@ -193,15 +309,39 @@ def main(argv=None):
         help='Optional path to write JSON acceptance report',
     )
     args = parser.parse_args(argv)
-    report = run_drill(
-        args.binary,
-        repeat=args.repeat,
-        quick=(not args.full),
-        output_json=args.output_json,
-    )
-    status = 'PASS' if report['passed'] else 'FAIL'
-    print(f"[acceptance] {status} ({report['repeat']} run(s), arch={report['host']['machine']})")
-    return 0 if report['passed'] else 1
+    if not args.binary and not args.mapper_binary:
+        parser.error('at least one of --binary or --mapper-binary is required')
+
+    quick = not args.full
+    loc_report = None
+    map_report = None
+    if args.binary:
+        loc_report = run_drill(args.binary, repeat=args.repeat, quick=quick)
+    if args.mapper_binary:
+        map_report = run_mapper_drill(args.mapper_binary, repeat=args.repeat, quick=quick)
+
+    if loc_report and map_report:
+        overall_passed = loc_report['passed'] and map_report['passed']
+        combined = {
+            'host': loc_report['host'],
+            'quick': quick,
+            'repeat': args.repeat,
+            'passed': overall_passed,
+            'localizer': loc_report,
+            'mapper': map_report,
+        }
+    else:
+        combined = loc_report if loc_report is not None else map_report
+        overall_passed = combined['passed']
+
+    if args.output_json:
+        with open(args.output_json, 'w', encoding='utf-8') as f:
+            json.dump(combined, f, indent=2)
+
+    status = 'PASS' if overall_passed else 'FAIL'
+    arch = combined['host']['machine']
+    print(f'[acceptance] {status} ({args.repeat} run(s), arch={arch})')
+    return 0 if overall_passed else 1
 
 
 if __name__ == '__main__':

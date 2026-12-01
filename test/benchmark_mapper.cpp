@@ -29,6 +29,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -105,6 +106,21 @@ struct MappingMetrics
   Stat frame_ms{};
   double total_ms{0.0};
   double gyro_bias{0.0};
+};
+
+struct MapperAcceptanceMetrics
+{
+  double m1_async_ate_mean_mm{std::numeric_limits<double>::quiet_NaN()};
+  double m1_async_ate_max_mm{std::numeric_limits<double>::quiet_NaN()};
+  double m1_async_ms_med{std::numeric_limits<double>::quiet_NaN()};
+  double m2_noloop_along_max_mm{std::numeric_limits<double>::quiet_NaN()};
+  double m2_loop_along_max_mm{std::numeric_limits<double>::quiet_NaN()};
+  double m2_loop_ate_mean_mm{std::numeric_limits<double>::quiet_NaN()};
+  double m3_dyn_ghost_pct{std::numeric_limits<double>::quiet_NaN()};
+  double m6_handoff_accept_pct{std::numeric_limits<double>::quiet_NaN()};
+  double m6_handoff_pos_mean_mm{std::numeric_limits<double>::quiet_NaN()};
+  double m7_5cm_ms_p99{std::numeric_limits<double>::quiet_NaN()};
+  double m7_5cm_mapbuild_ms{std::numeric_limits<double>::quiet_NaN()};
 };
 
 std::vector<Pose2> make_corridor_roundtrip_traj(double step_m = 0.30)
@@ -315,6 +331,8 @@ int main(int argc, char ** argv)
   std::cout << "scan_mapper " << sloc::version_string()
             << " benchmark" << (quick ? " (quick)" : "") << "\n";
 
+  MapperAcceptanceMetrics acceptance;
+
   const auto wh_map = sim::make_warehouse(0.05);
   const auto wh_traj = sim::make_warehouse_trajectory(
     /*laps=*/2, /*step_m=*/quick ? 0.35 : 0.25);
@@ -398,9 +416,12 @@ int main(int argc, char ** argv)
       async_pcfg.core = base_cfg;
       async_pcfg.core.enable_loop_closure = true;
       async_pcfg.core.async_loop_closure = true;
-      print_row("async_loop (Pipeline)",
-        run_mapper_pipeline_case(
-          wh_traj, wh_gt, wh_odom, wh_scans, async_pcfg, false, 0.0));
+      const auto m1_async = run_mapper_pipeline_case(
+        wh_traj, wh_gt, wh_odom, wh_scans, async_pcfg, false, 0.0);
+      print_row("async_loop (Pipeline)", m1_async);
+      acceptance.m1_async_ate_mean_mm = m1_async.ate_mean * 1000.0;
+      acceptance.m1_async_ate_max_mm = m1_async.ate_max * 1000.0;
+      acceptance.m1_async_ms_med = m1_async.frame_ms.median;
     }
 
     // ================= M2 长走廊往返退化建图 =================
@@ -453,11 +474,18 @@ int main(int argc, char ** argv)
           max_across = std::max(max_across, ey);
           sum_ate += std::hypot(ex, ey);
         }
+        const double ate_mean = (n_kf > 0 ? sum_ate / static_cast<double>(n_kf) : 0.0);
+        if (use_loop) {
+          acceptance.m2_loop_along_max_mm = max_along * 1000.0;
+          acceptance.m2_loop_ate_mean_mm = ate_mean * 1000.0;
+        } else {
+          acceptance.m2_noloop_along_max_mm = max_along * 1000.0;
+        }
         std::cout << std::left << std::setw(26) << label
                   << std::right << std::fixed
                   << " along_max " << std::setprecision(4) << max_along << " m"
                   << "  across_max " << max_across << " m"
-                  << "  ate_mean " << (n_kf > 0 ? sum_ate / static_cast<double>(n_kf) : 0.0) << " m"
+                  << "  ate_mean " << ate_mean << " m"
                   << "  loops " << mapper.numLoopClosures()
                   << "  ms_med " << std::setprecision(2) << calc_stats(step_ms).median << "\n";
       };
@@ -515,6 +543,7 @@ int main(int argc, char ** argv)
     }
     const double ghost_pct =
       (checked_boxes > 0) ? (100.0 * ghost_cells / checked_boxes) : 0.0;
+    acceptance.m3_dyn_ghost_pct = ghost_pct;
     std::cout << std::fixed
               << "dynamic_warehouse         : ate_mean " << std::setprecision(4) << m3.ate_mean
               << " m  ate_max " << m3.ate_max
@@ -625,6 +654,8 @@ int main(int argc, char ** argv)
       }
       const Stat ls = calc_stats(loc_errs);
       const double acc_pct = 100.0 * accepted / static_cast<double>(wh_traj.size() - 1);
+      acceptance.m6_handoff_accept_pct = acc_pct;
+      acceptance.m6_handoff_pos_mean_mm = ls.mean * 1000.0;
       std::cout << std::fixed
                 << "self_built_map (" << built_wh_map.width << "x" << built_wh_map.height
                 << ") : accept " << std::setprecision(1) << acc_pct << "%"
@@ -723,6 +754,10 @@ int main(int argc, char ** argv)
       const Stat es = calc_stats(errs);
       const Stat ts = calc_stats(step_ms);
       const auto diag = pipeline.diagnostics();
+      if (std::abs(res - 0.05) < 1e-6) {
+        acceptance.m7_5cm_ms_p99 = ts.p99;
+        acceptance.m7_5cm_mapbuild_ms = mapbuild_ms;
+      }
       std::cout << std::left << std::setw(24) << label
                 << std::right << std::fixed
                 << std::setw(9) << std::setprecision(4) << es.mean
@@ -736,7 +771,48 @@ int main(int argc, char ** argv)
     };
 
   run_m7_profile("large_100x100_5cm", 0.05);
-  run_m7_profile("large_100x100_2.5cm", 0.025);
+  if (!quick || only_m7) {
+    run_m7_profile("large_100x100_2.5cm", 0.025);
+  }
+
+  auto fmt_json_num = [](double v) -> std::string {
+      if (!std::isfinite(v)) {
+        return "null";
+      }
+      char buf[64];
+      std::snprintf(buf, sizeof(buf), "%.4f", v);
+      return std::string(buf);
+    };
+  std::cout << "\nMAPPER_ACCEPTANCE_JSON: {"
+            << "\"schema_version\":1,"
+            << "\"units\":{"
+            << "\"m1_async_ate_mean_mm\":\"mm\","
+            << "\"m1_async_ate_max_mm\":\"mm\","
+            << "\"m1_async_ms_med\":\"ms\","
+            << "\"m2_noloop_along_max_mm\":\"mm\","
+            << "\"m2_loop_along_max_mm\":\"mm\","
+            << "\"m2_loop_ate_mean_mm\":\"mm\","
+            << "\"m3_dyn_ghost_pct\":\"pct\","
+            << "\"m6_handoff_accept_pct\":\"pct\","
+            << "\"m6_handoff_pos_mean_mm\":\"mm\","
+            << "\"m7_5cm_ms_p99\":\"ms\","
+            << "\"m7_5cm_mapbuild_ms\":\"ms\"},"
+            << "\"metrics\":{"
+            << "\"m1_async_ate_mean_mm\":" << fmt_json_num(acceptance.m1_async_ate_mean_mm) << ","
+            << "\"m1_async_ate_max_mm\":" << fmt_json_num(acceptance.m1_async_ate_max_mm) << ","
+            << "\"m1_async_ms_med\":" << fmt_json_num(acceptance.m1_async_ms_med) << ","
+            << "\"m2_noloop_along_max_mm\":" << fmt_json_num(acceptance.m2_noloop_along_max_mm)
+            << ","
+            << "\"m2_loop_along_max_mm\":" << fmt_json_num(acceptance.m2_loop_along_max_mm) << ","
+            << "\"m2_loop_ate_mean_mm\":" << fmt_json_num(acceptance.m2_loop_ate_mean_mm) << ","
+            << "\"m3_dyn_ghost_pct\":" << fmt_json_num(acceptance.m3_dyn_ghost_pct) << ","
+            << "\"m6_handoff_accept_pct\":" << fmt_json_num(acceptance.m6_handoff_accept_pct)
+            << ","
+            << "\"m6_handoff_pos_mean_mm\":" << fmt_json_num(acceptance.m6_handoff_pos_mean_mm)
+            << ","
+            << "\"m7_5cm_ms_p99\":" << fmt_json_num(acceptance.m7_5cm_ms_p99) << ","
+            << "\"m7_5cm_mapbuild_ms\":" << fmt_json_num(acceptance.m7_5cm_mapbuild_ms)
+            << "}}\n";
 
   std::cout << "\nmapper benchmark done.\n";
   return 0;

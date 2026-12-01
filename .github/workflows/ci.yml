@@ -35,6 +35,7 @@ jobs:
         run: |
           python3 -B test/test_inspect_blackbox.py -v
           SCAN_SLAM_BENCHMARK_BIN=/tmp/sloc_ci/scan_slam_benchmark \
+            SCAN_SLAM_MAPPER_BENCHMARK_BIN=/tmp/sloc_ci/scan_mapper_benchmark \
             python3 -B test/test_run_acceptance_drill.py -v
 
   core-asan-ubsan:
