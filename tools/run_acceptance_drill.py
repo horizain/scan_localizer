@@ -208,7 +208,7 @@ def evaluate_mapper_gates(metrics, gates=None):
     if metrics['m2_loop_along_max_mm'] > max_allowed_loop:
         failures.append(
             f"m2_loop_along_max_mm={metrics['m2_loop_along_max_mm']:.2f} > "
-            f"m2_noloop_along_max_mm+tol={max_allowed_loop:.2f}"
+            f'm2_noloop_along_max_mm+tol={max_allowed_loop:.2f}'
         )
     return (len(failures) == 0), failures
 
