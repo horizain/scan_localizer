@@ -572,7 +572,36 @@ MatchResult SubmapGrid::matchScan(
 
   const int max_iters = std::max(1, opt.max_iterations);
   const double huber_d = std::max(0.05, opt.huber_delta);
-  const bool try_tsdf = cfg_.use_tsdf_matching && !tsdf_.empty() && num_inserts_ >= 1;
+  // 检测扫描自身 2D 几何可观性：纯平行墙 1D 退化走廊下射线投影 TSDF 存在掠射伪纵向梯度，
+  // 自动回退至 prob_u8_ 概率场配准以严格保持纵向零伪刚度
+  bool scan_1d_degenerate = false;
+  if (cfg_.use_tsdf_matching && !tsdf_.empty() && scan.points.size() >= 16u) {
+    const std::size_t stride = std::max<std::size_t>(1u, scan.points.size() / 90u);
+    Eigen::Matrix2d M_scan = Eigen::Matrix2d::Zero();
+    int chord_used = 0;
+    for (std::size_t i = 0; i + stride < scan.points.size(); ++i) {
+      const Vec2 d = scan.points[i + stride] - scan.points[i];
+      const double len = d.norm();
+      if (len < 0.08 || len > 1.20) {
+        continue;
+      }
+      const Eigen::Vector2d n(-d.y() / len, d.x() / len);
+      M_scan.noalias() += n * n.transpose();
+      ++chord_used;
+    }
+    if (chord_used >= 12) {
+      Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_sc(M_scan);
+      if (eig_sc.info() == Eigen::Success) {
+        const double lmin = std::max(0.0, eig_sc.eigenvalues()(0));
+        const double lmax = std::max(1e-6, eig_sc.eigenvalues()(1));
+        if (lmin / lmax < 0.08) {
+          scan_1d_degenerate = true;
+        }
+      }
+    }
+  }
+  const bool try_tsdf =
+    cfg_.use_tsdf_matching && !tsdf_.empty() && num_inserts_ >= 1 && !scan_1d_degenerate;
   bool used_tsdf_gn = false;
 
   if (try_tsdf) {
