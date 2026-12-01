@@ -43,6 +43,10 @@
 #include <tf2_ros/transform_broadcaster.hpp>
 #include <tf2_ros/transform_listener.hpp>
 
+#ifdef SLOC_HAS_BOND
+#include <bondcpp/bond.hpp>
+#endif
+
 #include "scan_slam/mapper/mapper_pipeline.hpp"
 
 namespace sloc
@@ -75,6 +79,9 @@ private:
   void onSaveMapSrv(
     const std::shared_ptr<std_srvs::srv::Trigger::Request> req,
     std::shared_ptr<std_srvs::srv::Trigger::Response> res);
+  void onSaveSessionSrv(
+    const std::shared_ptr<std_srvs::srv::Trigger::Request> req,
+    std::shared_ptr<std_srvs::srv::Trigger::Response> res);
   void onOptimizeSrv(
     const std::shared_ptr<std_srvs::srv::Trigger::Request> req,
     std::shared_ptr<std_srvs::srv::Trigger::Response> res);
@@ -86,9 +93,11 @@ private:
   void publishPoseAndStatus(const rclcpp::Time & stamp, const MapperUpdate & upd);
   void broadcastMapToOdom(const rclcpp::Time & stamp, const Pose2 & map_to_odom);
   void onTfKeepalive();
+  void onWatchdogTimer();
 
   // 节点参数
   bool autostart_{false};
+  bool enable_bond_{false};
   std::string map_frame_{"map"};
   std::string odom_frame_{"odom"};
   std::string base_frame_{"base_link"};
@@ -100,7 +109,10 @@ private:
   double tf_publish_rate_{10.0};
   double tf_lookup_timeout_{0.05};
   double map_publish_period_s_{2.0};
+  double scan_timeout_{5.0};
   std::string save_map_path_{"/tmp/scan_mapper_map"};
+  std::string save_session_path_{"/tmp/scan_mapper_session.ssmap"};
+  std::string load_session_path_;
   int min_scan_points_{10};
 
   MapperPipelineConfig pipe_cfg_{};
@@ -112,6 +124,13 @@ private:
   mutable std::mutex tf_cache_mtx_;
   bool has_tf_cache_{false};
   Pose2 cached_map_to_odom_{};
+  bool has_scan_received_{false};
+  bool scan_timed_out_{false};
+  rclcpp::Time last_scan_rx_stamp_{0, 0, RCL_ROS_TIME};
+
+  rclcpp::CallbackGroup::SharedPtr sensor_cb_group_;
+  rclcpp::CallbackGroup::SharedPtr work_cb_group_;
+  rclcpp::CallbackGroup::SharedPtr map_pub_cb_group_;
 
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
@@ -128,12 +147,17 @@ private:
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr save_path_sub_;
 
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_map_srv_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_session_srv_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr optimize_srv_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reset_srv_;
 
   rclcpp::TimerBase::SharedPtr map_timer_;
   rclcpp::TimerBase::SharedPtr tf_timer_;
+  rclcpp::TimerBase::SharedPtr watchdog_timer_;
   rclcpp::TimerBase::SharedPtr autostart_timer_;
+#ifdef SLOC_HAS_BOND
+  std::unique_ptr<bond::Bond> bond_;
+#endif
 };
 
 }  // namespace sloc

@@ -197,6 +197,10 @@ if(SLOC_BUILD_ROS)
     std_srvs
     tf2_ros
   )
+  if(bondcpp_FOUND)
+    ament_target_dependencies(mapper_node_component PUBLIC bondcpp)
+    target_compile_definitions(mapper_node_component PRIVATE SLOC_HAS_BOND=1)
+  endif()
   target_link_libraries(mapper_node_component PUBLIC scan_slam_core)
   target_compile_options(mapper_node_component PRIVATE ${SCAN_SLAM_WARN_FLAGS})
   rclcpp_components_register_node(mapper_node_component

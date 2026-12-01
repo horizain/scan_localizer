@@ -5,6 +5,7 @@
 scan_mapper:
   ros__parameters:
     autostart: false
+    enable_bond: false
 
     # 坐标系与 TF
     map_frame: "map"
@@ -18,9 +19,12 @@ scan_mapper:
     tf_publish_rate: 10.0
     tf_lookup_timeout: 0.05
 
-    # 地图发布与保存
+    # 地图发布、看门狗与保存/.ssmap 续建
     map_publish_period_s: 2.0
+    scan_timeout: 5.0
     save_map_path: "/tmp/scan_mapper_map"
+    save_session_path: "/tmp/scan_mapper_session.ssmap"
+    load_session_path: ""
     min_scan_points: 10
 
     # 子图与关键帧
@@ -45,6 +49,9 @@ scan_mapper:
     # 前端配准、各向异性先验融合与异步闭环
     match_window_lin: 0.20
     match_window_ang: 0.15
+    min_match_score: 0.35
+    min_match_inlier_ratio: 0.05
+    min_write_overlap_ratio: 0.15
     use_anisotropic_prior_fusion: true
     prior_trans_var: 0.0025
     prior_rot_var: 0.0015

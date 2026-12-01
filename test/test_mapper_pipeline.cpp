@@ -415,3 +415,45 @@ TEST(MapperPipelineTest, ConcurrentMapBuildSnapshotAndTfDeskewConsistency)
   EXPECT_LT(std::hypot(p_buf.x - p_tf.x, p_buf.y - p_tf.y), 0.10);
   EXPECT_LT(std::abs(sloc::wrap_angle(p_buf.theta - p_tf.theta)), 0.08);
 }
+
+
+TEST(MapperPipelineTest, SaveAndLoadSessionRoundtripReportsAsyncIdle)
+{
+  const auto gt_map = sim::make_warehouse(0.05);
+  const auto traj = sim::make_warehouse_trajectory(/*laps=*/1, /*step_m=*/0.35);
+  std::mt19937 rng(606);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+
+  MapperPipelineConfig pcfg;
+  pcfg.core.submap_num_scans = 10;
+  pcfg.core.async_loop_closure = true;
+
+  MapperPipeline pipe1(pcfg);
+  Pose2 odom{0.0, 0.0, 0.0};
+  const std::size_t n = std::min<std::size_t>(traj.size(), 25);
+  for (std::size_t i = 0; i < n; ++i) {
+    const double t = static_cast<double>(i) * 0.1;
+    if (i > 0) {
+      odom = odom * (traj[i - 1].inverse() * traj[i]);
+    }
+    pipe1.push_odom(t, odom);
+    (void)pipe1.process_scan(t, sim::make_scan(gt_map, traj[i], scfg, rng));
+  }
+
+  const auto ssmap_path =
+    (std::filesystem::temp_directory_path() / "sloc_pipe_session_roundtrip.ssmap").string();
+  std::string err;
+  bool async_idle = false;
+  ASSERT_TRUE(pipe1.save_session(ssmap_path, err, 5000, &async_idle)) << err;
+  EXPECT_TRUE(async_idle);
+
+  MapperPipeline pipe2(pcfg);
+  ASSERT_TRUE(pipe2.load_session(ssmap_path, err)) << err;
+  const auto d2 = pipe2.diagnostics();
+  EXPECT_GE(d2.num_finished_submaps, 1u);
+
+  std::error_code ec;
+  std::filesystem::remove(ssmap_path, ec);
+}

@@ -107,7 +107,8 @@ public:
 
   // 线程安全保存/加载二进制 .ssmap 会话（支持多会话续建与局部更新）
   bool save_session(
-    const std::string & ssmap_path, std::string & err, int wait_timeout_ms = 5000);
+    const std::string & ssmap_path, std::string & err,
+    int wait_timeout_ms = 5000, bool * async_idle_out = nullptr);
 
   bool load_session(
     const std::string & ssmap_path,
