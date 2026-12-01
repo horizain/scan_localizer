@@ -396,11 +396,16 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
     }
 
     const int beams_sub = std::max(1, job.global_beams_subsample);
+    // 安全下界剪枝：留足主峰门限、对称竞争峰间距与粗细落差裕量，
+    // 确保所有可能影响 unique_peak 的竞争次优峰均被保留，同时对无关子图提前早停
+    const double safe_score_floor = std::clamp(
+      job.global_min_score - job.global_min_peak_margin - 0.22, 0.0, 0.50);
     for (std::size_t idx : selected) {
       const auto & cand = resolved_candidates[idx];
       const double ang_step = compute_adaptive_ang_step(*cand.field, job.scan);
       const GlobalResult gr = global_correlative(
-        *cand.field, job.scan, beams_sub, ang_step, 4, job.global_max_time_ms);
+        *cand.field, job.scan, beams_sub, ang_step, 4,
+        job.global_max_time_ms, safe_score_floor);
       if (!gr.valid) {
         continue;
       }

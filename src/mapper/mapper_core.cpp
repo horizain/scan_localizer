@@ -642,6 +642,8 @@ MapperUpdate MapperCore::processScanWithDelta(
     SubmapRecord done = std::move(active_submaps_.front());
     active_submaps_.pop_front();
     done.grid->compressOnFreeze();
+    done.bev_descriptor = done.grid->computeBevDescriptor(done.grid->centerWorld());
+    done.has_bev_descriptor = true;
     if (!cfg_.async_loop_closure) {
       done.field = done.grid->freezeToMapField(
         cfg_.map_field_sigma, cfg_.loop_map_resolution_m);
@@ -790,6 +792,17 @@ bool MapperCore::buildLoopJob(
   out.kf_id = kf_id;
   out.scan = keyframes_[static_cast<std::size_t>(kf_id)].scan;
   const ScanDescriptor query_desc = computeScanDescriptor(out.scan);
+  ScanDescriptor query_bev_desc{};
+  bool has_query_bev = false;
+  if (!active_submaps_.empty() && active_submaps_.front().grid &&
+    active_submaps_.front().grid->numInserts() >= 8)
+  {
+    const auto & psm = active_submaps_.front();
+    const Pose2 psm_anchor_now = graph_.nodePose(psm.anchor_kf_id);
+    const Pose2 q_in_sm = psm.anchor_pose_at_creation * (psm_anchor_now.inverse() * cur_pose);
+    query_bev_desc = psm.grid->computeBevDescriptor(q_in_sm.trans());
+    has_query_bev = true;
+  }
   out.match_opt.window_lin = cfg_.loop_window_lin;
   out.match_opt.window_ang = cfg_.loop_window_ang;
   out.match_opt.step_lin = cfg_.loop_step_lin;
@@ -894,6 +907,9 @@ bool MapperCore::buildLoopJob(
     double best_dsim = 0.0;
     for (const auto & sd : sm.descriptors) {
       best_dsim = std::max(best_dsim, descriptorCosineSim(query_desc, sd));
+    }
+    if (has_query_bev && sm.has_bev_descriptor) {
+      best_dsim = std::max(best_dsim, descriptorCosineSim(query_bev_desc, sm.bev_descriptor));
     }
     snap.descriptor_sim = best_dsim;
     for (const auto & pg : pending_global_loops_) {

@@ -773,3 +773,28 @@ TEST(MatchersTest, WallOrientationHistPeaksAndPrioritizedGlobalSearch)
   }
   EXPECT_TRUE(found_gt);
 }
+
+TEST(MatchersTest, GlobalCorrelativeRespectsMinScoreFloorPruning)
+{
+  using namespace sloc;  // NOLINT
+  const auto wh = sim::make_warehouse(0.05);
+  MapField field;
+  ASSERT_TRUE(field.build(wh, 0.20));
+
+  sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.0;
+  std::mt19937 rng(4242);
+  const Pose2 gt(6.0, 5.0, 0.4);
+  const Scan scan = sim::make_scan(wh, gt, scfg, rng);
+
+  const double ang_step = compute_adaptive_ang_step(field, scan);
+  const GlobalResult gr_ok = global_correlative(field, scan, 2, ang_step, 4, 200.0, 0.45);
+  EXPECT_TRUE(gr_ok.valid);
+  EXPECT_GT(gr_ok.score, 0.70);
+
+  // 极端高于上限的剪枝阈值应立即剪空所有候选并返回无效
+  const GlobalResult gr_pruned = global_correlative(field, scan, 2, ang_step, 4, 200.0, 0.99);
+  EXPECT_FALSE(gr_pruned.valid);
+}

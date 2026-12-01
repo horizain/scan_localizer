@@ -158,6 +158,7 @@ std::vector<BnBNode> build_frontier_seeds(
   const AngVec & ang,
   const std::vector<float> & ang_ori_scores,
   EvalFn && eval_block_bound,
+  double seed_floor,
   bool use_time_budget,
   double max_time_ms,
   ElapsedFn && elapsed_ms,
@@ -209,8 +210,8 @@ std::vector<BnBNode> build_frontier_seeds(
     const int a = ang_order[static_cast<std::size_t>(ord)];
     const auto & A = ang[static_cast<std::size_t>(a)];
     for (const auto & blk : active_blocks) {
-      const double sc = eval_block_bound(frontier_lv, blk.first, blk.second, A, 0.05);
-      if (sc > 0.05) {
+      const double sc = eval_block_bound(frontier_lv, blk.first, blk.second, A, seed_floor);
+      if (sc > seed_floor) {
         seed_buf.push_back({
               static_cast<float>(sc),
               static_cast<std::int16_t>(blk.first),
@@ -283,7 +284,8 @@ static inline std::uint32_t eval_u8_inbounds_early_exit(
 GlobalResult global_correlative(
   const MapField & field, const Scan & scan,
   int beams_subsample, double ang_step,
-  int n_hypotheses, double max_time_ms)
+  int n_hypotheses, double max_time_ms,
+  double min_score_floor)
 {
   const auto t_start = std::chrono::steady_clock::now();
   const auto elapsed_ms = [&]() {
@@ -447,9 +449,13 @@ GlobalResult global_correlative(
   bool timed_out = false;
   const std::vector<float> ang_ori_scores =
     compute_angle_orientation_scores(field, valid_pts, n_ang, ang_step);
+  const double score_floor =
+    std::clamp(std::isfinite(min_score_floor) ? min_score_floor : 0.0, 0.0, 0.99);
+  const double seed_floor = std::max(0.05, score_floor);
   std::vector<Node> stack = build_frontier_seeds(
     field, K, n_ang, free_xmin, free_xmax, free_ymin, free_ymax,
-    ang, ang_ori_scores, eval_block_bound, use_time_budget, max_time_ms, elapsed_ms, timed_out);
+    ang, ang_ori_scores, eval_block_bound, seed_floor,
+    use_time_budget, max_time_ms, elapsed_ms, timed_out);
   if (stack.empty()) {
     out.timed_out = timed_out;
     return out;
@@ -479,7 +485,7 @@ GlobalResult global_correlative(
   struct Hyp { double score; int dx, dy, aidx; };
   std::vector<Hyp> hyps;
   hyps.reserve(static_cast<std::size_t>(topk));
-  double worst_kept = 0.0;
+  double worst_kept = score_floor;
 
   auto same_mode = [&](const Hyp & a, const Hyp & b)
     {
@@ -509,9 +515,9 @@ GlobalResult global_correlative(
       }
       const double rel_floor = (b > 0.35) ? (b - 0.15) : 0.0;
       if (static_cast<int>(hyps.size()) < topk) {
-        worst_kept = rel_floor;
+        worst_kept = std::max(score_floor, rel_floor);
       } else {
-        worst_kept = std::max(w, rel_floor);
+        worst_kept = std::max({score_floor, w, rel_floor});
       }
     };
 
