@@ -886,10 +886,14 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
       static_cast<std::size_t>(e.to_id) < graph_.numNodes() &&
       e.from_id != e.to_id)
     {
-      if (r.used_global_fallback && !verifyGlobalLoopConsistency(e)) {
-        continue;
+      PoseEdge2D edge_to_add = e;
+      if (r.used_global_fallback) {
+        if (!verifyGlobalLoopConsistency(edge_to_add)) {
+          continue;
+        }
+        edge_to_add.multi_frame_confirmed = true;
       }
-      graph_.addEdge(e);
+      graph_.addEdge(edge_to_add);
       ++added;
       if (r.used_global_fallback) {
         ++global_loop_closures_;
@@ -967,10 +971,14 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, bool allow_global_fallback)
   if (!res.found) {
     return 0;
   }
-  if (res.used_global_fallback && !verifyGlobalLoopConsistency(res.edge)) {
-    return 0;
+  PoseEdge2D edge_to_add = res.edge;
+  if (res.used_global_fallback) {
+    if (!verifyGlobalLoopConsistency(edge_to_add)) {
+      return 0;
+    }
+    edge_to_add.multi_frame_confirmed = true;
   }
-  graph_.addEdge(res.edge);
+  graph_.addEdge(edge_to_add);
   int added = 1;
   for (const auto & ex : res.extra_edges) {
     if (ex.from_id >= 0 && ex.to_id >= 0 &&

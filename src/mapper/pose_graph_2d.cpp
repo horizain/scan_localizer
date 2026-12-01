@@ -257,166 +257,200 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
   std::vector<double> loop_delta_scale;
   computePcmLoopWeights(nodes_.size(), edges_, loop_delta_scale);
 
-  auto eval_weighted_cost = [&]() {
-      double total = 0.0;
-      for (std::size_t ei = 0; ei < edges_.size(); ++ei) {
-        const auto & edge = edges_[ei];
-        const double sc = loop_delta_scale[ei];
-        if (edge.is_loop_closure && sc <= 0.0) {
-          continue;
-        }
-        const Eigen::Vector3d e = edgeError(
-          nodes_[static_cast<std::size_t>(edge.from_id)].pose,
-          nodes_[static_cast<std::size_t>(edge.to_id)].pose,
-          edge.measurement);
-        const double e_omega_e = std::max(0.0, e.dot(edge.information * e));
-        total += robustCost(e_omega_e, edge.is_loop_closure, opt.cauchy_delta * sc);
-      }
-      return total;
-    };
+  // 对经多帧一致性检验确认且初值残差较大的大环路闭环，在 GNC 第一阶段按初始马氏残差渐进放宽 Cauchy 尺度
+  // 使其在数米级大环路处仍能提供足够梯度拉回位姿，随后第二阶段切回标准 cauchy_delta 精细收敛。
+  std::vector<double> stage1_scale = loop_delta_scale;
+  bool has_large_confirmed_loop = false;
+  for (std::size_t ei = 0; ei < edges_.size(); ++ei) {
+    const auto & edge = edges_[ei];
+    if (!edge.is_loop_closure || !edge.multi_frame_confirmed || loop_delta_scale[ei] <= 0.0) {
+      continue;
+    }
+    const Eigen::Vector3d e = edgeError(
+      nodes_[static_cast<std::size_t>(edge.from_id)].pose,
+      nodes_[static_cast<std::size_t>(edge.to_id)].pose,
+      edge.measurement);
+    const double e_omega_e = std::max(0.0, e.dot(edge.information * e));
+    const double maha = std::sqrt(e_omega_e);
+    if (maha > 5.0 * std::max(0.1, opt.cauchy_delta)) {
+      stage1_scale[ei] = std::max(
+        loop_delta_scale[ei],
+        2.0 * maha / std::max(0.1, opt.cauchy_delta));
+      has_large_confirmed_loop = true;
+    }
+  }
 
-  double cur_cost = eval_weighted_cost();
-  stats.initial_cost = cur_cost;
-  stats.final_cost = cur_cost;
-
-  double lambda = std::max(1e-8, opt.lm_init_lambda);
   using Triplet = Eigen::Triplet<double>;
   std::vector<Triplet> triplets;
   triplets.reserve(edges_.size() * 36 + static_cast<std::size_t>(dim));
-
   Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
   bool pattern_analyzed = false;
 
-  for (int iter = 0; iter < opt.max_iterations; ++iter) {
-    triplets.clear();
-    Eigen::VectorXd b = Eigen::VectorXd::Zero(dim);
-    Eigen::VectorXd diag_h = Eigen::VectorXd::Zero(dim);
-
-    for (std::size_t ei = 0; ei < edges_.size(); ++ei) {
-      const auto & edge = edges_[ei];
-      const double sc = loop_delta_scale[ei];
-      if (edge.is_loop_closure && sc <= 0.0) {
-        continue;
-      }
-      const int id_i = edge.from_id;
-      const int id_j = edge.to_id;
-      const Pose2 & pi = nodes_[static_cast<std::size_t>(id_i)].pose;
-      const Pose2 & pj = nodes_[static_cast<std::size_t>(id_j)].pose;
-
-      const Eigen::Vector3d e = edgeError(pi, pj, edge.measurement);
-      const double e_omega_e = std::max(0.0, e.dot(edge.information * e));
-      const double w = robustWeight(e_omega_e, edge.is_loop_closure, opt.cauchy_delta * sc);
-      const Eigen::Matrix3d Omega = w * edge.information;
-
-      const double c = std::cos(pi.theta);
-      const double s = std::sin(pi.theta);
-      const double dx = pj.x - pi.x;
-      const double dy = pj.y - pi.y;
-
-      Eigen::Matrix3d Ji;
-      Ji << -c, -s, -s * dx + c * dy,
-        s, -c, -c * dx - s * dy,
-        0.0, 0.0, -1.0;
-
-      Eigen::Matrix3d Jj;
-      Jj << c, s, 0.0,
-        -s, c, 0.0,
-        0.0, 0.0, 1.0;
-
-      const int fi = free_idx[static_cast<std::size_t>(id_i)];
-      const int fj = free_idx[static_cast<std::size_t>(id_j)];
-
-      auto add_block = [&](int row_blk, int col_blk, const Eigen::Matrix3d & M) {
-          const int r0 = 3 * row_blk;
-          const int c0 = 3 * col_blk;
-          for (int r = 0; r < 3; ++r) {
-            for (int col = 0; col < 3; ++col) {
-              triplets.emplace_back(r0 + r, c0 + col, M(r, col));
+  auto run_lm_stage = [&](const std::vector<double> & scales, int max_iters, bool record_init) {
+      auto eval_weighted_cost = [&]() {
+          double total = 0.0;
+          for (std::size_t ei = 0; ei < edges_.size(); ++ei) {
+            const auto & edge = edges_[ei];
+            const double sc = scales[ei];
+            if (edge.is_loop_closure && sc <= 0.0) {
+              continue;
             }
+            const Eigen::Vector3d e = edgeError(
+              nodes_[static_cast<std::size_t>(edge.from_id)].pose,
+              nodes_[static_cast<std::size_t>(edge.to_id)].pose,
+              edge.measurement);
+            const double e_omega_e = std::max(0.0, e.dot(edge.information * e));
+            total += robustCost(e_omega_e, edge.is_loop_closure, opt.cauchy_delta * sc);
           }
+          return total;
         };
 
-      if (fi >= 0) {
-        const Eigen::Matrix3d Hii = Ji.transpose() * Omega * Ji;
-        add_block(fi, fi, Hii);
-        b.segment<3>(3 * fi).noalias() += Ji.transpose() * Omega * e;
-        diag_h.segment<3>(3 * fi) += Hii.diagonal();
+      double cur_cost = eval_weighted_cost();
+      if (record_init) {
+        stats.initial_cost = cur_cost;
       }
-      if (fj >= 0) {
-        const Eigen::Matrix3d Hjj = Jj.transpose() * Omega * Jj;
-        add_block(fj, fj, Hjj);
-        b.segment<3>(3 * fj).noalias() += Jj.transpose() * Omega * e;
-        diag_h.segment<3>(3 * fj) += Hjj.diagonal();
-      }
-      if (fi >= 0 && fj >= 0) {
-        const Eigen::Matrix3d Hij = Ji.transpose() * Omega * Jj;
-        add_block(fi, fj, Hij);
-        add_block(fj, fi, Hij.transpose());
-      }
-    }
-
-    // LM 阻尼对角项
-    for (int k = 0; k < dim; ++k) {
-      const double damp = lambda * std::max(1.0, diag_h(k));
-      triplets.emplace_back(k, k, damp);
-    }
-
-    Eigen::SparseMatrix<double> H(dim, dim);
-    H.setFromTriplets(triplets.begin(), triplets.end());
-
-    if (!pattern_analyzed) {
-      solver.analyzePattern(H);
-      pattern_analyzed = true;
-    }
-    solver.factorize(H);
-    if (solver.info() != Eigen::Success) {
-      lambda = std::min(opt.lm_max_lambda, lambda * 10.0);
-      continue;
-    }
-
-    const Eigen::VectorXd delta = solver.solve(-b);
-    if (solver.info() != Eigen::Success || !delta.allFinite()) {
-      lambda = std::min(opt.lm_max_lambda, lambda * 10.0);
-      continue;
-    }
-
-    // 备份并试探更新
-    std::vector<Pose2> backup(nodes_.size());
-    for (std::size_t i = 0; i < nodes_.size(); ++i) {
-      backup[i] = nodes_[i].pose;
-      const int fi = free_idx[i];
-      if (fi >= 0) {
-        nodes_[i].pose.x += delta(3 * fi);
-        nodes_[i].pose.y += delta(3 * fi + 1);
-        nodes_[i].pose.theta = wrap_angle(nodes_[i].pose.theta + delta(3 * fi + 2));
-      }
-    }
-
-    const double cand_cost = eval_weighted_cost();
-    stats.iterations = iter + 1;
-
-    if (cand_cost <= cur_cost + 1e-12) {
-      const double rel_drop =
-        (cur_cost - cand_cost) / std::max(1.0, cur_cost);
-      cur_cost = cand_cost;
       stats.final_cost = cur_cost;
-      lambda = std::max(1e-7, lambda * 0.35);
+      double lambda = std::max(1e-8, opt.lm_init_lambda);
 
-      if (delta.norm() < opt.step_norm_tol || rel_drop < opt.rel_cost_tol) {
-        stats.converged = true;
-        break;
+      for (int iter = 0; iter < max_iters; ++iter) {
+        triplets.clear();
+        Eigen::VectorXd b = Eigen::VectorXd::Zero(dim);
+        Eigen::VectorXd diag_h = Eigen::VectorXd::Zero(dim);
+
+        for (std::size_t ei = 0; ei < edges_.size(); ++ei) {
+          const auto & edge = edges_[ei];
+          const double sc = scales[ei];
+          if (edge.is_loop_closure && sc <= 0.0) {
+            continue;
+          }
+          const int id_i = edge.from_id;
+          const int id_j = edge.to_id;
+          const Pose2 & pi = nodes_[static_cast<std::size_t>(id_i)].pose;
+          const Pose2 & pj = nodes_[static_cast<std::size_t>(id_j)].pose;
+
+          const Eigen::Vector3d e = edgeError(pi, pj, edge.measurement);
+          const double e_omega_e = std::max(0.0, e.dot(edge.information * e));
+          const double w = robustWeight(e_omega_e, edge.is_loop_closure, opt.cauchy_delta * sc);
+          const Eigen::Matrix3d Omega = w * edge.information;
+
+          const double c = std::cos(pi.theta);
+          const double s = std::sin(pi.theta);
+          const double dx = pj.x - pi.x;
+          const double dy = pj.y - pi.y;
+
+          Eigen::Matrix3d Ji;
+          Ji << -c, -s, -s * dx + c * dy,
+            s, -c, -c * dx - s * dy,
+            0.0, 0.0, -1.0;
+
+          Eigen::Matrix3d Jj;
+          Jj << c, s, 0.0,
+            -s, c, 0.0,
+            0.0, 0.0, 1.0;
+
+          const int fi = free_idx[static_cast<std::size_t>(id_i)];
+          const int fj = free_idx[static_cast<std::size_t>(id_j)];
+
+          auto add_block = [&](int row_blk, int col_blk, const Eigen::Matrix3d & M) {
+              const int r0 = 3 * row_blk;
+              const int c0 = 3 * col_blk;
+              for (int r = 0; r < 3; ++r) {
+                for (int col = 0; col < 3; ++col) {
+                  triplets.emplace_back(r0 + r, c0 + col, M(r, col));
+                }
+              }
+            };
+
+          if (fi >= 0) {
+            const Eigen::Matrix3d Hii = Ji.transpose() * Omega * Ji;
+            add_block(fi, fi, Hii);
+            b.segment<3>(3 * fi).noalias() += Ji.transpose() * Omega * e;
+            diag_h.segment<3>(3 * fi) += Hii.diagonal();
+          }
+          if (fj >= 0) {
+            const Eigen::Matrix3d Hjj = Jj.transpose() * Omega * Jj;
+            add_block(fj, fj, Hjj);
+            b.segment<3>(3 * fj).noalias() += Jj.transpose() * Omega * e;
+            diag_h.segment<3>(3 * fj) += Hjj.diagonal();
+          }
+          if (fi >= 0 && fj >= 0) {
+            const Eigen::Matrix3d Hij = Ji.transpose() * Omega * Jj;
+            add_block(fi, fj, Hij);
+            add_block(fj, fi, Hij.transpose());
+          }
+        }
+
+        for (int k = 0; k < dim; ++k) {
+          const double damp = lambda * std::max(1.0, diag_h(k));
+          triplets.emplace_back(k, k, damp);
+        }
+
+        Eigen::SparseMatrix<double> H(dim, dim);
+        H.setFromTriplets(triplets.begin(), triplets.end());
+
+        if (!pattern_analyzed) {
+          solver.analyzePattern(H);
+          pattern_analyzed = true;
+        }
+        solver.factorize(H);
+        if (solver.info() != Eigen::Success) {
+          lambda = std::min(opt.lm_max_lambda, lambda * 10.0);
+          continue;
+        }
+
+        const Eigen::VectorXd delta = solver.solve(-b);
+        if (solver.info() != Eigen::Success || !delta.allFinite()) {
+          lambda = std::min(opt.lm_max_lambda, lambda * 10.0);
+          continue;
+        }
+
+        std::vector<Pose2> backup(nodes_.size());
+        for (std::size_t i = 0; i < nodes_.size(); ++i) {
+          backup[i] = nodes_[i].pose;
+          const int fi = free_idx[i];
+          if (fi >= 0) {
+            nodes_[i].pose.x += delta(3 * fi);
+            nodes_[i].pose.y += delta(3 * fi + 1);
+            nodes_[i].pose.theta = wrap_angle(nodes_[i].pose.theta + delta(3 * fi + 2));
+          }
+        }
+
+        const double cand_cost = eval_weighted_cost();
+        ++stats.iterations;
+
+        if (cand_cost <= cur_cost + 1e-12) {
+          const double rel_drop =
+            (cur_cost - cand_cost) / std::max(1.0, cur_cost);
+          cur_cost = cand_cost;
+          stats.final_cost = cur_cost;
+          lambda = std::max(1e-7, lambda * 0.35);
+
+          if (delta.norm() < opt.step_norm_tol || rel_drop < opt.rel_cost_tol) {
+            stats.converged = true;
+            break;
+          }
+        } else {
+          for (std::size_t i = 0; i < nodes_.size(); ++i) {
+            nodes_[i].pose = backup[i];
+          }
+          lambda = std::min(opt.lm_max_lambda, lambda * 5.0);
+          if (lambda >= opt.lm_max_lambda) {
+            break;
+          }
+        }
       }
-    } else {
-      // 回滚并增大阻尼
-      for (std::size_t i = 0; i < nodes_.size(); ++i) {
-        nodes_[i].pose = backup[i];
-      }
-      lambda = std::min(opt.lm_max_lambda, lambda * 5.0);
-      if (lambda >= opt.lm_max_lambda) {
-        break;
-      }
-    }
+    };
+
+  if (has_large_confirmed_loop) {
+    const int stage1_iters = std::max(8, opt.max_iterations / 2);
+    run_lm_stage(stage1_scale, stage1_iters, true);
+    stats.converged = false;
+    run_lm_stage(loop_delta_scale, opt.max_iterations, false);
+  } else {
+    run_lm_stage(loop_delta_scale, opt.max_iterations, true);
   }
+
+
 
   return stats;
 }

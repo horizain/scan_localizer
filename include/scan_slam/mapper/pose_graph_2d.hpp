@@ -38,11 +38,12 @@ struct PoseEdge2D
   Pose2 measurement{};                             // 观测相对位姿 T_from^-1 * T_to
   Eigen::Matrix3d information{Eigen::Matrix3d::Identity()};  // 3x3 信息矩阵 Ω = Σ^-1
   bool is_loop_closure{false};                     // true 时启用 Cauchy 鲁棒核
+  bool multi_frame_confirmed{false};               // true 时表示经多帧一致性检验确认的大环路闭环
 };
 
 struct PoseGraphOptions
 {
-  int max_iterations{30};
+  int max_iterations{60};
   double cauchy_delta{1.0};       // Cauchy 鲁棒核尺度（以马氏残差 ||e||_Ω 计）
   double lm_init_lambda{1e-3};
   double lm_max_lambda{1e6};
