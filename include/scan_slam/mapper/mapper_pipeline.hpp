@@ -54,6 +54,7 @@ struct MapperPipelineDiagnostics
   std::size_t num_keyframes{0};
   std::size_t num_finished_submaps{0};
   std::size_t num_loop_closures{0};
+  std::size_t num_global_loop_closures{0};
   bool worker_busy{false};
   std::uint64_t worker_completed{0};
   std::uint64_t worker_dropped{0};
@@ -96,6 +97,9 @@ public:
 
   // 等待后台闭环线程空闲并消费全部已发现的闭环边
   bool wait_async_idle(int timeout_ms = 5000);
+  bool finalize_and_keyframe_poses(
+    std::vector<Pose2> & out_poses,
+    int wait_timeout_ms = 10000);
 
   // 线程安全导出当前全局地图（不阻塞或丢弃状态）
   OccupancyGrid build_global_map() const;

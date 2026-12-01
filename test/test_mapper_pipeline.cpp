@@ -85,6 +85,12 @@ TEST(MapperPipelineTest, ImuFusionSurvivesHeavyRotationSlipAndConvergesBias)
   }
 
   ASSERT_TRUE(pipeline.wait_async_idle(10000));
+  std::vector<Pose2> kf_opt;
+  EXPECT_TRUE(pipeline.finalize_and_keyframe_poses(kf_opt, 10000));
+  EXPECT_EQ(kf_opt.size(), pipeline.diagnostics().num_keyframes);
+  EXPECT_LE(
+    pipeline.diagnostics().num_global_loop_closures,
+    pipeline.diagnostics().num_loop_closures);
   const auto diag = pipeline.diagnostics();
 
   // 在线陀螺零偏应收敛到真值 0.06 rad/s 附近
