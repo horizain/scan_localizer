@@ -1,7 +1,7 @@
-# L2 标准万平米级：RK3588（4×A76 + 4×A55）万平米 5cm 高精度建图配置
-# 叠加在 config/mapper.yaml 之上：保留全束激光（scan_subsample: 1）、5cm 分辨率、
-# 开启空间哈希多候选成对一致闭环与 48 张冻结子图 MapField LRU 缓存，
-# 后台闭环线程绑定 4 颗 A76 大核并保持较低 nice 值，适配 >=10,000 m^2 仓库/园区。
+# Pro 标准万平米级建图覆盖配置（叠加在 config/mapper.yaml 之上）
+# 面向主流多核嵌入式与工控平台（>=10,000 m^2 仓库/园区）：保留全束激光（scan_subsample: 1）、
+# 5 cm 分辨率、空间哈希多候选成对一致闭环与 48 张冻结子图 MapField LRU 缓存，
+# 后台闭环线程绑定多核并保持适中调度优先级，兼顾全局一致性与低尾延迟。
 
 scan_mapper:
   ros__parameters:
