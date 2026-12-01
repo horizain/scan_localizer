@@ -474,3 +474,37 @@ TEST(MapIoTest, DeterministicFuzzYamlAndPgmNeverCrashOrOom)
 }
 
 }  // namespace
+
+TEST(MapIoTest, SaveMapYamlAtomicOverwriteLeavesNoTempFiles)
+{
+  const std::string base = "/tmp/test_map_io_atomic_save";
+  sloc::OccupancyGrid g1;
+  g1.width = 4;
+  g1.height = 4;
+  g1.resolution = 0.05;
+  g1.origin_x = -0.1;
+  g1.origin_y = -0.1;
+  g1.cells.assign(16u, 0);
+  g1.cells[5] = 100;
+
+  std::string err;
+  ASSERT_TRUE(sloc::save_map_yaml(g1, base, err)) << err;
+  EXPECT_FALSE(std::filesystem::exists(base + ".pgm.tmp"));
+  EXPECT_FALSE(std::filesystem::exists(base + ".yaml.tmp"));
+
+  // 二次覆盖写，验证原子替换且读回一致
+  g1.cells[10] = 100;
+  ASSERT_TRUE(sloc::save_map_yaml(g1, base, err)) << err;
+  EXPECT_FALSE(std::filesystem::exists(base + ".pgm.tmp"));
+  EXPECT_FALSE(std::filesystem::exists(base + ".yaml.tmp"));
+
+  sloc::OccupancyGrid loaded;
+  ASSERT_TRUE(sloc::load_map_yaml(base + ".yaml", loaded, err)) << err;
+  EXPECT_EQ(loaded.width, 4);
+  EXPECT_EQ(loaded.height, 4);
+  EXPECT_GT(loaded.cells[10], 65);
+
+  std::error_code ec;
+  std::filesystem::remove(base + ".pgm", ec);
+  std::filesystem::remove(base + ".yaml", ec);
+}

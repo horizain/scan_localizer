@@ -93,6 +93,8 @@ void MapperNode::declareParameters()
   declare_parameter<std::string>("save_session_path", "/tmp/scan_mapper_session.ssmap");
   declare_parameter<std::string>("load_session_path", "");
   declare_parameter<int>("min_scan_points", 10);
+  declare_parameter<std::vector<std::string>>("scan_topics", std::vector<std::string>{});
+  declare_parameter<double>("multi_scan_sync_window_s", 0.15);
 
   // Submap 与前端参数
   declare_parameter<double>("resolution", 0.05);
@@ -162,6 +164,9 @@ void MapperNode::readParameters()
   save_session_path_ = get_parameter("save_session_path").as_string();
   load_session_path_ = get_parameter("load_session_path").as_string();
   min_scan_points_ = std::max(5, static_cast<int>(get_parameter("min_scan_points").as_int()));
+  scan_topics_ = get_parameter("scan_topics").as_string_array();
+  multi_scan_sync_window_s_ = std::max(
+    0.01, get_parameter("multi_scan_sync_window_s").as_double());
   pipe_cfg_ = buildPipelineConfig();
 }
 
@@ -272,10 +277,30 @@ MapperNode::CallbackReturn MapperNode::on_configure(const rclcpp_lifecycle::Stat
   rclcpp::SubscriptionOptions work_sub_opts;
   work_sub_opts.callback_group = work_cb_group_;
 
+  const std::string primary_scan_topic =
+    scan_topics_.empty() ? std::string("scan") : scan_topics_[0];
   scan_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
-    "scan", rclcpp::SensorDataQoS(),
+    primary_scan_topic, rclcpp::SensorDataQoS(),
     std::bind(&MapperNode::onScan, this, std::placeholders::_1),
     work_sub_opts);
+  secondary_scan_subs_.clear();
+  if (scan_topics_.size() >= 2u) {
+    const std::size_t n_sec = scan_topics_.size() - 1u;
+    {
+      std::lock_guard<std::mutex> slk(secondary_scans_mtx_);
+      secondary_scans_.assign(n_sec, SecondaryScanCache{});
+    }
+    secondary_scan_subs_.reserve(n_sec);
+    for (std::size_t idx = 0; idx < n_sec; ++idx) {
+      secondary_scan_subs_.push_back(
+        create_subscription<sensor_msgs::msg::LaserScan>(
+          scan_topics_[idx + 1u], rclcpp::SensorDataQoS(),
+          [this, idx](const sensor_msgs::msg::LaserScan::SharedPtr msg) {
+            onSecondaryScan(idx, msg);
+          },
+          sensor_sub_opts));
+    }
+  }
   odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
     "odom", rclcpp::SensorDataQoS(),
     std::bind(&MapperNode::onOdom, this, std::placeholders::_1),
@@ -396,6 +421,11 @@ MapperNode::CallbackReturn MapperNode::on_cleanup(const rclcpp_lifecycle::State 
   tf_timer_.reset();
   watchdog_timer_.reset();
   scan_sub_.reset();
+  secondary_scan_subs_.clear();
+  {
+    std::lock_guard<std::mutex> slk(secondary_scans_mtx_);
+    secondary_scans_.clear();
+  }
   odom_sub_.reset();
   imu_sub_.reset();
   save_path_sub_.reset();
@@ -456,23 +486,19 @@ void MapperNode::onImu(const sensor_msgs::msg::Imu::SharedPtr msg)
   (void)pipe->push_imu_gyro(stamp_s, msg->angular_velocity.z);
 }
 
-void MapperNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr msg)
+bool MapperNode::parseLaserScan(
+  const sensor_msgs::msg::LaserScan & msg,
+  bool require_tf,
+  Scan & out_scan,
+  std::vector<double> & out_rel_times) const
 {
-  if (!active_.load(std::memory_order_acquire) || !msg) {return;}
-  std::shared_ptr<MapperPipeline> pipe;
-  {
-    std::lock_guard<std::mutex> lk(pipeline_mtx_);
-    pipe = pipeline_;
-  }
-  if (!pipe) {return;}
-
-  // 查询 TF2 3D 外参（base_frame -> scan.frame_id），无 TF 时回退 2D 安装参数
+  // 查询 TF2 3D 外参（base_frame -> scan.frame_id），单雷达无 TF 时回退 2D 安装参数
   Eigen::Isometry3d T_base_laser = Eigen::Isometry3d::Identity();
-  bool have_tf_extrinsic = false;
-  if (tf_buffer_ && !msg->header.frame_id.empty() && msg->header.frame_id != base_frame_) {
+  bool have_tf_extrinsic = (msg.header.frame_id.empty() || msg.header.frame_id == base_frame_);
+  if (tf_buffer_ && !have_tf_extrinsic) {
     try {
       const auto tf = tf_buffer_->lookupTransform(
-        base_frame_, msg->header.frame_id,
+        base_frame_, msg.header.frame_id,
         tf2::TimePointZero,
         tf2::durationFromSec(tf_lookup_timeout_));
       Eigen::Quaterniond q(
@@ -490,43 +516,152 @@ void MapperNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr msg)
     }
   }
   if (!have_tf_extrinsic) {
+    if (require_tf) {
+      return false;
+    }
     T_base_laser.linear() =
       Eigen::AngleAxisd(laser_theta_, Eigen::Vector3d::UnitZ()).toRotationMatrix();
     T_base_laser.translation() = Eigen::Vector3d(laser_x_, laser_y_, 0.0);
   }
 
-  Scan scan;
-  std::vector<double> rel_times;
-  scan.points.reserve(msg->ranges.size());
-  scan.origins.reserve(msg->ranges.size());
+  out_scan.points.clear();
+  out_scan.origins.clear();
+  out_rel_times.clear();
+  out_scan.points.reserve(msg.ranges.size());
+  out_scan.origins.reserve(msg.ranges.size());
   const Vec2 origin_base(T_base_laser.translation().x(), T_base_laser.translation().y());
   const bool use_rel_times =
-    std::isfinite(msg->time_increment) && std::abs(msg->time_increment) > 1e-9;
+    std::isfinite(msg.time_increment) && std::abs(msg.time_increment) > 1e-9;
   if (use_rel_times) {
-    rel_times.reserve(msg->ranges.size());
+    out_rel_times.reserve(msg.ranges.size());
   }
 
-  for (std::size_t i = 0; i < msg->ranges.size(); ++i) {
-    const float r = msg->ranges[i];
-    if (!std::isfinite(r) || r < msg->range_min || r > msg->range_max) {
+  for (std::size_t i = 0; i < msg.ranges.size(); ++i) {
+    const float r = msg.ranges[i];
+    if (!std::isfinite(r) || r < msg.range_min || r > msg.range_max) {
       continue;
     }
-    const double ang = msg->angle_min + static_cast<double>(i) * msg->angle_increment;
+    const double ang = msg.angle_min + static_cast<double>(i) * msg.angle_increment;
     const Eigen::Vector3d p_laser(r * std::cos(ang), r * std::sin(ang), 0.0);
     const Eigen::Vector3d p_base = T_base_laser * p_laser;
-    scan.points.emplace_back(p_base.x(), p_base.y());
-    scan.origins.push_back(origin_base);
+    out_scan.points.emplace_back(p_base.x(), p_base.y());
+    out_scan.origins.push_back(origin_base);
     if (use_rel_times) {
-      rel_times.push_back(static_cast<double>(i) * static_cast<double>(msg->time_increment));
+      out_rel_times.push_back(static_cast<double>(i) * static_cast<double>(msg.time_increment));
+    }
+  }
+  return !out_scan.points.empty();
+}
+
+void MapperNode::onSecondaryScan(
+  std::size_t idx, const sensor_msgs::msg::LaserScan::SharedPtr msg)
+{
+  if (!active_.load(std::memory_order_acquire) || !msg) {return;}
+  Scan parsed;
+  std::vector<double> rel_times;
+  if (!parseLaserScan(*msg, /*require_tf=*/true, parsed, rel_times)) {
+    return;
+  }
+  const rclcpp::Time stamp(msg->header.stamp);
+  const double stamp_s = stamp.nanoseconds() > 0 ? stamp.seconds() : now().seconds();
+  std::lock_guard<std::mutex> slk(secondary_scans_mtx_);
+  if (idx < secondary_scans_.size()) {
+    secondary_scans_[idx].scan = std::move(parsed);
+    secondary_scans_[idx].rel_times = std::move(rel_times);
+    secondary_scans_[idx].stamp_s = stamp_s;
+    secondary_scans_[idx].valid = true;
+  }
+}
+
+void MapperNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr msg)
+{
+  if (!active_.load(std::memory_order_acquire) || !msg) {return;}
+  std::shared_ptr<MapperPipeline> pipe;
+  {
+    std::lock_guard<std::mutex> lk(pipeline_mtx_);
+    pipe = pipeline_;
+  }
+  if (!pipe) {return;}
+
+  const bool multi_lidar = (scan_topics_.size() >= 2u);
+  Scan scan;
+  std::vector<double> rel_times;
+  static_cast<void>(parseLaserScan(*msg, /*require_tf=*/false, scan, rel_times));
+
+  const rclcpp::Time stamp(msg->header.stamp);
+  const double stamp_s = stamp.nanoseconds() > 0 ? stamp.seconds() : now().seconds();
+
+  // 多雷达同步融合：将同步窗口内副雷达点云与各自安装原点经时间戳运动补偿后合并至主帧
+  if (multi_lidar) {
+    std::vector<SecondaryScanCache> sec_copy;
+    {
+      std::lock_guard<std::mutex> slk(secondary_scans_mtx_);
+      for (const auto & sec : secondary_scans_) {
+        if (!sec.valid || sec.scan.points.empty()) {
+          continue;
+        }
+        if (std::abs(stamp_s - sec.stamp_s) <= multi_scan_sync_window_s_) {
+          sec_copy.push_back(sec);
+        }
+      }
+    }
+    Pose2 odom_primary{};
+    bool has_primary_odom = false;
+    if (tf_buffer_ && !sec_copy.empty()) {
+      try {
+        const auto tf_p = tf_buffer_->lookupTransform(
+          odom_frame_, base_frame_,
+          tf2::timeFromSec(stamp_s),
+          tf2::durationFromSec(tf_lookup_timeout_));
+        odom_primary = Pose2(
+          tf_p.transform.translation.x,
+          tf_p.transform.translation.y,
+          quatToYaw(tf_p.transform.rotation));
+        has_primary_odom = true;
+      } catch (const tf2::TransformException &) {
+        has_primary_odom = false;
+      }
+    }
+    for (const auto & sec : sec_copy) {
+      Pose2 delta_p_to_s{};
+      if (has_primary_odom && tf_buffer_ && std::abs(sec.stamp_s - stamp_s) > 1e-4) {
+        try {
+          const auto tf_s = tf_buffer_->lookupTransform(
+            odom_frame_, base_frame_,
+            tf2::timeFromSec(sec.stamp_s),
+            tf2::durationFromSec(tf_lookup_timeout_));
+          const Pose2 odom_sec(
+            tf_s.transform.translation.x,
+            tf_s.transform.translation.y,
+            quatToYaw(tf_s.transform.rotation));
+          delta_p_to_s = odom_primary.inverse() * odom_sec;
+        } catch (const tf2::TransformException &) {
+          delta_p_to_s = Pose2{};
+        }
+      }
+      const bool keep_rel =
+        !rel_times.empty() && sec.rel_times.size() == sec.scan.points.size();
+      const double dt = sec.stamp_s - stamp_s;
+      const std::size_t n_sec_pts = sec.scan.points.size();
+      scan.points.reserve(scan.points.size() + n_sec_pts);
+      scan.origins.reserve(scan.origins.size() + n_sec_pts);
+      for (std::size_t i = 0; i < n_sec_pts; ++i) {
+        scan.points.push_back(delta_p_to_s.transform(sec.scan.points[i]));
+        const Vec2 orig = (i < sec.scan.origins.size()) ? sec.scan.origins[i] : Vec2::Zero();
+        scan.origins.push_back(delta_p_to_s.transform(orig));
+        if (keep_rel) {
+          rel_times.push_back(sec.rel_times[i] + dt);
+        }
+      }
+      if (!keep_rel) {
+        rel_times.clear();
+      }
     }
   }
 
   if (static_cast<int>(scan.points.size()) < min_scan_points_) {
     return;
   }
-
-  const rclcpp::Time stamp(msg->header.stamp);
-  const double stamp_s = stamp.seconds();
 
   // 优先按扫描时间戳查 TF2 odom->base_link；失败则交由 MapperPipeline 内部缓冲插值
   MapperUpdate upd;
