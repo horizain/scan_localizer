@@ -16,6 +16,7 @@
 // 全局相关性搜索（金字塔 Branch-and-Bound + uint8 LUT + 自适应角步长）
 // ============================================================================
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -81,6 +82,65 @@ double compute_range_p90(const std::vector<Vec2> & valid_pts)
   return std::max(1.5, ranges[idx90]);
 }
 
+// 计算扫描弦法向 36-bin 方向直方图并与地图墙向直方图做圆周相关，为每个候选航向打分
+std::vector<float> compute_angle_orientation_scores(
+  const MapField & field,
+  const std::vector<Vec2> & valid_pts,
+  int n_ang,
+  double ang_step)
+{
+  std::vector<float> scores(static_cast<std::size_t>(n_ang), 0.0f);
+  constexpr int kBins = MapField::kWallOriBins;
+  const auto & map_hist = field.wallOrientationHist();
+  float map_sum = 0.0f;
+  for (float v : map_hist) {map_sum += v;}
+  if (map_sum < 1e-5f || valid_pts.size() < 16u) {
+    return scores;
+  }
+
+  std::array<float, kBins> scan_hist{};
+  const std::size_t stride = std::max<std::size_t>(1u, valid_pts.size() / 90u);
+  constexpr double kBinScale = static_cast<double>(kBins) / kPi;
+  int used = 0;
+  for (std::size_t i = 0; i + stride < valid_pts.size(); ++i) {
+    const Vec2 d = valid_pts[i + stride] - valid_pts[i];
+    const double len = d.norm();
+    if (len < 0.08 || len > 1.20) {
+      continue;
+    }
+    double ang = std::atan2(d.x(), -d.y());
+    if (ang < 0.0) {ang += kPi;}
+    int bin = static_cast<int>(std::floor(ang * kBinScale)) % kBins;
+    if (bin < 0) {bin += kBins;}
+    scan_hist[static_cast<std::size_t>(bin)] += 1.0f;
+    ++used;
+  }
+  if (used < 12) {
+    return scores;
+  }
+  double norm2 = 0.0;
+  for (float v : scan_hist) {norm2 += static_cast<double>(v) * static_cast<double>(v);}
+  if (norm2 < 1e-12) {
+    return scores;
+  }
+  const float inv_norm = static_cast<float>(1.0 / std::sqrt(norm2));
+  for (float & v : scan_hist) {v *= inv_norm;}
+
+  // 圆周相关：扫描旋转 th 后，法向角平移 +th (mod pi)
+  for (int a = 0; a < n_ang; ++a) {
+    const double th = a * ang_step;
+    const int shift =
+      ((static_cast<int>(std::lround(th * kBinScale)) % kBins) + kBins) % kBins;
+    float dot = 0.0f;
+    for (int b = 0; b < kBins; ++b) {
+      dot += scan_hist[static_cast<std::size_t>(b)] *
+        map_hist[static_cast<std::size_t>((b + shift) % kBins)];
+    }
+    scores[static_cast<std::size_t>(a)] = dot;
+  }
+  return scores;
+}
+
 struct BnBNode
 {
   float bound;
@@ -96,6 +156,7 @@ std::vector<BnBNode> build_frontier_seeds(
   int K, int n_ang,
   int free_xmin, int free_xmax, int free_ymin, int free_ymax,
   const AngVec & ang,
+  const std::vector<float> & ang_ori_scores,
   EvalFn && eval_block_bound,
   bool use_time_budget,
   double max_time_ms,
@@ -128,9 +189,24 @@ std::vector<BnBNode> build_frontier_seeds(
     ++frontier_lv;
   }
 
+  // 按主导墙向相关性降序遍历候选角度：预算吃紧时优先完成墙面法向对齐角度播种，无丢角风险
+  std::vector<int> ang_order(static_cast<std::size_t>(n_ang));
+  for (int a = 0; a < n_ang; ++a) {
+    ang_order[static_cast<std::size_t>(a)] = a;
+  }
+  if (ang_ori_scores.size() == static_cast<std::size_t>(n_ang)) {
+    std::stable_sort(
+      ang_order.begin(), ang_order.end(),
+      [&](int lhs, int rhs) {
+        return ang_ori_scores[static_cast<std::size_t>(lhs)] >
+               ang_ori_scores[static_cast<std::size_t>(rhs)];
+      });
+  }
+
   std::vector<BnBNode> seed_buf;
   seed_buf.reserve(static_cast<std::size_t>(n_ang) * active_blocks.size());
-  for (int a = 0; a < n_ang; ++a) {
+  for (int ord = 0; ord < n_ang; ++ord) {
+    const int a = ang_order[static_cast<std::size_t>(ord)];
     const auto & A = ang[static_cast<std::size_t>(a)];
     for (const auto & blk : active_blocks) {
       const double sc = eval_block_bound(frontier_lv, blk.first, blk.second, A, 0.05);
@@ -143,7 +219,7 @@ std::vector<BnBNode> build_frontier_seeds(
               static_cast<std::uint8_t>(frontier_lv)});
       }
     }
-    if (use_time_budget && ((a & 7) == 7) && elapsed_ms() >= 0.65 * max_time_ms) {
+    if (use_time_budget && ((ord & 7) == 7) && elapsed_ms() >= 0.65 * max_time_ms) {
       timed_out = true;
       break;
     }
@@ -369,9 +445,11 @@ GlobalResult global_correlative(
 
   using Node = BnBNode;
   bool timed_out = false;
+  const std::vector<float> ang_ori_scores =
+    compute_angle_orientation_scores(field, valid_pts, n_ang, ang_step);
   std::vector<Node> stack = build_frontier_seeds(
     field, K, n_ang, free_xmin, free_xmax, free_ymin, free_ymax,
-    ang, eval_block_bound, use_time_budget, max_time_ms, elapsed_ms, timed_out);
+    ang, ang_ori_scores, eval_block_bound, use_time_budget, max_time_ms, elapsed_ms, timed_out);
   if (stack.empty()) {
     out.timed_out = timed_out;
     return out;

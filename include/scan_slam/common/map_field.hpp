@@ -23,6 +23,7 @@
 //   · PF：似然场即观测模型
 // ============================================================================
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -234,6 +235,10 @@ public:
     return cnt > 0;
   }
 
+  // 预计算地图墙面法向 36-bin 方向直方图（5° 分辨率，[0, pi)，L2 归一化），供全局搜索主导朝向排序
+  static constexpr int kWallOriBins = 36;
+  const std::array<float, kWallOriBins> & wallOrientationHist() const {return wall_ori_hist_;}
+
   // O(1) 查询世界坐标 (wx, wy) 处的地图可定位性、退化主轴与对称孪生区先验
   LocalMapPrior queryPrior(double wx, double wy) const;
 
@@ -256,6 +261,7 @@ private:
   std::vector<std::int32_t> free_ps_;  // (H+1)*(W+1) 可通行栅格 2D 前缀和
   std::size_t free_cells_{0};
   int free_xmin_{0}, free_xmax_{-1}, free_ymin_{0}, free_ymax_{-1};
+  std::array<float, kWallOriBins> wall_ori_hist_{};
 
   struct PriorCell
   {
