@@ -219,7 +219,7 @@ bool load_dataset(
       fr.stamp_s = stamp;
       fr.has_odom = true;
       fr.odom = odom_p;
-      const double angle_inc = kPi / static_cast<double>(n);
+      const double angle_inc = (n == 361) ? (kPi / 360.0) : (kPi / static_cast<double>(n));
       const double angle_min = -0.5 * kPi;
       const double range_cap = std::min(max_range_filter, 79.0);
       build_scan_points(ranges, angle_min, angle_inc, range_cap, base_to_laser, fr.scan);
