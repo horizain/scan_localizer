@@ -769,14 +769,14 @@ int main(int argc, char ** argv)
       }
       frame_kf_id.push_back(last_kf);
     }
-    (void)pipeline.wait_async_idle(30000);
+    std::vector<Pose2> kf_opt;
+    (void)pipeline.finalize_and_keyframe_poses(kf_opt, 30000);
     const auto diag = pipeline.diagnostics();
     num_keyframes = diag.num_keyframes;
     num_submaps = diag.num_finished_submaps;
     num_loops = diag.num_loop_closures;
-    num_global_loops = diag.worker_global_found;
-    // 异步管线终态位姿直接以在线轨迹评估（或使用 --sync 获取全图优化关键帧轨迹）
-    final_poses = online_poses;
+    num_global_loops = diag.num_global_loop_closures;
+    reconstruct_final_poses(kf_opt);
 
     const auto mb0 = std::chrono::steady_clock::now();
     if (!args.map_out_base.empty()) {

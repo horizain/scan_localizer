@@ -199,6 +199,19 @@ bool MapperPipeline::wait_async_idle(int timeout_ms)
   return idle;
 }
 
+bool MapperPipeline::finalize_and_keyframe_poses(
+  std::vector<Pose2> & out_poses, int wait_timeout_ms)
+{
+  const bool idle = wait_async_idle(wait_timeout_ms);
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  const std::size_t n = core_.numKeyframes();
+  out_poses.resize(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    out_poses[i] = core_.keyframePose(static_cast<int>(i));
+  }
+  return idle;
+}
+
 OccupancyGrid MapperPipeline::build_global_map() const
 {
   std::uint64_t cur_ver = 0;
@@ -361,6 +374,7 @@ MapperPipelineDiagnostics MapperPipeline::diagnostics() const
   d.num_keyframes = core_.numKeyframes();
   d.num_finished_submaps = core_.numFinishedSubmaps();
   d.num_loop_closures = core_.numLoopClosures();
+  d.num_global_loop_closures = core_.numGlobalLoopClosures();
   d.worker_busy = loop_worker_.is_busy();
   d.worker_completed = loop_worker_.completed_count();
   d.worker_dropped = loop_worker_.dropped_count();
