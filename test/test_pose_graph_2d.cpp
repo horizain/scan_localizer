@@ -144,3 +144,54 @@ TEST(PoseGraph2DTest, Large500NodeLoopClosureConvergesCleanly)
   const Pose2 p_end = g.nodePose(kN - 1);
   EXPECT_LT(std::hypot(p_end.x - gt[kN - 1].x, p_end.y - gt[kN - 1].y), 0.35);
 }
+
+TEST(PoseGraph2DTest, PcmRejectsIsolatedOutlierLoopEdge)
+{
+  // 构造 8 节点闭环链（含小漂移），加入 3 条成对一致真闭环 + 1 条 5m/90° 离群误闭环
+  sloc::PoseGraph2D g;
+  const std::vector<sloc::Pose2> gt = {
+    {0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {2.0, 0.0, 0.0}, {3.0, 0.0, 0.0},
+    {3.0, 1.0, 0.0}, {2.0, 1.0, 0.0}, {1.0, 1.0, 0.0}, {0.0, 1.0, 0.0}
+  };
+  for (std::size_t i = 0; i < gt.size(); ++i) {
+    // 注入轻微累计漂移作为初值
+    const double drift = 0.03 * static_cast<double>(i);
+    g.addNode(sloc::Pose2(gt[i].x + drift, gt[i].y, gt[i].theta), i == 0u);
+  }
+  const Eigen::Matrix3d odom_info = Eigen::Matrix3d::Identity() * 100.0;
+  for (std::size_t i = 1; i < gt.size(); ++i) {
+    sloc::PoseEdge2D e;
+    e.from_id = static_cast<int>(i - 1u);
+    e.to_id = static_cast<int>(i);
+    e.measurement = gt[i - 1u].inverse() * gt[i];
+    e.information = odom_info;
+    e.is_loop_closure = false;
+    g.addEdge(e);
+  }
+  const Eigen::Matrix3d loop_info = Eigen::Matrix3d::Identity() * 400.0;
+  auto add_loop = [&](int u, int v, const sloc::Pose2 & z) {
+      sloc::PoseEdge2D e;
+      e.from_id = u;
+      e.to_id = v;
+      e.measurement = z;
+      e.information = loop_info;
+      e.is_loop_closure = true;
+      g.addEdge(e);
+    };
+  // 3 条成对一致真闭环
+  add_loop(0, 7, gt[0].inverse() * gt[7]);
+  add_loop(1, 6, gt[1].inverse() * gt[6]);
+  add_loop(2, 5, gt[2].inverse() * gt[5]);
+  // 1 条严重离群误闭环（偏差 5m / 90°）
+  add_loop(0, 6, sloc::Pose2(5.0, -4.0, 1.57));
+
+  sloc::PoseGraphOptions opt;
+  opt.max_iterations = 40;
+  (void)g.optimize(opt);
+
+  for (std::size_t i = 0; i < gt.size(); ++i) {
+    const auto p = g.nodePose(static_cast<int>(i));
+    EXPECT_LT(std::hypot(p.x - gt[i].x, p.y - gt[i].y), 0.03);
+    EXPECT_LT(std::abs(sloc::wrap_angle(p.theta - gt[i].theta)), 0.03);
+  }
+}

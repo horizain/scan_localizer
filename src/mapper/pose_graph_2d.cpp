@@ -130,6 +130,100 @@ double PoseGraph2D::evaluateCost(double cauchy_delta) const
   return total;
 }
 
+namespace
+{
+
+// PCM（成对一致性最大化）离群闭环边预筛选：
+// 沿里程计链检查闭环对 (e_a, e_b) 构成的 4 边环路闭合误差 z_a * D_v * z_b^-1 * D_u^-1。
+// - 互为一致的真闭环会形成高连通团（neighbors >= 2），放宽其 Cauchy 尺度充分拉回大环路；
+// - 局部邻域内存在其他闭环却与所有邻近闭环冲突的孤立误闭环直接剔除（权重置 0）。
+void computePcmLoopWeights(
+  std::size_t num_nodes,
+  const std::vector<PoseEdge2D> & edges,
+  std::vector<double> & loop_delta_scale)
+{
+  loop_delta_scale.assign(edges.size(), 1.0);
+  std::vector<std::size_t> loop_indices;
+  for (std::size_t i = 0; i < edges.size(); ++i) {
+    if (edges[i].is_loop_closure) {
+      loop_indices.push_back(i);
+    }
+  }
+  const std::size_t L = loop_indices.size();
+  if (L < 3u || num_nodes < 2u) {
+    return;
+  }
+
+  // 1. 沿顺序里程计边积分得到无闭环里程计链位姿与累计里程
+  std::vector<Pose2> odom_pose(num_nodes);
+  std::vector<double> odom_dist(num_nodes, 0.0);
+  std::vector<bool> has_step(num_nodes, false);
+  std::vector<Pose2> step_meas(num_nodes);
+  for (const auto & e : edges) {
+    if (!e.is_loop_closure && e.to_id == e.from_id + 1 &&
+      e.from_id >= 0 && static_cast<std::size_t>(e.to_id) < num_nodes)
+    {
+      has_step[static_cast<std::size_t>(e.to_id)] = true;
+      step_meas[static_cast<std::size_t>(e.to_id)] = e.measurement;
+    }
+  }
+  for (std::size_t i = 1; i < num_nodes; ++i) {
+    if (has_step[i]) {
+      odom_pose[i] = odom_pose[i - 1u] * step_meas[i];
+      odom_dist[i] = odom_dist[i - 1u] +
+        std::hypot(step_meas[i].x, step_meas[i].y);
+    } else {
+      odom_pose[i] = odom_pose[i - 1u];
+      odom_dist[i] = odom_dist[i - 1u];
+    }
+  }
+
+  // 2. 计算邻近闭环对的环路成对一致性
+  std::vector<int> consistent_cnt(L, 0);
+  std::vector<int> nearby_cnt(L, 0);
+  for (std::size_t a = 0; a < L; ++a) {
+    const auto & ea = edges[loop_indices[a]];
+    const auto u1 = static_cast<std::size_t>(ea.from_id);
+    const auto v1 = static_cast<std::size_t>(ea.to_id);
+    for (std::size_t b = a + 1u; b < L; ++b) {
+      const auto & eb = edges[loop_indices[b]];
+      const auto u2 = static_cast<std::size_t>(eb.from_id);
+      const auto v2 = static_cast<std::size_t>(eb.to_id);
+      const double seg_u = std::abs(odom_dist[u2] - odom_dist[u1]);
+      const double seg_v = std::abs(odom_dist[v2] - odom_dist[v1]);
+      const double seg_len = seg_u + seg_v;
+      if (seg_len > 35.0) {
+        continue;
+      }
+      if (seg_len <= 18.0) {
+        ++nearby_cnt[a];
+        ++nearby_cnt[b];
+      }
+      const Pose2 d_u = odom_pose[u1].inverse() * odom_pose[u2];
+      const Pose2 d_v = odom_pose[v1].inverse() * odom_pose[v2];
+      const Pose2 cyc = ea.measurement * d_v * eb.measurement.inverse() * d_u.inverse();
+      const double t_err = std::hypot(cyc.x, cyc.y);
+      const double r_err = std::abs(wrap_angle(cyc.theta));
+      const double t_lim = std::max(0.35, 0.06 * seg_len);
+      const double r_lim = std::max(0.12, 0.015 * seg_len);
+      if (t_err <= t_lim && r_err <= r_lim) {
+        ++consistent_cnt[a];
+        ++consistent_cnt[b];
+      }
+    }
+  }
+
+  for (std::size_t a = 0; a < L; ++a) {
+    const std::size_t ei = loop_indices[a];
+    if (nearby_cnt[a] >= 2 && consistent_cnt[a] == 0) {
+      // 邻近有 >=2 条闭环但与全部邻近闭环均不一致 -> 判定为离群误闭环并剔除
+      loop_delta_scale[ei] = 0.0;
+    }
+  }
+}
+
+}  // namespace
+
 PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
 {
   PoseGraphStats stats;
@@ -160,7 +254,28 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
   }
 
   const int dim = 3 * num_free;
-  double cur_cost = evaluateCost(opt.cauchy_delta);
+  std::vector<double> loop_delta_scale;
+  computePcmLoopWeights(nodes_.size(), edges_, loop_delta_scale);
+
+  auto eval_weighted_cost = [&]() {
+      double total = 0.0;
+      for (std::size_t ei = 0; ei < edges_.size(); ++ei) {
+        const auto & edge = edges_[ei];
+        const double sc = loop_delta_scale[ei];
+        if (edge.is_loop_closure && sc <= 0.0) {
+          continue;
+        }
+        const Eigen::Vector3d e = edgeError(
+          nodes_[static_cast<std::size_t>(edge.from_id)].pose,
+          nodes_[static_cast<std::size_t>(edge.to_id)].pose,
+          edge.measurement);
+        const double e_omega_e = std::max(0.0, e.dot(edge.information * e));
+        total += robustCost(e_omega_e, edge.is_loop_closure, opt.cauchy_delta * sc);
+      }
+      return total;
+    };
+
+  double cur_cost = eval_weighted_cost();
   stats.initial_cost = cur_cost;
   stats.final_cost = cur_cost;
 
@@ -177,7 +292,12 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
     Eigen::VectorXd b = Eigen::VectorXd::Zero(dim);
     Eigen::VectorXd diag_h = Eigen::VectorXd::Zero(dim);
 
-    for (const auto & edge : edges_) {
+    for (std::size_t ei = 0; ei < edges_.size(); ++ei) {
+      const auto & edge = edges_[ei];
+      const double sc = loop_delta_scale[ei];
+      if (edge.is_loop_closure && sc <= 0.0) {
+        continue;
+      }
       const int id_i = edge.from_id;
       const int id_j = edge.to_id;
       const Pose2 & pi = nodes_[static_cast<std::size_t>(id_i)].pose;
@@ -185,7 +305,7 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
 
       const Eigen::Vector3d e = edgeError(pi, pj, edge.measurement);
       const double e_omega_e = std::max(0.0, e.dot(edge.information * e));
-      const double w = robustWeight(e_omega_e, edge.is_loop_closure, opt.cauchy_delta);
+      const double w = robustWeight(e_omega_e, edge.is_loop_closure, opt.cauchy_delta * sc);
       const Eigen::Matrix3d Omega = w * edge.information;
 
       const double c = std::cos(pi.theta);
@@ -272,7 +392,7 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
       }
     }
 
-    const double cand_cost = evaluateCost(opt.cauchy_delta);
+    const double cand_cost = eval_weighted_cost();
     stats.iterations = iter + 1;
 
     if (cand_cost <= cur_cost + 1e-12) {
