@@ -384,9 +384,9 @@ MatchResult SubmapGrid::matchScan(
                 static_cast<unsigned>(gy) < static_cast<unsigned>(height_))
               {
                 const std::uint8_t v = p8[static_cast<std::size_t>(gy) * width_ + gx];
-                sum_u8 += (v == 255u) ? 127u : v;
+                sum_u8 += (v == 255u) ? 25u : v;
               } else {
-                sum_u8 += 127u;
+                sum_u8 += 25u;
               }
             }
             const double dist_pen = pen_w * (
@@ -412,6 +412,34 @@ MatchResult SubmapGrid::matchScan(
     best_pose, coarse_lin, coarse_ang, fine_lin, fine_ang, 2.0e-3);
 
   // Stage 2: 连续概率场 Gauss-Newton 精修（残差 r_i = 1 - P(T * p_i)，Huber 鲁棒核）
+  auto match_prob_cell = [&](int ix, int iy) -> double {
+      if (static_cast<unsigned>(ix) >= static_cast<unsigned>(width_) ||
+        static_cast<unsigned>(iy) >= static_cast<unsigned>(height_))
+      {
+        return 0.10;
+      }
+      const std::uint8_t v = p8[static_cast<std::size_t>(iy) * width_ + ix];
+      return (v == 255u) ? 0.10 : (static_cast<double>(v) * (1.0 / 254.0));
+    };
+  auto match_prob_world = [&](double wx, double wy, Eigen::Vector2d * grad) -> double {
+      const double gx = (wx - origin_x_) * inv_res - 0.5;
+      const double gy = (wy - origin_y_) * inv_res - 0.5;
+      const int ix = static_cast<int>(std::floor(gx));
+      const int iy = static_cast<int>(std::floor(gy));
+      const double fx = gx - ix;
+      const double fy = gy - iy;
+      const double p00 = match_prob_cell(ix, iy);
+      const double p10 = match_prob_cell(ix + 1, iy);
+      const double p01 = match_prob_cell(ix, iy + 1);
+      const double p11 = match_prob_cell(ix + 1, iy + 1);
+      if (grad) {
+        (*grad) <<
+          ((1.0 - fy) * (p10 - p00) + fy * (p11 - p01)) * inv_res,
+          ((1.0 - fx) * (p01 - p00) + fx * (p11 - p10)) * inv_res;
+      }
+      return (1.0 - fx) * (1.0 - fy) * p00 + fx * (1.0 - fy) * p10 +
+             (1.0 - fx) * fy * p01 + fx * fy * p11;
+    };
   Pose2 cur = best_pose;
   double lambda = 1e-3;
   Eigen::Matrix3d last_H_undamped = Eigen::Matrix3d::Zero();
@@ -433,7 +461,7 @@ MatchResult SubmapGrid::matchScan(
       const double wy = cur.y + ry;
 
       Eigen::Vector2d grad;
-      const double p = probabilityAtWorld(wx, wy, &grad);
+      const double p = match_prob_world(wx, wy, &grad);
       const double r = 1.0 - p;
       const double ar = std::abs(r);
       const double w = (ar <= huber_d) ? 1.0 : (huber_d / ar);
@@ -468,7 +496,7 @@ MatchResult SubmapGrid::matchScan(
     for (const auto & pt : scan.points) {
       const double wx = cand.x + cc * pt.x() - cs * pt.y();
       const double wy = cand.y + cs * pt.x() + cc * pt.y();
-      const double r = 1.0 - probabilityAtWorld(wx, wy, nullptr);
+      const double r = 1.0 - match_prob_world(wx, wy, nullptr);
       const double ar = std::abs(r);
       const double w = (ar <= huber_d) ? 1.0 : (huber_d / ar);
       cand_cost += w * r * r;

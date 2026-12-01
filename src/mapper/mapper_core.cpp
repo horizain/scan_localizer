@@ -285,9 +285,13 @@ MapperUpdate MapperCore::processScanWithDelta(
   const Pose2 sm_to_world = world_to_sm.inverse();
   const Pose2 prior_in_sm = world_to_sm * prior_world;
 
+  const double dth_motion = std::abs(pred_delta.theta);
   MatchOptions mopt;
   mopt.window_lin = cfg_.match_window_lin;
-  mopt.window_ang = cfg_.match_window_ang;
+  // 仅在急转弯帧（单步旋转 > 0.15 rad）适度放宽角搜索窗，平稳帧与平移窗保持完全不变
+  mopt.window_ang = (dth_motion > 0.15) ?
+    std::max(cfg_.match_window_ang, std::min(0.35, 0.35 * dth_motion + 0.12)) :
+    cfg_.match_window_ang;
   mopt.step_lin = cfg_.match_step_lin;
   mopt.step_ang = cfg_.match_step_ang;
   mopt.huber_delta = cfg_.match_huber_delta;
