@@ -469,3 +469,78 @@ TEST(MapperCoreTest, RejectsZeroOverlapScanFromWritingMapWhileKeepingPosePredict
   // 预测位姿仍应连续推进
   EXPECT_NEAR(u1.pose.x, 0.50, 1e-6);
 }
+
+
+TEST(MapperCoreTest, RecoversFromAnomalousRotationalOdomJump)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  const auto traj = sim::make_warehouse_trajectory(/*laps=*/1, /*step_m=*/0.25);
+  ASSERT_GE(traj.size(), 5u);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.005;
+  std::mt19937 rng(42);
+
+  MapperConfig cfg;
+  cfg.enable_loop_closure = false;
+  MapperCore mapper(cfg);
+
+  const Pose2 p0 = traj[0];
+  const Pose2 p1 = traj[1];
+  const Pose2 true_delta = p0.inverse() * p1;
+  (void)mapper.processScanWithDelta(0.0, sim::make_scan(wh, p0, scfg, rng), Pose2{}, false);
+  // 模拟里程计冻结缓冲后突发 +80° 错误航向跳变（真实位姿仅小步推进）
+  const Pose2 bad_odom_delta(true_delta.x, true_delta.y, 1.40);
+  const auto u1 = mapper.processScanWithDelta(
+    0.2, sim::make_scan(wh, p1, scfg, rng), bad_odom_delta, true);
+
+  EXPECT_TRUE(u1.match_accepted);
+  const Pose2 expected = mapper.keyframePose(0) * true_delta;
+  EXPECT_LT(std::hypot(u1.pose.x - expected.x, u1.pose.y - expected.y), 0.15);
+  EXPECT_LT(std::abs(wrap_angle(u1.pose.theta - expected.theta)), 0.15);
+}
+
+TEST(MapperCoreTest, LruEvictedSubmapFieldReloadsOnRevisitAndCalibratesLoopInfo)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  const auto traj = sim::make_warehouse_trajectory(/*laps=*/2, /*step_m=*/0.30);
+  ASSERT_GE(traj.size(), 90u);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.01;
+  std::mt19937 rng(123);
+
+  MapperConfig cfg;
+  cfg.async_loop_closure = false;
+  cfg.enable_loop_closure = true;
+  cfg.submap_num_scans = 24;
+  cfg.loop_min_submap_gap = 2;
+  cfg.loop_check_every_n_keyframes = 2;
+  cfg.max_cached_loop_fields = 1;  // 强制驱逐所有较早冻结子图的 MapField
+  MapperCore mapper(cfg);
+
+  Pose2 odom{};
+  for (std::size_t i = 0; i < traj.size(); ++i) {
+    if (i > 0) {
+      odom = odom * (traj[i - 1].inverse() * traj[i]);
+    }
+    (void)mapper.processScan(
+      static_cast<double>(i) * 0.1, sim::make_scan(wh, traj[i], scfg, rng), odom);
+  }
+  EXPECT_GT(mapper.numFinishedSubmaps(), 3u);
+  // 尽管 LRU 上限为 1 驱逐了早期子图场，重访起点时仍应按需重建并成功闭环
+  EXPECT_GE(mapper.numLoopClosures(), 1u);
+
+  // 同时验证闭环边信息矩阵遵循校准后的 1e-3 协方差下界（scale=0.5 时最大特征值 <= 500）
+  bool checked_loop_edge = false;
+  for (const auto & e : mapper.poseGraph().edges()) {
+    if (e.is_loop_closure) {
+      const double max_eig = e.information.eigenvalues().real().maxCoeff();
+      EXPECT_LE(max_eig, (cfg.loop_info_scale / 1.0e-3) + 1e-3);
+      checked_loop_edge = true;
+    }
+  }
+  EXPECT_TRUE(checked_loop_edge);
+}
