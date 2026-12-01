@@ -71,7 +71,9 @@ struct MapperConfig
   double match_step_ang{0.03};       // 粗搜角步长 (rad)
   double match_huber_delta{0.15};
   int match_max_iterations{15};
-  double min_match_score{0.35};      // 低于此得分回退先验预测
+  double min_match_score{0.35};            // 低于此得分回退先验预测
+  double min_match_inlier_ratio{0.05};     // 前端匹配内点率门限（拦截零重叠/图外假高分）
+  double min_write_overlap_ratio{0.15};    // 写图所需已知区域最小重叠率（保留可信扩图能力）
   bool use_anisotropic_prior_fusion{true};  // 启用各向异性先验融合（长走廊沿轴信任里程计）
   double prior_trans_var{2.5e-3};    // 单步预测平移基准方差 (m^2，σ≈5cm)
   double prior_rot_var{1.5e-3};      // 单步预测航向基准方差 (rad^2，σ≈2.2°)
@@ -156,6 +158,11 @@ struct MapperUpdate
   int total_loop_closures{0};
   int num_finished_submaps{0};
   double match_score{0.0};
+  double match_inlier_ratio{0.0};
+  double known_overlap_ratio{0.0};
+  bool match_accepted{true};
+  bool map_write_allowed{true};
+  int consecutive_match_failures{0};
   double gyro_bias{0.0};
 };
 
@@ -268,10 +275,21 @@ private:
   double gyro_bias_{0.0};
   Eigen::Matrix4d P4_{Eigen::Matrix4d::Identity()};
 
+  struct PendingGlobalLoop
+  {
+    int from_id{-1};
+    int to_id{-1};
+    Pose2 measurement{};
+  };
+
+  bool verifyGlobalLoopConsistency(const PoseEdge2D & edge);
+
   int next_submap_id_{0};
   int loop_check_counter_{0};
+  int consecutive_match_failures_{0};
   std::size_t global_loop_closures_{0};
   std::uint64_t map_version_{0};
+  std::deque<PendingGlobalLoop> pending_global_loops_;
   std::deque<SubmapRecord> active_submaps_;
   std::vector<SubmapRecord> finished_submaps_;
   std::deque<int> field_lru_order_;

@@ -230,8 +230,42 @@ TEST(MapperRegressionTest, M2CorridorRoundtripDegeneracyBounds)
       EXPECT_LT(sum_ate / static_cast<double>(n_kf), max_ate_limit);
     };
 
+  auto eval_corridor_metrics = [&](bool enable_loop) {
+      MapperConfig cfg = make_default_regression_cfg();
+      cfg.submap_num_scans = 30;
+      cfg.enable_loop_closure = enable_loop;
+      MapperCore mapper(cfg);
+      std::vector<std::size_t> kf_idx;
+      for (std::size_t i = 0; i < scans.size(); ++i) {
+        const auto upd = mapper.processScan(static_cast<double>(i) * 0.1, scans[i], odom[i]);
+        if (upd.keyframe_inserted) {kf_idx.push_back(i);}
+      }
+      (void)mapper.optimizeGraph();
+      double max_along = 0.0;
+      double max_across = 0.0;
+      double sum_ate = 0.0;
+      const std::size_t n_kf = std::min(mapper.numKeyframes(), kf_idx.size());
+      for (std::size_t k = 0; k < n_kf; ++k) {
+        const Pose2 est = mapper.keyframePose(static_cast<int>(k));
+        const Pose2 g = gt[kf_idx[k]];
+        const double ex = std::abs(est.x - g.x);
+        const double ey = std::abs(est.y - g.y);
+        max_along = std::max(max_along, ex);
+        max_across = std::max(max_across, ey);
+        sum_ate += std::hypot(ex, ey);
+      }
+      return std::tuple<double, double, double>{
+        max_along, max_across, sum_ate / static_cast<double>(std::max<std::size_t>(1u, n_kf))};
+    };
+
   check_corridor(false, 0.45, 0.25);
   check_corridor(true, 0.45, 0.20);
+  const auto [no_loop_along, no_loop_across, no_loop_ate] = eval_corridor_metrics(false);
+  const auto [loop_along, loop_across, loop_ate] = eval_corridor_metrics(true);
+  (void)no_loop_across;
+  (void)loop_across;
+  EXPECT_LE(loop_along, no_loop_along + 0.05);
+  EXPECT_LE(loop_ate, no_loop_ate + 0.02);
 }
 
 TEST(MapperRegressionTest, M3DynamicCrowdErasureBounds)

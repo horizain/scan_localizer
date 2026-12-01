@@ -86,6 +86,42 @@ Eigen::Matrix3d AsyncLoopWorker::covarianceToInfo(const Cov3 & cov, double scale
   return eig.eigenvectors() * inv_vals.asDiagonal() * eig.eigenvectors().transpose();
 }
 
+namespace
+{
+
+// 基于多束跨距弦法向结构张量计算扫描自身 2D 几何可观性比值 λ_min / λ_max（抗 1cm 测距噪声）
+double scanObservabilityRatio(const Scan & scan)
+{
+  if (scan.points.size() < 16u) {
+    return 0.0;
+  }
+  const std::size_t stride = std::max<std::size_t>(1u, scan.points.size() / 90u);
+  Eigen::Matrix2d M = Eigen::Matrix2d::Zero();
+  int used = 0;
+  for (std::size_t i = 0; i + stride < scan.points.size(); ++i) {
+    const Vec2 d = scan.points[i + stride] - scan.points[i];
+    const double len = d.norm();
+    if (len < 0.08 || len > 1.20) {
+      continue;
+    }
+    const Vec2 n(-d.y() / len, d.x() / len);
+    M.noalias() += n * n.transpose();
+    ++used;
+  }
+  if (used < 12) {
+    return 0.0;
+  }
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig(M);
+  if (eig.info() != Eigen::Success) {
+    return 0.0;
+  }
+  const double lmin = std::max(0.0, eig.eigenvalues()(0));
+  const double lmax = std::max(1e-6, eig.eigenvalues()(1));
+  return lmin / lmax;
+}
+
+}  // namespace
+
 bool AsyncLoopWorker::isWellConditionedCov(const Cov3 & cov, double max_eig)
 {
   const Eigen::Matrix2d cov_block = cov.topLeftCorner(2, 2);
@@ -161,22 +197,47 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
     }
   }
 
-  // Pass 1: 快速局部宽窗闭环（仅检查在局部搜索半径内的候选子图）
-  for (const auto & cand : job.candidates) {
-    if (!cand.local_window_eligible || !cand.field || !cand.field->valid()) {
-      continue;
+  // 物理退化拦截：仅含平行侧墙的 1D 退化扫描不得建立全秩 2D 闭环边（避免子图截断边界假刚度）
+  const double scan_obs_ratio = scanObservabilityRatio(job.scan);
+  const bool local_obs_ok = (scan_obs_ratio >= 0.08);
+  const bool global_obs_ok = (scan_obs_ratio >= 0.18);
+
+  // Pass 1: 局部宽窗多候选择优（在预算内跨候选比较综合质量，避免首个弱候选早停）
+  if (local_obs_ok) {
+    const int max_eval = std::max(1, job.max_local_candidates_eval);
+    int evaluated = 0;
+    double best_quality = -1.0;
+    LoopWorkerResult best_local;
+    for (const auto & cand : job.candidates) {
+      if (!cand.local_window_eligible || !cand.field || !cand.field->valid()) {
+        continue;
+      }
+      if (evaluated >= max_eval) {
+        break;
+      }
+      ++evaluated;
+      const MatchResult mr = local_matcher.match(
+        *cand.field, cand.prior_in_sm, job.scan, job.match_opt);
+      LoopWorkerResult saved = res;
+      res.found = false;
+      if (accept_match(
+          cand, mr, job.min_score, job.min_inlier_ratio, job.min_visibility, false))
+      {
+        const double q = res.score + 0.25 * res.visibility;
+        if (q > best_quality) {
+          best_quality = q;
+          best_local = res;
+        }
+      }
+      res = std::move(saved);
     }
-    const MatchResult mr = local_matcher.match(
-      *cand.field, cand.prior_in_sm, job.scan, job.match_opt);
-    if (accept_match(
-        cand, mr, job.min_score, job.min_inlier_ratio, job.min_visibility, false))
-    {
-      break;
+    if (best_local.found) {
+      res = std::move(best_local);
     }
   }
 
   // Pass 2: 大漂移无先验 B&B 全局重定位兜底（按与当前先验由近及远排序，在预算内触发）
-  if (!res.found && job.allow_global_fallback && job.global_max_candidates > 0) {
+  if (global_obs_ok && !res.found && job.allow_global_fallback && job.global_max_candidates > 0) {
     std::vector<std::size_t> order(job.candidates.size());
     for (std::size_t i = 0; i < order.size(); ++i) {
       order[i] = i;

@@ -89,6 +89,9 @@ public:
   double probabilityAtWorld(
     double wx, double wy, Eigen::Vector2d * grad = nullptr) const;
 
+  // 计算扫描端点落在已观测栅格（prob_u8 != 255）内的比例 [0, 1]
+  double computeKnownOverlapRatio(const Pose2 & pose_in_world, const Scan & scan) const;
+
   // 两级 Scan-to-Submap 配准：粗窗 Correlative 捕获 → 概率场 Gauss-Newton 精修
   MatchResult matchScan(
     const Pose2 & prior, const Scan & scan, const MatchOptions & opt) const;

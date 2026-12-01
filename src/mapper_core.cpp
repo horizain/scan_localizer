@@ -74,7 +74,9 @@ void MapperCore::reset()
   P4_(3, 3) = std::max(1e-6, cfg_.gyro_bias_init_var);
   next_submap_id_ = 0;
   loop_check_counter_ = 0;
+  consecutive_match_failures_ = 0;
   global_loop_closures_ = 0;
+  pending_global_loops_.clear();
   active_submaps_.clear();
   finished_submaps_.clear();
   field_lru_order_.clear();
@@ -232,6 +234,11 @@ MapperUpdate MapperCore::processScanWithDelta(
     out.keyframe_inserted = true;
     out.keyframe_id = kf_id;
     out.match_score = 1.0;
+    out.match_inlier_ratio = 1.0;
+    out.known_overlap_ratio = 1.0;
+    out.match_accepted = true;
+    out.map_write_allowed = true;
+    out.consecutive_match_failures = 0;
     out.gyro_bias = gyro_bias_;
     return out;
   }
@@ -293,9 +300,16 @@ MapperUpdate MapperCore::processScanWithDelta(
   }
 
   const MatchResult mr = primary_sm.grid->matchScan(prior_in_sm, scan, mopt);
+  const double known_overlap = primary_sm.grid->computeKnownOverlapRatio(
+    mr.valid ? mr.pose : prior_in_sm, scan);
   Pose2 est_world = prior_world;
   Cov3 match_cov = Cov3::Identity() * 0.04;
-  const bool match_ok = mr.valid && mr.score >= cfg_.min_match_score;
+  const bool match_ok =
+    mr.valid &&
+    mr.score >= cfg_.min_match_score &&
+    mr.inlier_ratio >= cfg_.min_match_inlier_ratio &&
+    known_overlap >= cfg_.min_write_overlap_ratio;
+  consecutive_match_failures_ = match_ok ? 0 : (consecutive_match_failures_ + 1);
   if (match_ok) {
     const Pose2 obs_world = sm_to_world * mr.pose;
     const double rc = std::cos(sm_to_world.theta);
@@ -361,13 +375,19 @@ MapperUpdate MapperCore::processScanWithDelta(
     P4_ = P4_pred;
   }
   out.match_score = mr.score;
+  out.match_inlier_ratio = mr.inlier_ratio;
+  out.known_overlap_ratio = known_overlap;
+  out.match_accepted = match_ok;
+  out.consecutive_match_failures = consecutive_match_failures_;
 
   current_pose_ = est_world;
   out.pose = current_pose_;
   out.gyro_bias = gyro_bias_;
 
-  // 2. 关键帧门控：未达位移/转角门限则仅跟踪不插入
-  if (!shouldInsertKeyframe(current_pose_)) {
+  // 2. 独立写图门控与关键帧门控：匹配失败或已知区域重叠不足时仅输出预测位姿，禁止写图污染
+  const bool allow_map_write = match_ok && (known_overlap >= cfg_.min_write_overlap_ratio);
+  out.map_write_allowed = allow_map_write;
+  if (!allow_map_write || !shouldInsertKeyframe(current_pose_)) {
     out.total_loop_closures = static_cast<int>(graph_.numLoopEdges());
     out.num_finished_submaps = static_cast<int>(finished_submaps_.size());
     return out;
@@ -686,6 +706,40 @@ std::vector<PendingSubmapBuild> MapperCore::takePendingSubmapBuilds()
   return out;
 }
 
+bool MapperCore::verifyGlobalLoopConsistency(const PoseEdge2D & edge)
+{
+  // 全局闭环兜底要求至少两条近邻关键帧闭环成对几何一致
+  // （拦截对称走廊单帧 180° 假闭环）
+  const Pose2 cur_from = graph_.nodePose(edge.from_id);
+  const Pose2 cur_to = graph_.nodePose(edge.to_id);
+  const Pose2 pred_to_world = cur_from * edge.measurement;
+  const Pose2 corr_new = pred_to_world * cur_to.inverse();
+
+  bool confirmed = false;
+  for (const auto & prev : pending_global_loops_) {
+    if (prev.to_id == edge.to_id) {
+      continue;
+    }
+    if (std::abs(edge.to_id - prev.to_id) > 25) {
+      continue;
+    }
+    const Pose2 prev_from = graph_.nodePose(prev.from_id);
+    const Pose2 prev_to = graph_.nodePose(prev.to_id);
+    const Pose2 prev_pred_to = prev_from * prev.measurement;
+    const Pose2 corr_prev = prev_pred_to * prev_to.inverse();
+    const Pose2 diff = corr_prev.inverse() * corr_new;
+    if (std::hypot(diff.x, diff.y) <= 0.50 && std::abs(wrap_angle(diff.theta)) <= 0.20) {
+      confirmed = true;
+      break;
+    }
+  }
+  pending_global_loops_.push_back({edge.from_id, edge.to_id, edge.measurement});
+  while (pending_global_loops_.size() > 12u) {
+    pending_global_loops_.pop_front();
+  }
+  return confirmed;
+}
+
 int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & results)
 {
   // 1. 回挂后台已构建完成的子图 MapField
@@ -718,6 +772,9 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
       static_cast<std::size_t>(e.to_id) < graph_.numNodes() &&
       e.from_id != e.to_id)
     {
+      if (r.used_global_fallback && !verifyGlobalLoopConsistency(e)) {
+        continue;
+      }
       graph_.addEdge(e);
       ++added;
       if (r.used_global_fallback) {
@@ -778,6 +835,9 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, bool allow_global_fallback)
   const LoopWorkerResult res =
     AsyncLoopWorker::evaluateJob(job, *loop_matcher_, *loop_fine_matcher_);
   if (!res.found) {
+    return 0;
+  }
+  if (res.used_global_fallback && !verifyGlobalLoopConsistency(res.edge)) {
     return 0;
   }
   graph_.addEdge(res.edge);

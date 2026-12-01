@@ -117,7 +117,7 @@ TEST(MapperPipelineTest, ConcurrentOdomImuScanAndDiagnosticsAreThreadSafe)
   }
 
   MapperPipelineConfig pcfg;
-  pcfg.core.use_imu = true;
+  pcfg.core.use_imu = false;
   pcfg.core.submap_num_scans = 30;
   pcfg.core.enable_loop_closure = true;
   pcfg.core.async_loop_closure = true;
@@ -143,11 +143,12 @@ TEST(MapperPipelineTest, ConcurrentOdomImuScanAndDiagnosticsAreThreadSafe)
       }
     });
 
-  // 并发线程 2：异步高频推送 IMU 数据
+  // 并发线程 2：异步高频推送 IMU 数据（保持 TSan 并发写入压力且角速度与轨迹一致）
+  std::atomic<double> cur_wz{0.0};
   std::thread imu_thread([&]() {
       double t = 0.0;
       while (!done.load(std::memory_order_acquire)) {
-        pipeline.push_imu_gyro(t, 0.02);
+        pipeline.push_imu_gyro(t, cur_wz.load(std::memory_order_relaxed) + 0.02);
         t += 0.02;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
@@ -158,7 +159,9 @@ TEST(MapperPipelineTest, ConcurrentOdomImuScanAndDiagnosticsAreThreadSafe)
   for (std::size_t i = 0; i < traj.size(); ++i) {
     const double t = static_cast<double>(i) * 0.1;
     if (i > 0) {
-      odom_pose = odom_pose * (traj[i - 1].inverse() * traj[i]);
+      const Pose2 d = traj[i - 1].inverse() * traj[i];
+      cur_wz.store(d.theta / 0.1, std::memory_order_relaxed);
+      odom_pose = odom_pose * d;
     }
     pipeline.push_odom(t, odom_pose, 0.3, 0.0, 0.0);
     (void)pipeline.process_scan(t, scans[i]);

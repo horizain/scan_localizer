@@ -240,6 +240,50 @@ void SubmapGrid::insertScan(const Pose2 & pose_in_world, const Scan & scan)
   ++num_inserts_;
 }
 
+double SubmapGrid::computeKnownOverlapRatio(
+  const Pose2 & pose_in_world, const Scan & scan) const
+{
+  if (empty() || scan.points.empty()) {
+    return 0.0;
+  }
+  const double inv_res = 1.0 / cfg_.resolution;
+  const double c = std::cos(pose_in_world.theta);
+  const double s = std::sin(pose_in_world.theta);
+  int known = 0;
+  int valid = 0;
+  for (const auto & pt : scan.points) {
+    if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {
+      continue;
+    }
+    ++valid;
+    const double wx = pose_in_world.x + c * pt.x() - s * pt.y();
+    const double wy = pose_in_world.y + s * pt.x() + c * pt.y();
+    const int ix = static_cast<int>(std::floor((wx - origin_x_) * inv_res));
+    const int iy = static_cast<int>(std::floor((wy - origin_y_) * inv_res));
+    bool near_known = false;
+    for (int dy = -2; dy <= 2 && !near_known; ++dy) {
+      const int ny = iy + dy;
+      if (static_cast<unsigned>(ny) >= static_cast<unsigned>(height_)) {
+        continue;
+      }
+      const std::size_t row = static_cast<std::size_t>(ny) * static_cast<std::size_t>(width_);
+      for (int dx = -2; dx <= 2; ++dx) {
+        const int nx = ix + dx;
+        if (static_cast<unsigned>(nx) < static_cast<unsigned>(width_) &&
+          prob_u8_[row + static_cast<std::size_t>(nx)] != 255u)
+        {
+          near_known = true;
+          break;
+        }
+      }
+    }
+    if (near_known) {
+      ++known;
+    }
+  }
+  return (valid > 0) ? (static_cast<double>(known) / static_cast<double>(valid)) : 0.0;
+}
+
 double SubmapGrid::probabilityAtCell(int ix, int iy) const
 {
   if (ix < 0 || iy < 0 || ix >= width_ || iy >= height_) {
@@ -451,7 +495,20 @@ MatchResult SubmapGrid::matchScan(
     const double wy = cur.y + s * pt.x() + c * pt.y();
     const double p = probabilityAtWorld(wx, wy, nullptr);
     final_score += p;
-    if (p >= cfg_.occ_thresh) {
+    bool hit_inlier = (p >= 0.53);
+    if (!hit_inlier) {
+      const int nix = static_cast<int>(std::floor((wx - origin_x_) * inv_res));
+      const int niy = static_cast<int>(std::floor((wy - origin_y_) * inv_res));
+      for (int dy = -1; dy <= 1 && !hit_inlier; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+          if (probabilityAtCell(nix + dx, niy + dy) >= cfg_.occ_thresh) {
+            hit_inlier = true;
+            break;
+          }
+        }
+      }
+    }
+    if (hit_inlier) {
       ++inliers;
     }
   }
