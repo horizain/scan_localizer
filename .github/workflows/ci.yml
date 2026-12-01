@@ -11,6 +11,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint-fast:
+    name: Lint (Fast)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run fast pre-push lint checks
+        run: bash ./tools/check_lint.sh
+
   standalone-core-and-docs:
     name: Core Unit Tests & Blackbox Tool
     runs-on: ubuntu-24.04

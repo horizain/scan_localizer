@@ -315,6 +315,7 @@ if(BUILD_TESTING)
     # Exclude uncrustify (fragile on C++20 continuation indentation);
     # use repo .clang-format + tools/check_lint.sh and keep cpplint/flake8/etc.
     list(APPEND AMENT_LINT_AUTO_EXCLUDE ament_cmake_uncrustify)
+    set(ament_cmake_cpplint_MAX_LINE_LENGTH 120)
     ament_lint_auto_find_test_dependencies()
     find_package(ament_cmake_gtest REQUIRED)
   else()
