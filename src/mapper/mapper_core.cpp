@@ -26,6 +26,99 @@
 namespace sloc
 {
 
+namespace
+{
+
+// 旋转不变 2D 激光几何描述子（25 维，L2 归一化）：
+//   [0..15]: 16 环径向距离直方图（0~16 m，每环 1 m，完全旋转不变）
+//   [16..24]: 36 扇区均值测距的 DFT 幅值谱 |D_0|..|D_8|（由圆移位定理严格旋转不变）
+MapperCore::ScanDescriptor computeScanDescriptor(const Scan & scan)
+{
+  MapperCore::ScanDescriptor desc{};
+  desc.fill(0.0f);
+  if (scan.points.empty()) {
+    return desc;
+  }
+  constexpr double kMaxR = 16.0;
+  constexpr int kRings = 16;
+  constexpr int kSectors = 36;
+  std::array<float, kRings> ring_hist{};
+  ring_hist.fill(0.0f);
+  std::array<float, kSectors> sector_sum{};
+  std::array<int, kSectors> sector_cnt{};
+  sector_sum.fill(0.0f);
+  sector_cnt.fill(0);
+
+  const double inv_n = 1.0 / static_cast<double>(scan.points.size());
+  for (const auto & pt : scan.points) {
+    const double r = std::hypot(pt.x(), pt.y());
+    if (r < 0.05) {
+      continue;
+    }
+    const double rc = std::min(r, kMaxR - 1e-4);
+    const int rb = std::clamp(static_cast<int>(rc), 0, kRings - 1);
+    ring_hist[static_cast<std::size_t>(rb)] += static_cast<float>(inv_n);
+
+    double ang = std::atan2(pt.y(), pt.x());
+    if (ang < 0.0) {
+      ang += 2.0 * kPi;
+    }
+    const int sb = std::clamp(
+      static_cast<int>(ang * (static_cast<double>(kSectors) / (2.0 * kPi))),
+      0, kSectors - 1);
+    sector_sum[static_cast<std::size_t>(sb)] += static_cast<float>(rc / kMaxR);
+    sector_cnt[static_cast<std::size_t>(sb)] += 1;
+  }
+
+  std::array<double, kSectors> sector_r{};
+  for (int m = 0; m < kSectors; ++m) {
+    sector_r[static_cast<std::size_t>(m)] = (sector_cnt[static_cast<std::size_t>(m)] > 0) ?
+      (static_cast<double>(sector_sum[static_cast<std::size_t>(m)]) /
+      static_cast<double>(sector_cnt[static_cast<std::size_t>(m)])) : 0.0;
+  }
+
+  for (int i = 0; i < kRings; ++i) {
+    desc[static_cast<std::size_t>(i)] = ring_hist[static_cast<std::size_t>(i)];
+  }
+  constexpr double kTwoPiOverM = 2.0 * kPi / static_cast<double>(kSectors);
+  for (int k = 0; k < 9; ++k) {
+    double re = 0.0;
+    double im = 0.0;
+    for (int m = 0; m < kSectors; ++m) {
+      const double phi = kTwoPiOverM * static_cast<double>(k * m);
+      re += sector_r[static_cast<std::size_t>(m)] * std::cos(phi);
+      im -= sector_r[static_cast<std::size_t>(m)] * std::sin(phi);
+    }
+    desc[static_cast<std::size_t>(kRings + k)] =
+      static_cast<float>(std::hypot(re, im) / static_cast<double>(kSectors));
+  }
+
+  double norm2 = 0.0;
+  for (float v : desc) {
+    norm2 += static_cast<double>(v) * static_cast<double>(v);
+  }
+  if (norm2 > 1e-12) {
+    const float inv_norm = static_cast<float>(1.0 / std::sqrt(norm2));
+    for (float & v : desc) {
+      v *= inv_norm;
+    }
+  }
+  return desc;
+}
+
+double descriptorCosineSim(
+  const MapperCore::ScanDescriptor & a,
+  const MapperCore::ScanDescriptor & b)
+{
+  double dot = 0.0;
+  for (std::size_t i = 0; i < MapperCore::kDescriptorDim; ++i) {
+    dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+  }
+  return std::clamp(dot, 0.0, 1.0);
+}
+
+}  // namespace
+
 MapperCore::MapperCore(const MapperConfig & cfg)
 : cfg_(cfg)
 {
@@ -210,6 +303,7 @@ MapperUpdate MapperCore::processScanWithDelta(
     sm.anchor_pose_at_creation = current_pose_;
     sm.grid = std::make_shared<SubmapGrid>(sm.id, current_pose_, cfg_.submap);
     sm.grid->insertScan(current_pose_, scan);
+    sm.descriptors.push_back(computeScanDescriptor(scan));
     active_submaps_.push_back(std::move(sm));
 
     keyframes_.push_back({kf_id, stamp_s, active_submaps_.front().id, scan});
@@ -242,6 +336,7 @@ MapperUpdate MapperCore::processScanWithDelta(
     sm.anchor_pose_at_creation = current_pose_;
     sm.grid = std::make_shared<SubmapGrid>(sm.id, current_pose_, cfg_.submap);
     sm.grid->insertScan(current_pose_, scan);
+    sm.descriptors.push_back(computeScanDescriptor(scan));
     active_submaps_.push_back(std::move(sm));
 
     keyframes_.push_back({kf_id, stamp_s, active_submaps_.front().id, scan});
@@ -499,11 +594,18 @@ MapperUpdate MapperCore::processScanWithDelta(
   graph_.addEdge(odom_edge);
 
   // 4. 更新全部活跃子图（双活跃交叠机制）
+  const ScanDescriptor kf_desc = computeScanDescriptor(scan);
   for (auto & sm : active_submaps_) {
     const Pose2 sm_anchor_now = graph_.nodePose(sm.anchor_kf_id);
     const Pose2 pose_in_sm =
       sm.anchor_pose_at_creation * (sm_anchor_now.inverse() * current_pose_);
     sm.grid->insertScan(pose_in_sm, scan);
+    const int n_ins = sm.grid->numInserts();
+    if (sm.descriptors.size() < 2u && n_ins >= cfg_.submap_num_scans / 2) {
+      sm.descriptors.push_back(kf_desc);
+    } else if (sm.descriptors.size() < 3u && n_ins >= cfg_.submap_num_scans) {
+      sm.descriptors.push_back(kf_desc);
+    }
   }
 
   keyframes_.push_back({kf_id, stamp_s, active_submaps_.front().id, scan});
@@ -520,6 +622,7 @@ MapperUpdate MapperCore::processScanWithDelta(
     next_sm.anchor_pose_at_creation = current_pose_;
     next_sm.grid = std::make_shared<SubmapGrid>(next_sm.id, current_pose_, cfg_.submap);
     next_sm.grid->insertScan(current_pose_, scan);
+    next_sm.descriptors.push_back(computeScanDescriptor(scan));
     active_submaps_.push_back(std::move(next_sm));
   }
 
@@ -676,6 +779,7 @@ bool MapperCore::buildLoopJob(
   out = LoopJob{};
   out.kf_id = kf_id;
   out.scan = keyframes_[static_cast<std::size_t>(kf_id)].scan;
+  const ScanDescriptor query_desc = computeScanDescriptor(out.scan);
   out.match_opt.window_lin = cfg_.loop_window_lin;
   out.match_opt.window_ang = cfg_.loop_window_ang;
   out.match_opt.step_lin = cfg_.loop_step_lin;
@@ -704,6 +808,7 @@ bool MapperCore::buildLoopJob(
   out.global_min_peak_margin = cfg_.global_loop_min_peak_margin;
   out.global_max_candidates = cfg_.global_loop_max_candidates;
   out.global_min_submap_sep = cfg_.global_loop_min_submap_sep;
+  out.global_min_descriptor_sim = cfg_.global_loop_min_descriptor_sim;
 
   struct DistCand
   {
@@ -775,6 +880,11 @@ bool MapperCore::buildLoopJob(
     snap.local_window_eligible = local_ok;
     snap.dist_to_prior = dist;
     snap.submap_gap = cur_sm_id - sm.id;
+    double best_dsim = 0.0;
+    for (const auto & sd : sm.descriptors) {
+      best_dsim = std::max(best_dsim, descriptorCosineSim(query_desc, sd));
+    }
+    snap.descriptor_sim = best_dsim;
     for (const auto & pg : pending_global_loops_) {
       if (pg.from_id == sm.anchor_kf_id && std::abs(kf_id - pg.to_id) <= 25) {
         snap.pending_global_confirm = true;

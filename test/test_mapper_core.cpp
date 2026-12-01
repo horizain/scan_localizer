@@ -654,3 +654,65 @@ TEST(MapperCoreTest, GlobalCandidateSchedulingDispersesTopologyAndHonorsConfirmO
   EXPECT_TRUE(r3.used_global_fallback);
   EXPECT_EQ(r3.edge.from_id, 0);
 }
+
+TEST(MapperCoreTest, GlobalDescriptorRecallSurfacesDistantOuterLoopSubmap)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  const auto corr = sim::make_corridor(0.05);
+  auto wh_field = std::make_shared<MapField>();
+  ASSERT_TRUE(wh_field->build(wh, 0.20));
+  auto decoy_field = std::make_shared<MapField>();
+  ASSERT_TRUE(decoy_field->build(corr, 0.20));
+
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.01;
+  std::mt19937 rng(888);
+  const Pose2 true_pose(6.0, 5.0, 0.4);
+  const Scan scan = sim::make_scan(wh, true_pose, scfg, rng);
+
+  // 构造 4 个拓扑分散但更近的干扰子图 (sm40, sm35, sm30, sm25) + 排第 5 的高相似大外环起点 (sm0)
+  LoopJob job;
+  job.kf_id = 800;
+  job.scan = scan;
+  job.allow_global_fallback = true;
+  job.global_max_candidates = 3;
+  job.global_min_submap_sep = 4;
+  job.global_min_descriptor_sim = 0.92;
+  job.global_max_time_ms = 200.0;
+  job.global_min_score = 0.65;
+  job.global_min_inlier_ratio = 0.60;
+  job.global_min_visibility = 0.70;
+  job.global_min_peak_margin = 0.02;
+
+  for (int i = 0; i < 4; ++i) {
+    LoopCandidateSnapshot decoy;
+    decoy.submap_id = 40 - i * 5;
+    decoy.anchor_kf_id = 600 - i * 50;
+    decoy.local_window_eligible = false;
+    decoy.dist_to_prior = 4.0 + static_cast<double>(i) * 1.5;
+    decoy.submap_gap = 10 + i * 5;
+    decoy.descriptor_sim = 0.65;
+    decoy.field = decoy_field;
+    job.candidates.push_back(decoy);
+  }
+  LoopCandidateSnapshot sm0;
+  sm0.submap_id = 0;
+  sm0.anchor_kf_id = 0;
+  sm0.local_window_eligible = false;
+  sm0.dist_to_prior = 14.0;
+  sm0.submap_gap = 45;
+  sm0.descriptor_sim = 0.98;  // 旋转不变描述子高相似
+  sm0.field = wh_field;
+  job.candidates.push_back(sm0);
+
+  auto fine = std::make_shared<FieldGnMatcher>();
+  ComposedMatcher local_matcher(std::make_shared<CorrelativeMatcher>(), fine);
+
+  // 即便所有干扰子图都满足拓扑分散且距离更近，高置信描述子召回名额仍能将 sm0 拉进第 2 顺位命中
+  const LoopWorkerResult r = AsyncLoopWorker::evaluateJob(job, local_matcher, *fine);
+  EXPECT_TRUE(r.found);
+  EXPECT_TRUE(r.used_global_fallback);
+  EXPECT_EQ(r.edge.from_id, 0);
+}

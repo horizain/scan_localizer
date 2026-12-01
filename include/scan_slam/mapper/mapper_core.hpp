@@ -26,6 +26,7 @@
 //            scan_localizer 加载定位。
 // ============================================================================
 #include <cstddef>
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <unordered_map>
@@ -113,6 +114,7 @@ struct MapperConfig
   double global_loop_min_peak_margin{0.04};
   int global_loop_max_candidates{3};
   int global_loop_min_submap_sep{4};         // 全局 B&B 候选拓扑分散最小子图间隔
+  double global_loop_min_descriptor_sim{0.92};  // 描述子召回保底名额最小余弦相似度
 
   // 位姿图权重与优化器参数
   double odom_info_xy{100.0};        // 相邻帧里程计/前端平移信息权重
@@ -173,6 +175,9 @@ struct MapperUpdate
 class MapperCore
 {
 public:
+  static constexpr std::size_t kDescriptorDim = 25u;
+  using ScanDescriptor = std::array<float, kDescriptorDim>;
+
   explicit MapperCore(const MapperConfig & cfg = {});
 
   void reset();
@@ -253,6 +258,7 @@ private:
     std::shared_ptr<SubmapGrid> grid;
     std::shared_ptr<MapField> field;  // 冻结后填充
     bool build_dispatched{false};
+    std::vector<ScanDescriptor> descriptors;  // 子图起/中/末代表关键帧的旋转不变几何描述子
   };
 
   Scan preprocessScan(const Scan & raw_scan) const;
