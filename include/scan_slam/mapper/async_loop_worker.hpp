@@ -59,6 +59,8 @@ struct LoopCandidateSnapshot
   Pose2 prior_in_sm{};
   bool local_window_eligible{true};  // true 表示在局部搜索半径内，优先走宽窗路径
   double dist_to_prior{0.0};         // 与当前位姿距离，供 Pass 2 全局 B&B 优先排序
+  int submap_gap{0};                 // 当前子图与候选子图的拓扑间隔
+  bool pending_global_confirm{false};  // 该子图存在待二帧确认的全局闭环候选
   std::shared_ptr<const MapField> field;
 };
 
@@ -90,6 +92,7 @@ struct LoopJob
 
   // 大漂移无先验 B&B 全局闭环兜底参数（仅在局部宽窗未命中时触发）
   bool allow_global_fallback{false};
+  bool global_confirm_only{false};
   int global_beams_subsample{3};
   double global_max_time_ms{60.0};
   double global_min_score{0.70};
@@ -97,6 +100,7 @@ struct LoopJob
   double global_min_visibility{0.80};
   double global_min_peak_margin{0.04};
   int global_max_candidates{3};
+  int global_min_submap_sep{4};
 
   // 后台异步构建冻结子图 MapField 与异步位姿图求解快照（彻底移出前端主线程）
   std::vector<PendingSubmapBuild> pending_submap_builds;

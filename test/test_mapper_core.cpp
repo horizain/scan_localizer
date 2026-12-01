@@ -544,3 +544,113 @@ TEST(MapperCoreTest, LruEvictedSubmapFieldReloadsOnRevisitAndCalibratesLoopInfo)
   }
   EXPECT_TRUE(checked_loop_edge);
 }
+
+TEST(MapperCoreTest, GlobalLoopCadenceDecoupledFromLocalCheckFrequency)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  const auto traj = sim::make_warehouse_trajectory(/*laps=*/1, /*step_m=*/0.30);
+  ASSERT_GE(traj.size(), 60u);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.01;
+  std::mt19937 rng(321);
+
+  MapperConfig cfg;
+  cfg.async_loop_closure = true;
+  cfg.enable_loop_closure = true;
+  cfg.enable_global_loop_fallback = true;
+  cfg.submap_num_scans = 10;
+  cfg.loop_check_every_n_keyframes = 1;
+  cfg.global_loop_every_n_checks = 2;       // 旧耦合方式会每 2 个关键帧触发一次
+  cfg.global_loop_every_n_keyframes = 12;   // 解耦后应按 12 关键帧固定间隔触发
+  MapperCore mapper(cfg);
+
+  Pose2 odom{};
+  std::vector<int> global_trigger_kfs;
+  for (std::size_t i = 0; i < 60u; ++i) {
+    if (i > 0) {
+      odom = odom * (traj[i - 1].inverse() * traj[i]);
+    }
+    const auto u = mapper.processScan(
+      static_cast<double>(i) * 0.1, sim::make_scan(wh, traj[i], scfg, rng), odom);
+    if (u.loop_check_due && u.global_loop_check_due) {
+      global_trigger_kfs.push_back(u.keyframe_id);
+    }
+  }
+  ASSERT_GE(global_trigger_kfs.size(), 2u);
+  for (std::size_t i = 1u; i < global_trigger_kfs.size(); ++i) {
+    EXPECT_GE(global_trigger_kfs[i] - global_trigger_kfs[i - 1u], 12);
+  }
+}
+
+TEST(MapperCoreTest, GlobalCandidateSchedulingDispersesTopologyAndHonorsConfirmOnly)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  const auto corr = sim::make_corridor(0.05);
+  auto wh_field = std::make_shared<MapField>();
+  ASSERT_TRUE(wh_field->build(wh, 0.20));
+  auto decoy_field = std::make_shared<MapField>();
+  ASSERT_TRUE(decoy_field->build(corr, 0.20));
+
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.01;
+  std::mt19937 rng(777);
+  const Pose2 true_pose(6.0, 5.0, 0.4);
+  const Scan scan = sim::make_scan(wh, true_pose, scfg, rng);
+
+  // 构造 5 个更近的连续尾部子图 (sm25..sm21) + 排在第 6 位的真实大外环起点子图 (sm0)
+  LoopJob job;
+  job.kf_id = 500;
+  job.scan = scan;
+  job.allow_global_fallback = true;
+  job.global_max_candidates = 3;
+  job.global_min_submap_sep = 4;
+  job.global_max_time_ms = 200.0;
+  job.global_min_score = 0.65;
+  job.global_min_inlier_ratio = 0.60;
+  job.global_min_visibility = 0.70;
+  job.global_min_peak_margin = 0.02;
+
+  for (int i = 0; i < 5; ++i) {
+    LoopCandidateSnapshot decoy;
+    decoy.submap_id = 25 - i;
+    decoy.anchor_kf_id = 400 - i * 15;
+    decoy.local_window_eligible = (i < 2);  // sm25, sm24 在局部窗内先失败
+    decoy.dist_to_prior = 2.0 + static_cast<double>(i) * 1.2;
+    decoy.submap_gap = 2 + i;
+    decoy.field = decoy_field;
+    job.candidates.push_back(decoy);
+  }
+  LoopCandidateSnapshot sm0;
+  sm0.submap_id = 0;
+  sm0.anchor_kf_id = 0;
+  sm0.local_window_eligible = false;
+  sm0.dist_to_prior = 9.6;
+  sm0.submap_gap = 27;
+  sm0.field = wh_field;
+  job.candidates.push_back(sm0);
+
+  auto fine = std::make_shared<FieldGnMatcher>();
+  ComposedMatcher local_matcher(std::make_shared<CorrelativeMatcher>(), fine);
+
+  // 1) 拓扑分散采样 + Pass 1 已检近邻去重后，sm0 即使排在第 6 位也能进入前 3 名额并命中
+  const LoopWorkerResult r1 = AsyncLoopWorker::evaluateJob(job, local_matcher, *fine);
+  EXPECT_TRUE(r1.found);
+  EXPECT_TRUE(r1.used_global_fallback);
+  EXPECT_EQ(r1.edge.from_id, 0);
+
+  // 2) global_confirm_only=true 且无 pending_global_confirm 时，不得消耗全局 B&B 预算
+  job.global_confirm_only = true;
+  const LoopWorkerResult r2 = AsyncLoopWorker::evaluateJob(job, local_matcher, *fine);
+  EXPECT_FALSE(r2.found);
+
+  // 3) 仅标记 sm0 为 pending_global_confirm 后，global_confirm_only 应立即定向命中 sm0
+  job.candidates.back().pending_global_confirm = true;
+  const LoopWorkerResult r3 = AsyncLoopWorker::evaluateJob(job, local_matcher, *fine);
+  EXPECT_TRUE(r3.found);
+  EXPECT_TRUE(r3.used_global_fallback);
+  EXPECT_EQ(r3.edge.from_id, 0);
+}
