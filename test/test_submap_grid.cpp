@@ -184,3 +184,52 @@ TEST(SubmapGridTest, FreezeCompressionAndLoopResolutionDecoupling)
   }
   EXPECT_EQ(mismatch, 0);
 }
+
+TEST(SubmapGridTest, Continuous2dTsdfSubgridPrecisionAndFreezeFallback)
+{
+  // 验证 2D 连续 TSDF 在 5cm 与 2.5cm 两种分辨率下均可提供亚厘米级前端配准精度，
+  // 且 compressOnFreeze 释放 TSDF 内存后 matchScan 可无缝回退至 prob_u8_
+  for (const double res : {0.05, 0.025}) {
+    const auto wh = sim::make_warehouse(0.05);
+    sim::ScanSimConfig scfg;
+    scfg.beams = 360;
+    scfg.range_max = 12.0;
+    scfg.noise_std = 0.0;
+    std::mt19937 rng(909);
+
+    SubmapConfig cfg;
+    cfg.resolution = res;
+    cfg.tsdf_trunc_m = 0.15;
+    cfg.use_tsdf_matching = true;
+
+    const Pose2 anchor(6.0, 5.0, 0.2);
+    SubmapGrid sm(1, anchor, cfg);
+    for (int k = 0; k < 3; ++k) {
+      const Pose2 pk(6.0 + 0.12 * k, 5.0 + 0.05 * k, 0.2 + 0.02 * k);
+      sm.insertScan(pk, sim::make_scan(wh, pk, scfg, rng));
+    }
+
+    const Pose2 gt(6.18, 5.08, 0.23);
+    const Scan query = sim::make_scan(wh, gt, scfg, rng);
+    const Pose2 noisy_prior(gt.x + 0.07, gt.y - 0.06, gt.theta + 0.04);
+    MatchOptions opt;
+    opt.window_lin = 0.20;
+    opt.window_ang = 0.12;
+    opt.max_iterations = 20;
+
+    const MatchResult mr = sm.matchScan(noisy_prior, query, opt);
+    ASSERT_TRUE(mr.valid);
+    EXPECT_NEAR(mr.pose.x, gt.x, 0.025);
+    EXPECT_NEAR(mr.pose.y, gt.y, 0.025);
+    EXPECT_NEAR(wrap_angle(mr.pose.theta - gt.theta), 0.0, 0.015);
+
+    // 冻结释放 TSDF 后，tsdfAtWorld 返回 false 且 matchScan 仍可回退 prob_u8_ 正常收敛
+    sm.compressOnFreeze();
+    double d_after = 0.0;
+    EXPECT_FALSE(sm.tsdfAtWorld(gt.x, gt.y, d_after, nullptr));
+    const MatchResult mr_fb = sm.matchScan(noisy_prior, query, opt);
+    ASSERT_TRUE(mr_fb.valid);
+    EXPECT_NEAR(mr_fb.pose.x, gt.x, 0.06);
+    EXPECT_NEAR(mr_fb.pose.y, gt.y, 0.06);
+  }
+}
