@@ -150,8 +150,8 @@ target_compile_options(sim_map_export PRIVATE ${SCAN_SLAM_WARN_FLAGS})
 # ============================================================================
 if(SLOC_BUILD_ROS)
   add_library(localizer_node_component SHARED
-    src/localizer_node.cpp
-    src/localizer_node_params.cpp
+    src/ros/localizer_node.cpp
+    src/ros/localizer_node_params.cpp
   )
   ament_target_dependencies(localizer_node_component PUBLIC
     rclcpp
