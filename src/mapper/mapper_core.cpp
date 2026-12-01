@@ -77,6 +77,8 @@ void MapperCore::reset()
   P4_(3, 3) = std::max(1e-6, cfg_.gyro_bias_init_var);
   next_submap_id_ = 0;
   loop_check_counter_ = 0;
+  last_global_trigger_kf_ = -1;
+  next_global_confirm_only_ = false;
   consecutive_match_failures_ = 0;
   global_loop_closures_ = 0;
   pending_global_loops_.clear();
@@ -551,9 +553,30 @@ MapperUpdate MapperCore::processScanWithDelta(
 
   if (loop_due) {
     ++loop_check_counter_;
-    const bool global_due =
-      cfg_.enable_global_loop_fallback &&
-      (loop_check_counter_ % std::max(1, cfg_.global_loop_every_n_checks) == 0);
+    bool global_due = false;
+    if (cfg_.enable_global_loop_fallback) {
+      if (cfg_.global_loop_every_n_keyframes > 0) {
+        if (last_global_trigger_kf_ < 0 ||
+          (kf_id - last_global_trigger_kf_) >= cfg_.global_loop_every_n_keyframes)
+        {
+          global_due = true;
+          last_global_trigger_kf_ = kf_id;
+        }
+      } else {
+        global_due =
+          (loop_check_counter_ % std::max(1, cfg_.global_loop_every_n_checks) == 0);
+      }
+      next_global_confirm_only_ = false;
+      if (!global_due && !pending_global_loops_.empty()) {
+        for (const auto & pg : pending_global_loops_) {
+          if (kf_id > pg.to_id && (kf_id - pg.to_id) <= 6) {
+            global_due = true;
+            next_global_confirm_only_ = true;
+            break;
+          }
+        }
+      }
+    }
     if (cfg_.async_loop_closure) {
       out.loop_check_due = true;
       out.global_loop_check_due = global_due;
@@ -672,6 +695,7 @@ bool MapperCore::buildLoopJob(
   out.max_loop_edges_per_job = cfg_.loop_max_edges_per_check;
 
   out.allow_global_fallback = allow_global_fallback && cfg_.enable_global_loop_fallback;
+  out.global_confirm_only = next_global_confirm_only_;
   out.global_beams_subsample = cfg_.global_loop_beams_subsample;
   out.global_max_time_ms = cfg_.global_loop_max_time_ms;
   out.global_min_score = cfg_.global_loop_min_score;
@@ -679,6 +703,7 @@ bool MapperCore::buildLoopJob(
   out.global_min_visibility = cfg_.global_loop_min_visibility;
   out.global_min_peak_margin = cfg_.global_loop_min_peak_margin;
   out.global_max_candidates = cfg_.global_loop_max_candidates;
+  out.global_min_submap_sep = cfg_.global_loop_min_submap_sep;
 
   struct DistCand
   {
@@ -749,6 +774,13 @@ bool MapperCore::buildLoopJob(
     snap.prior_in_sm = sm.anchor_pose_at_creation * (sm_anchor_opt.inverse() * cur_pose);
     snap.local_window_eligible = local_ok;
     snap.dist_to_prior = dist;
+    snap.submap_gap = cur_sm_id - sm.id;
+    for (const auto & pg : pending_global_loops_) {
+      if (pg.from_id == sm.anchor_kf_id && std::abs(kf_id - pg.to_id) <= 25) {
+        snap.pending_global_confirm = true;
+        break;
+      }
+    }
     snap.field = sm.field;
     scored.push_back({dist, std::move(snap)});
   }
@@ -843,6 +875,14 @@ bool MapperCore::verifyGlobalLoopConsistency(const PoseEdge2D & edge)
       confirmed = true;
       break;
     }
+  }
+  if (confirmed) {
+    pending_global_loops_.erase(
+      std::remove_if(
+        pending_global_loops_.begin(), pending_global_loops_.end(),
+        [&](const PendingGlobalLoop & p) {return p.from_id == edge.from_id;}),
+      pending_global_loops_.end());
+    return true;
   }
   pending_global_loops_.push_back({edge.from_id, edge.to_id, edge.measurement});
   while (pending_global_loops_.size() > 12u) {

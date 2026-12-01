@@ -103,7 +103,8 @@ struct MapperConfig
   // 大漂移无先验 B&B 全局闭环兜底参数（仅在局部宽窗未命中时按周期触发）
   bool enable_global_loop_fallback{true};
   double global_loop_search_radius_m{20.0};  // <=0 表示检查全部符合间隔的历史子图
-  int global_loop_every_n_checks{4};         // 每 N 次闭环检查允许触发一次全局 B&B 兜底
+  int global_loop_every_n_checks{4};         // 兼容旧配置：未设关键帧间隔时每 N 次检查触发
+  int global_loop_every_n_keyframes{0};      // >0 时按关键帧固定间隔触发全局 B&B（与局部解耦）
   int global_loop_beams_subsample{3};
   double global_loop_max_time_ms{60.0};      // 单子图 B&B 墙钟预算 (ms)
   double global_loop_min_score{0.70};
@@ -111,6 +112,7 @@ struct MapperConfig
   double global_loop_min_visibility{0.80};
   double global_loop_min_peak_margin{0.04};
   int global_loop_max_candidates{3};
+  int global_loop_min_submap_sep{4};         // 全局 B&B 候选拓扑分散最小子图间隔
 
   // 位姿图权重与优化器参数
   double odom_info_xy{100.0};        // 相邻帧里程计/前端平移信息权重
@@ -294,6 +296,8 @@ private:
 
   int next_submap_id_{0};
   int loop_check_counter_{0};
+  int last_global_trigger_kf_{-1};
+  bool next_global_confirm_only_{false};
   int consecutive_match_failures_{0};
   std::size_t global_loop_closures_{0};
   std::uint64_t map_version_{0};

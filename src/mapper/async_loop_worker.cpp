@@ -209,6 +209,7 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
   const bool global_obs_ok = (scan_obs_ratio >= 0.18);
 
   // Pass 1: 局部宽窗多候选择优（在预算内跨候选比较综合质量，避免首个弱候选早停）
+  std::vector<int> local_evaluated_ids;
   if (local_obs_ok) {
     const int max_eval = std::max(1, job.max_local_candidates_eval);
     int evaluated = 0;
@@ -222,6 +223,7 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
         break;
       }
       ++evaluated;
+      local_evaluated_ids.push_back(cand.submap_id);
       const MatchResult mr = local_matcher.match(
         *cand.field, cand.prior_in_sm, job.scan, job.match_opt);
       LoopWorkerResult saved = res;
@@ -242,28 +244,74 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
     }
   }
 
-  // Pass 2: 大漂移无先验 B&B 全局重定位兜底（按与当前先验由近及远排序，在预算内触发）
+  // Pass 2: 大漂移无先验 B&B 全局重定位兜底
+  // 调度策略：待二帧确认优先 + Pass 1 已检近邻去重 + 拓扑分散采样
   if (global_obs_ok && !res.found && job.allow_global_fallback && job.global_max_candidates > 0) {
-    std::vector<std::size_t> order(resolved_candidates.size());
-    for (std::size_t i = 0; i < order.size(); ++i) {
-      order[i] = i;
-    }
-    std::sort(
-      order.begin(), order.end(),
-      [&](std::size_t a, std::size_t b) {
-        return resolved_candidates[a].dist_to_prior < resolved_candidates[b].dist_to_prior;
-      });
-    int tried = 0;
-    const int beams_sub = std::max(1, job.global_beams_subsample);
-    for (std::size_t idx : order) {
-      const auto & cand = resolved_candidates[idx];
-      if (tried >= job.global_max_candidates) {
-        break;
-      }
-      if (!cand.field || !cand.field->valid()) {
+    auto was_local_eval = [&](int sm_id) {
+        return std::find(local_evaluated_ids.begin(), local_evaluated_ids.end(), sm_id) !=
+               local_evaluated_ids.end();
+      };
+    std::vector<std::size_t> tier_confirm;
+    std::vector<std::size_t> tier0;
+    std::vector<std::size_t> tier1;
+    for (std::size_t i = 0; i < resolved_candidates.size(); ++i) {
+      const auto & c = resolved_candidates[i];
+      if (!c.field || !c.field->valid()) {
         continue;
       }
-      ++tried;
+      if (c.pending_global_confirm) {
+        tier_confirm.push_back(i);
+      } else if (was_local_eval(c.submap_id) && c.submap_gap < 6) {
+        tier1.push_back(i);
+      } else {
+        tier0.push_back(i);
+      }
+    }
+    auto by_dist = [&](std::size_t a, std::size_t b) {
+        return resolved_candidates[a].dist_to_prior < resolved_candidates[b].dist_to_prior;
+      };
+    std::sort(tier_confirm.begin(), tier_confirm.end(), by_dist);
+    std::sort(tier0.begin(), tier0.end(), by_dist);
+    std::sort(tier1.begin(), tier1.end(), by_dist);
+
+    const int min_sep = std::max(1, job.global_min_submap_sep);
+    std::vector<std::size_t> selected;
+    selected.reserve(static_cast<std::size_t>(job.global_max_candidates));
+    auto pick_from = [&](const std::vector<std::size_t> & pool, bool enforce_sep) {
+        for (std::size_t idx : pool) {
+          if (static_cast<int>(selected.size()) >= job.global_max_candidates) {
+            break;
+          }
+          if (std::find(selected.begin(), selected.end(), idx) != selected.end()) {
+            continue;
+          }
+          if (enforce_sep) {
+            const int sm_id = resolved_candidates[idx].submap_id;
+            bool too_close = false;
+            for (std::size_t sidx : selected) {
+              if (std::abs(sm_id - resolved_candidates[sidx].submap_id) < min_sep) {
+                too_close = true;
+                break;
+              }
+            }
+            if (too_close) {
+              continue;
+            }
+          }
+          selected.push_back(idx);
+        }
+      };
+    pick_from(tier_confirm, false);
+    if (!job.global_confirm_only) {
+      pick_from(tier0, true);
+      pick_from(tier0, false);
+      pick_from(tier1, true);
+      pick_from(tier1, false);
+    }
+
+    const int beams_sub = std::max(1, job.global_beams_subsample);
+    for (std::size_t idx : selected) {
+      const auto & cand = resolved_candidates[idx];
       const double ang_step = compute_adaptive_ang_step(*cand.field, job.scan);
       const GlobalResult gr = global_correlative(
         *cand.field, job.scan, beams_sub, ang_step, 4, job.global_max_time_ms);
