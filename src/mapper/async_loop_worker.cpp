@@ -80,7 +80,7 @@ Eigen::Matrix3d AsyncLoopWorker::covarianceToInfo(const Cov3 & cov, double scale
   }
   Eigen::Vector3d inv_vals;
   for (int k = 0; k < 3; ++k) {
-    const double v = std::clamp(eig.eigenvalues()(k), 1e-4, 25.0);
+    const double v = std::clamp(eig.eigenvalues()(k), 1.0e-3, 25.0);
     inv_vals(k) = scale / v;
   }
   return eig.eigenvectors() * inv_vals.asDiagonal() * eig.eigenvectors().transpose();
@@ -182,7 +182,8 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
       return true;
     };
 
-  // Pass 0: 后台异步构建冻结子图 MapField（严格只读消费 SubmapGrid，零数据竞争）
+  // Pass 0: 后台异步构建/LRU按需重建冻结子图 MapField（严格只读消费 SubmapGrid，零数据竞争）
+  std::vector<LoopCandidateSnapshot> resolved_candidates = job.candidates;
   for (const auto & pb : job.pending_submap_builds) {
     if (!pb.grid || pb.grid->empty()) {
       continue;
@@ -193,6 +194,11 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
           pb.grid->toOccupancyGrid());
     auto field = std::make_shared<MapField>();
     if (field->build(occ, pb.sigma_m)) {
+      for (auto & cand : resolved_candidates) {
+        if (cand.submap_id == pb.submap_id && (!cand.field || !cand.field->valid())) {
+          cand.field = field;
+        }
+      }
       res.built_fields.emplace_back(pb.submap_id, std::move(field));
     }
   }
@@ -208,7 +214,7 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
     int evaluated = 0;
     double best_quality = -1.0;
     LoopWorkerResult best_local;
-    for (const auto & cand : job.candidates) {
+    for (const auto & cand : resolved_candidates) {
       if (!cand.local_window_eligible || !cand.field || !cand.field->valid()) {
         continue;
       }
@@ -238,19 +244,19 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
 
   // Pass 2: 大漂移无先验 B&B 全局重定位兜底（按与当前先验由近及远排序，在预算内触发）
   if (global_obs_ok && !res.found && job.allow_global_fallback && job.global_max_candidates > 0) {
-    std::vector<std::size_t> order(job.candidates.size());
+    std::vector<std::size_t> order(resolved_candidates.size());
     for (std::size_t i = 0; i < order.size(); ++i) {
       order[i] = i;
     }
     std::sort(
       order.begin(), order.end(),
       [&](std::size_t a, std::size_t b) {
-        return job.candidates[a].dist_to_prior < job.candidates[b].dist_to_prior;
+        return resolved_candidates[a].dist_to_prior < resolved_candidates[b].dist_to_prior;
       });
     int tried = 0;
     const int beams_sub = std::max(1, job.global_beams_subsample);
     for (std::size_t idx : order) {
-      const auto & cand = job.candidates[idx];
+      const auto & cand = resolved_candidates[idx];
       if (tried >= job.global_max_candidates) {
         break;
       }

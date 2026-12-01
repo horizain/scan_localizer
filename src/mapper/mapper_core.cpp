@@ -322,16 +322,64 @@ MapperUpdate MapperCore::processScanWithDelta(
     P4_pred(3, 2) = -step_imu_dt * bg_var_pred;
   }
 
-  const MatchResult mr = primary_sm.grid->matchScan(prior_in_sm, scan, mopt);
-  const double known_overlap = primary_sm.grid->computeKnownOverlapRatio(
+  MatchResult mr = primary_sm.grid->matchScan(prior_in_sm, scan, mopt);
+  double known_overlap = primary_sm.grid->computeKnownOverlapRatio(
     mr.valid ? mr.pose : prior_in_sm, scan);
-  Pose2 est_world = prior_world;
-  Cov3 match_cov = Cov3::Identity() * 0.04;
-  const bool match_ok =
+  bool match_ok =
     mr.valid &&
     mr.score >= cfg_.min_match_score &&
     mr.inlier_ratio >= cfg_.min_match_inlier_ratio &&
     known_overlap >= cfg_.min_write_overlap_ratio;
+
+  // 里程计航向异常跳变（如冻结缓冲后突发 >35° 转角）或常规窗口配准失败时，启用宽窗自恢复
+  // （仅在 >35° 异常航向跳变时额外尝试零跳变种子 prev_in_sm，避免普通帧回吸）
+  const bool anomalous_rot_jump = has_odom && (dth > 0.60);
+  bool used_recovery = false;
+  if (anomalous_rot_jump || !match_ok) {
+    MatchOptions rec_opt = mopt;
+    rec_opt.window_lin = std::max(cfg_.match_window_lin, 0.55);
+    rec_opt.window_ang = std::max(cfg_.match_window_ang, 0.60);
+    rec_opt.step_lin = std::max(cfg_.match_step_lin, 0.08);
+    rec_opt.step_ang = std::max(cfg_.match_step_ang, 0.05);
+    const double min_rec_score = cfg_.min_match_score;
+
+    auto try_seed = [&](const Pose2 & seed_sm) {
+        const MatchResult cand = primary_sm.grid->matchScan(seed_sm, scan, rec_opt);
+        if (!cand.valid) {
+          return;
+        }
+        const double cand_ov = primary_sm.grid->computeKnownOverlapRatio(cand.pose, scan);
+        const double min_rec_inlier = anomalous_rot_jump ?
+          cfg_.min_match_inlier_ratio : std::max(cfg_.min_match_inlier_ratio, 0.40);
+        const bool cand_ok =
+          cand.score >= min_rec_score &&
+          cand.inlier_ratio >= min_rec_inlier &&
+          cand_ov >= cfg_.min_write_overlap_ratio;
+        if (cand_ok && (!match_ok || cand.score > mr.score + 0.03)) {
+          mr = cand;
+          known_overlap = cand_ov;
+          match_ok = true;
+          used_recovery = true;
+        }
+      };
+
+    if (!match_ok) {
+      try_seed(prior_in_sm);
+    }
+    if (anomalous_rot_jump) {
+      const Pose2 prev_in_sm = world_to_sm * prev_pose;
+      try_seed(prev_in_sm);
+    }
+    if (used_recovery) {
+      // 异常跳变或宽窗恢复帧放宽先验方差，信任激光观测避免被坏里程计拉偏
+      P4_pred(0, 0) = std::max(P4_pred(0, 0), 0.25 * ds * ds + 0.04);
+      P4_pred(1, 1) = std::max(P4_pred(1, 1), 0.25 * ds * ds + 0.04);
+      P4_pred(2, 2) = std::max(P4_pred(2, 2), 0.25 * dth * dth + 0.04);
+    }
+  }
+
+  Pose2 est_world = prior_world;
+  Cov3 match_cov = Cov3::Identity() * 0.04;
   consecutive_match_failures_ = match_ok ? 0 : (consecutive_match_failures_ + 1);
   if (match_ok) {
     const Pose2 obs_world = sm_to_world * mr.pose;
@@ -677,7 +725,8 @@ bool MapperCore::buildLoopJob(
     if (cur_sm_id - sm.id < cfg_.loop_min_submap_gap) {
       continue;
     }
-    if (!sm.field || !sm.field->valid()) {
+    const bool has_field = (sm.field && sm.field->valid());
+    if (!has_field && (!sm.grid || sm.grid->empty())) {
       continue;
     }
 
@@ -704,8 +753,32 @@ bool MapperCore::buildLoopJob(
     scored.push_back({dist, std::move(snap)});
   }
 
+  std::sort(
+    scored.begin(), scored.end(),
+    [](const DistCand & a, const DistCand & b) {return a.dist < b.dist;});
+
   out.candidates.reserve(scored.size());
+  std::size_t reload_local = 0;
+  std::size_t reload_global = 0;
   for (auto & item : scored) {
+    if (!item.snap.field || !item.snap.field->valid()) {
+      const bool is_loc = item.snap.local_window_eligible;
+      if ((is_loc && reload_local >= 2u) || (!is_loc && reload_global >= 2u)) {
+        continue;
+      }
+      for (const auto & sm : finished_submaps_) {
+        if (sm.id == item.snap.submap_id && sm.grid && !sm.grid->empty()) {
+          out.pending_submap_builds.push_back(
+            {sm.id, cfg_.map_field_sigma, cfg_.loop_map_resolution_m, sm.grid});
+          if (is_loc) {
+            ++reload_local;
+          } else {
+            ++reload_global;
+          }
+          break;
+        }
+      }
+    }
     out.candidates.push_back(std::move(item.snap));
   }
   return !out.candidates.empty();
@@ -789,6 +862,9 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
       for (auto & sm : finished_submaps_) {
         if (sm.id == bf.first) {
           sm.field = bf.second;
+          field_lru_order_.erase(
+            std::remove(field_lru_order_.begin(), field_lru_order_.end(), sm.id),
+            field_lru_order_.end());
           field_lru_order_.push_back(sm.id);
           enforceLoopFieldLru(sm.id);
           break;
@@ -872,6 +948,22 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, bool allow_global_fallback)
 
   const LoopWorkerResult res =
     AsyncLoopWorker::evaluateJob(job, *loop_matcher_, *loop_fine_matcher_);
+  for (const auto & bf : res.built_fields) {
+    if (!bf.second || !bf.second->valid()) {
+      continue;
+    }
+    for (auto & sm : finished_submaps_) {
+      if (sm.id == bf.first) {
+        sm.field = bf.second;
+        field_lru_order_.erase(
+          std::remove(field_lru_order_.begin(), field_lru_order_.end(), sm.id),
+          field_lru_order_.end());
+        field_lru_order_.push_back(sm.id);
+        enforceLoopFieldLru(sm.id);
+        break;
+      }
+    }
+  }
   if (!res.found) {
     return 0;
   }
