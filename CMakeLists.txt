@@ -61,29 +61,43 @@ add_custom_target(scan_slam_gen_version ALL
 # ============================================================================
 # 算法核心库（无 ROS 依赖，无仿真代码，可独立复用/单测/交叉编译）
 # ============================================================================
+set(SLOC_COMMON_SRCS
+  src/common/logging.cpp
+  src/common/map_field.cpp
+  src/common/map_io.cpp
+  src/common/scan_filter.cpp
+  src/common/version.cpp
+)
+set(SLOC_MATCHING_SRCS
+  src/matching/beam_physics.cpp
+  src/matching/global_search.cpp
+  src/matching/matchers.cpp
+  src/matching/particle_filter.cpp
+)
+set(SLOC_LOCALIZER_SRCS
+  src/localizer/async_global_worker.cpp
+  src/localizer/blackbox_recorder.cpp
+  src/localizer/hypothesis_tracker.cpp
+  src/localizer/localizer_core.cpp
+  src/localizer/localizer_pipeline.cpp
+  src/localizer/online_calib_monitor.cpp
+  src/localizer/pose_persistence.cpp
+  src/localizer/semantic_zone.cpp
+)
+set(SLOC_MAPPER_SRCS
+  src/mapper/async_loop_worker.cpp
+  src/mapper/mapper_core.cpp
+  src/mapper/mapper_pipeline.cpp
+  src/mapper/mapper_session_io.cpp
+  src/mapper/pose_graph_2d.cpp
+  src/mapper/submap_grid.cpp
+)
+
 add_library(scan_slam_core STATIC
-  src/map_field.cpp
-  src/map_io.cpp
-  src/submap_grid.cpp
-  src/pose_graph_2d.cpp
-  src/mapper_core.cpp
-  src/async_loop_worker.cpp
-  src/mapper_pipeline.cpp
-  src/matchers.cpp
-  src/global_search.cpp
-  src/beam_physics.cpp
-  src/particle_filter.cpp
-  src/localizer_core.cpp
-  src/localizer_pipeline.cpp
-  src/online_calib_monitor.cpp
-  src/hypothesis_tracker.cpp
-  src/blackbox_recorder.cpp
-  src/async_global_worker.cpp
-  src/logging.cpp
-  src/pose_persistence.cpp
-  src/scan_filter.cpp
-  src/semantic_zone.cpp
-  src/version.cpp
+  ${SLOC_COMMON_SRCS}
+  ${SLOC_MATCHING_SRCS}
+  ${SLOC_LOCALIZER_SRCS}
+  ${SLOC_MAPPER_SRCS}
 )
 add_dependencies(scan_slam_core scan_slam_gen_version)
 target_include_directories(scan_slam_core
@@ -101,7 +115,7 @@ target_compile_options(scan_slam_core PRIVATE ${SCAN_SLAM_WARN_FLAGS})
 # 仿真世界辅助库（仅仿真节点、地图导出工具、基准测试与单测链接）
 # ============================================================================
 add_library(scan_slam_sim_lib STATIC
-  src/sim_world.cpp
+  src/common/sim_world.cpp
 )
 target_link_libraries(scan_slam_sim_lib PUBLIC scan_slam_core)
 set_property(TARGET scan_slam_sim_lib PROPERTY POSITION_INDEPENDENT_CODE ON)
@@ -124,7 +138,7 @@ target_link_libraries(scan_mapper_benchmark PRIVATE
 )
 target_compile_options(scan_mapper_benchmark PRIVATE ${SCAN_SLAM_WARN_FLAGS})
 
-add_executable(sim_map_export src/sim_map_export.cpp)
+add_executable(sim_map_export src/common/sim_map_export.cpp)
 target_link_libraries(sim_map_export PRIVATE
   scan_slam_core
   scan_slam_sim_lib
@@ -136,8 +150,8 @@ target_compile_options(sim_map_export PRIVATE ${SCAN_SLAM_WARN_FLAGS})
 # ============================================================================
 if(SLOC_BUILD_ROS)
   add_library(localizer_node_component SHARED
-    src/localizer_node.cpp
-    src/localizer_node_params.cpp
+    src/ros/localizer_node.cpp
+    src/ros/localizer_node_params.cpp
   )
   ament_target_dependencies(localizer_node_component PUBLIC
     rclcpp
@@ -168,7 +182,7 @@ if(SLOC_BUILD_ROS)
   )
 
   add_library(mapper_node_component SHARED
-    src/mapper_node.cpp
+    src/ros/mapper_node.cpp
   )
   ament_target_dependencies(mapper_node_component PUBLIC
     rclcpp
@@ -190,7 +204,7 @@ if(SLOC_BUILD_ROS)
     EXECUTABLE scan_mapper_node
   )
 
-  add_executable(scan_slam_sim src/localizer_sim.cpp)
+  add_executable(scan_slam_sim src/ros/localizer_sim.cpp)
   ament_target_dependencies(scan_slam_sim PUBLIC
     rclcpp
     geometry_msgs

@@ -19,7 +19,7 @@
 #include <list>
 #include <vector>
 
-#include "scan_slam/se2.hpp"
+#include "scan_slam/common/se2.hpp"
 
 namespace
 {

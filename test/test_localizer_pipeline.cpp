@@ -20,8 +20,8 @@
 #include <thread>
 #include <vector>
 
+#include "scan_slam/common/sim_world.hpp"
 #include "scan_slam/core_api.hpp"
-#include "scan_slam/sim_world.hpp"
 
 namespace
 {

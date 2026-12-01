@@ -17,9 +17,9 @@
 #include <cmath>
 #include <random>
 
-#include "scan_slam/map_field.hpp"
-#include "scan_slam/particle_filter.hpp"
-#include "scan_slam/sim_world.hpp"
+#include "scan_slam/common/map_field.hpp"
+#include "scan_slam/common/sim_world.hpp"
+#include "scan_slam/matching/particle_filter.hpp"
 
 namespace
 {

@@ -25,9 +25,9 @@
 #include <utility>
 #include <vector>
 
-#include "scan_slam/localizer_core.hpp"
-#include "scan_slam/matchers.hpp"
-#include "scan_slam/sim_world.hpp"
+#include "scan_slam/common/sim_world.hpp"
+#include "scan_slam/localizer/localizer_core.hpp"
+#include "scan_slam/matching/matchers.hpp"
 
 namespace
 {

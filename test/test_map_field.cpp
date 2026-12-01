@@ -22,7 +22,7 @@
 #include <memory>
 #include <vector>
 
-#include "scan_slam/map_field.hpp"
+#include "scan_slam/common/map_field.hpp"
 
 namespace
 {
