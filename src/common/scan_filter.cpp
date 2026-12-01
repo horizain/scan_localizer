@@ -99,4 +99,37 @@ Scan filter_scan(const Scan & in, const ScanFilterConfig & cfg)
   return out;
 }
 
+
+Scan project_scan_horizontal(const Scan & in, double roll_rad, double pitch_rad)
+{
+  if (in.points.empty() || !std::isfinite(roll_rad) || !std::isfinite(pitch_rad)) {
+    return in;
+  }
+  if (std::abs(roll_rad) < 1e-4 && std::abs(pitch_rad) < 1e-4) {
+    return in;
+  }
+  const double cr = std::cos(roll_rad);
+  const double sr = std::sin(roll_rad);
+  const double cp = std::cos(pitch_rad);
+  const double sp = std::sin(pitch_rad);
+  // R = R_y(pitch) * R_x(roll)，对 z=0 的点 (x, y, 0) 投影取水平分量 (x', y')
+  const double r00 = cp;
+  const double r01 = sp * sr;
+  const double r10 = 0.0;
+  const double r11 = cr;
+
+  Scan out;
+  out.points.reserve(in.points.size());
+  for (const auto & p : in.points) {
+    out.points.emplace_back(r00 * p.x() + r01 * p.y(), r10 * p.x() + r11 * p.y());
+  }
+  if (in.origins.size() == in.points.size()) {
+    out.origins.reserve(in.origins.size());
+    for (const auto & o : in.origins) {
+      out.origins.emplace_back(r00 * o.x() + r01 * o.y(), r10 * o.x() + r11 * o.y());
+    }
+  }
+  return out;
+}
+
 }  // namespace sloc

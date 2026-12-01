@@ -66,6 +66,9 @@ void MapperCore::reset()
   imu_dyaw_ = 0.0;
   imu_dt_accum_ = 0.0;
   has_imu_delta_ = false;
+  has_imu_tilt_ = false;
+  imu_roll_ = 0.0;
+  imu_pitch_ = 0.0;
   gyro_bias_ = 0.0;
   P4_ = Eigen::Matrix4d::Zero();
   P4_(0, 0) = 1e-4;
@@ -96,11 +99,24 @@ void MapperCore::onImuGyro(double wz, double dt_s)
   has_imu_delta_ = true;
 }
 
+void MapperCore::onImuTilt(double roll_rad, double pitch_rad)
+{
+  if (!std::isfinite(roll_rad) || !std::isfinite(pitch_rad)) {
+    return;
+  }
+  imu_roll_ = roll_rad;
+  imu_pitch_ = pitch_rad;
+  has_imu_tilt_ = true;
+}
+
 Scan MapperCore::preprocessScan(const Scan & raw_scan) const
 {
   Scan filtered = cfg_.scan_filter.active() ?
     filter_scan(raw_scan, cfg_.scan_filter) :
     raw_scan;
+  if (cfg_.enable_tilt_projection && has_imu_tilt_) {
+    filtered = project_scan_horizontal(filtered, imu_roll_, imu_pitch_);
+  }
 
   if (cfg_.scan_subsample <= 1 || filtered.points.size() <= 32) {
     return filtered;
@@ -251,8 +267,11 @@ MapperUpdate MapperCore::processScanWithDelta(
   imu_dt_accum_ = 0.0;
   has_imu_delta_ = false;
 
+  // 陀螺零偏尚未收敛（P_bg > 0.02）且存在里程计时，先验航向暂用里程计避免未标定零偏污染首子图，
+  // 同时继续由激光航向增量驱动 4D EKF 快速收敛零偏；收敛后立即切回无打滑 IMU 航向先验。
+  const bool imu_bias_ready = (!has_odom) || (P4_(3, 3) <= 0.02);
   Pose2 pred_delta = has_odom ? odom_delta : Pose2{};
-  if (use_imu_step) {
+  if (use_imu_step && imu_bias_ready) {
     pred_delta.theta = wrap_angle(step_imu_dyaw - gyro_bias_ * step_imu_dt);
   }
   const Pose2 prev_pose = current_pose_;
@@ -280,20 +299,20 @@ MapperUpdate MapperCore::processScanWithDelta(
   const double dth = std::abs(pred_delta.theta);
   const double q_trans = has_odom ?
     (cfg_.prior_trans_var + 0.01 * ds * ds) : 0.04;
-  const double q_rot = use_imu_step ?
-    (cfg_.imu_rot_var_per_rad * (dth + step_imu_dt)) :
+  const double q_rot = (use_imu_step && imu_bias_ready) ?
+    std::max(cfg_.imu_rot_var_floor, cfg_.imu_rot_var_per_rad * (dth + step_imu_dt)) :
     (has_odom ? (cfg_.prior_rot_var + 0.02 * dth * dth) : 0.04);
 
   const double bg_var_pred = std::clamp(
     P4_(3, 3) + (use_imu_step ? std::max(0.0, cfg_.gyro_bias_rw_var_per_s) * step_imu_dt : 0.0),
-    1e-7, 0.25);
+    1e-7, 4.0);
 
   Eigen::Matrix4d P4_pred = Eigen::Matrix4d::Zero();
   P4_pred(0, 0) = q_trans;
   P4_pred(1, 1) = q_trans;
   P4_pred(2, 2) = q_rot;
   P4_pred(3, 3) = bg_var_pred;
-  if (use_imu_step) {
+  if (use_imu_step && imu_bias_ready) {
     P4_pred(2, 2) += step_imu_dt * step_imu_dt * bg_var_pred;
     P4_pred(2, 3) = -step_imu_dt * bg_var_pred;
     P4_pred(3, 2) = -step_imu_dt * bg_var_pred;
@@ -342,13 +361,25 @@ MapperUpdate MapperCore::processScanWithDelta(
             prior_world.y + dx(1),
             wrap_angle(prior_world.theta + dx(2)));
           double scale_b = 1.0;
-          if (use_imu_step) {
+          double warmup_bg_var = bg_var_pred;
+          if (use_imu_step && imu_bias_ready) {
             const double next_b = std::clamp(
               gyro_bias_ + dx(3), -cfg_.max_gyro_bias, cfg_.max_gyro_bias);
             if (std::abs(dx(3)) > 1e-12) {
               scale_b = std::clamp((next_b - gyro_bias_) / dx(3), 0.0, 1.0);
             }
             gyro_bias_ = next_b;
+          } else if (use_imu_step && !imu_bias_ready) {
+            scale_b = 0.0;
+            const double scan_dyaw = wrap_angle(est_world.theta - prev_pose.theta);
+            const double imu_innov = wrap_angle(
+              scan_dyaw - (step_imu_dyaw - gyro_bias_ * step_imu_dt));
+            const double h_b = -step_imu_dt;
+            const double s_b = h_b * h_b * bg_var_pred + R_world(2, 2) + cfg_.imu_rot_var_floor;
+            const double k_b = (bg_var_pred * h_b) / std::max(1e-9, s_b);
+            gyro_bias_ = std::clamp(
+              gyro_bias_ + k_b * imu_innov, -cfg_.max_gyro_bias, cfg_.max_gyro_bias);
+            warmup_bg_var = std::clamp((1.0 - k_b * h_b) * bg_var_pred, 1e-7, 4.0);
           } else {
             scale_b = 0.0;
           }
@@ -359,6 +390,9 @@ MapperUpdate MapperCore::processScanWithDelta(
           const Eigen::Matrix4d I_KH = Eigen::Matrix4d::Identity() - K_eff * H;
           P4_ = I_KH * P4_pred * I_KH.transpose() + K_eff * R_world * K_eff.transpose();
           P4_ = 0.5 * (P4_ + P4_.transpose());
+          if (use_imu_step && !imu_bias_ready) {
+            P4_(3, 3) = warmup_bg_var;
+          }
         } else {
           est_world = obs_world;
           P4_ = P4_pred;
