@@ -457,3 +457,33 @@ TEST(MapperPipelineTest, SaveAndLoadSessionRoundtripReportsAsyncIdle)
   std::error_code ec;
   std::filesystem::remove(ssmap_path, ec);
 }
+
+TEST(MapperPipelineTest, AsyncSubmapBuildHonorsLoopMapResolutionDecoupling)
+{
+  const auto gt_map = sim::make_warehouse(0.025);
+  std::mt19937 rng(707);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 10.0;
+
+  sloc::SubmapConfig sm_cfg;
+  sm_cfg.resolution = 0.025;
+  auto sm = std::make_shared<sloc::SubmapGrid>(1, Pose2{0.0, 0.0, 0.0}, sm_cfg);
+  sm->insertScan(Pose2{0.0, 0.0, 0.0}, sim::make_scan(gt_map, Pose2{5.0, 5.0, 0.0}, scfg, rng));
+  sm->compressOnFreeze();
+
+  sloc::AsyncLoopWorker worker;
+  sloc::PendingSubmapBuild pb;
+  pb.submap_id = 1;
+  pb.grid = sm;
+  pb.sigma_m = 0.20;
+  pb.target_res = 0.05;
+  worker.enqueue_submap_build(std::move(pb));
+  ASSERT_TRUE(worker.wait_idle(5000));
+
+  const auto results = worker.drain_results();
+  ASSERT_EQ(results.size(), 1u);
+  ASSERT_EQ(results[0].built_fields.size(), 1u);
+  ASSERT_NE(results[0].built_fields[0].second, nullptr);
+  EXPECT_NEAR(results[0].built_fields[0].second->grid().resolution, 0.05, 1e-6);
+}

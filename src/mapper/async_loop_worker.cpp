@@ -442,7 +442,10 @@ void AsyncLoopWorker::worker_loop()
     if (do_build) {
       res.epoch = build_epoch;
       if (build_item.grid && !build_item.grid->empty()) {
-        auto occ = std::make_shared<OccupancyGrid>(build_item.grid->toOccupancyGrid());
+        auto occ = std::make_shared<OccupancyGrid>(
+          (build_item.target_res > 0.0) ?
+          build_item.grid->toOccupancyGridForLoop(build_item.target_res) :
+          build_item.grid->toOccupancyGrid());
         auto field = std::make_shared<MapField>();
         if (field->build(occ, build_item.sigma_m)) {
           res.built_fields.emplace_back(build_item.submap_id, std::move(field));
