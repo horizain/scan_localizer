@@ -424,9 +424,34 @@ RelationStats eval_relations(
   te.reserve(rels.size());
   re.reserve(rels.size());
 
+  std::vector<std::pair<double, int>> sorted_stamps;
+  sorted_stamps.reserve(stamps.size());
+  for (std::size_t i = 0; i < stamps.size(); ++i) {
+    sorted_stamps.emplace_back(stamps[i], static_cast<int>(i));
+  }
+  std::sort(sorted_stamps.begin(), sorted_stamps.end());
+  auto lookup_nearest = [&](double t, double max_dt) -> int {
+      auto it = std::lower_bound(
+        sorted_stamps.begin(), sorted_stamps.end(), t,
+        [](const std::pair<double, int> & a, double val) {return a.first < val;});
+      int best = -1;
+      double best_dt = max_dt;
+      auto chk = [&](decltype(it) cand) {
+          if (cand == sorted_stamps.end()) {return;}
+          const double dt = std::abs(cand->first - t);
+          if (dt <= best_dt) {
+            best_dt = dt;
+            best = cand->second;
+          }
+        };
+      chk(it);
+      if (it != sorted_stamps.begin()) {chk(it - 1);}
+      return best;
+    };
+
   for (const auto & r : rels) {
-    const int i1 = find_nearest_index(stamps, r.t1, 0.05);
-    const int i2 = find_nearest_index(stamps, r.t2, 0.05);
+    const int i1 = lookup_nearest(r.t1, 0.05);
+    const int i2 = lookup_nearest(r.t2, 0.05);
     if (i1 < 0 || i2 < 0) {
       continue;
     }

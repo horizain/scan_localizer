@@ -716,3 +716,61 @@ TEST(MapperCoreTest, GlobalDescriptorRecallSurfacesDistantOuterLoopSubmap)
   EXPECT_TRUE(r.used_global_fallback);
   EXPECT_EQ(r.edge.from_id, 0);
 }
+
+TEST(MapperCoreTest, MemberKfReanchoringSelectsNearestSubmapKeyframe)
+{
+  // 验证闭环命中时，AsyncLoopWorker 将约束重锚定到子图内空间最近的成员关键帧及其入图局部精确位姿，
+  // 而不是一律挂接到可能相距数十帧的 anchor_kf_id，同时输出正确的 matched_submap_id
+  const auto wh = sim::make_warehouse(0.05);
+  auto wh_field = std::make_shared<MapField>();
+  ASSERT_TRUE(wh_field->build(wh, 0.20));
+
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.0;
+  std::mt19937 rng(701);
+  const Pose2 gt_pose(10.0, 5.0, 0.3);
+  const Scan scan = sim::make_scan(wh, gt_pose, scfg, rng);
+
+  LoopJob job;
+  job.kf_id = 500;
+  job.scan = scan;
+  job.min_score = 0.60;
+  job.min_inlier_ratio = 0.60;
+  job.min_visibility = 0.70;
+  job.max_local_candidates_eval = 2;
+  job.max_cov_eig = 2.0;
+  job.info_scale = 0.5;
+  job.match_opt.max_iterations = 25;
+  job.match_opt.inlier_gate = 0.25;
+  job.allow_global_fallback = false;
+
+  LoopCandidateSnapshot cand;
+  cand.submap_id = 7;
+  cand.anchor_kf_id = 100;
+  cand.anchor_pose_at_creation = Pose2(2.0, 2.0, 0.0);
+  cand.prior_in_sm = Pose2(10.1, 4.9, 0.35);
+  cand.local_window_eligible = true;
+  cand.dist_to_prior = 0.15;
+  cand.submap_gap = 12;
+  cand.field = wh_field;
+  auto members = std::make_shared<std::vector<SubmapMemberKf>>();
+  members->push_back({100, Pose2(2.0, 2.0, 0.0)});
+  members->push_back({118, Pose2(6.0, 3.5, 0.1)});
+  members->push_back({135, Pose2(9.8, 5.1, 0.25)});
+  cand.member_kfs = members;
+  job.candidates.push_back(cand);
+
+  auto fine = std::make_shared<FieldGnMatcher>();
+  ComposedMatcher local_matcher(std::make_shared<CorrelativeMatcher>(), fine);
+  const LoopWorkerResult r = AsyncLoopWorker::evaluateJob(job, local_matcher, *fine);
+  ASSERT_TRUE(r.found);
+  EXPECT_EQ(r.matched_submap_id, 7);
+  EXPECT_EQ(r.edge.from_id, 135);
+  EXPECT_EQ(r.edge.to_id, 500);
+  const Pose2 reconstructed = Pose2(9.8, 5.1, 0.25) * r.edge.measurement;
+  EXPECT_NEAR(reconstructed.x, gt_pose.x, 0.08);
+  EXPECT_NEAR(reconstructed.y, gt_pose.y, 0.08);
+  EXPECT_NEAR(wrap_angle(reconstructed.theta - gt_pose.theta), 0.0, 0.05);
+}

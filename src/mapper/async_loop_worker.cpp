@@ -167,15 +167,42 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
         return false;
       }
 
+      // 关键帧级重锚定：将闭环约束挂接到子图内空间最近的成员关键帧及其入图局部精确位姿，
+      // 消除 45 帧子图首尾内部漂移与长力臂杠杆放大效应
+      int edge_from_id = cand.anchor_kf_id;
+      Pose2 edge_ref_pose = cand.anchor_pose_at_creation;
+      if (cand.member_kfs && !cand.member_kfs->empty()) {
+        double best_d2 = std::numeric_limits<double>::infinity();
+        for (const auto & mk : *cand.member_kfs) {
+          const double dx = mk.pose_in_sm.x - mr.pose.x;
+          const double dy = mk.pose_in_sm.y - mr.pose.y;
+          const double d2 = dx * dx + dy * dy;
+          if (d2 < best_d2) {
+            best_d2 = d2;
+            edge_from_id = mk.kf_id;
+            edge_ref_pose = mk.pose_in_sm;
+          }
+        }
+      }
+
       PoseEdge2D edge;
-      edge.from_id = cand.anchor_kf_id;
+      edge.from_id = edge_from_id;
       edge.to_id = job.kf_id;
-      edge.measurement = cand.anchor_pose_at_creation.inverse() * mr.pose;
-      edge.information = covarianceToInfo(mr.covariance, job.info_scale);
+      edge.measurement = edge_ref_pose.inverse() * mr.pose;
+      const double rc = std::cos(edge_ref_pose.theta);
+      const double rs = std::sin(edge_ref_pose.theta);
+      Eigen::Matrix3d R_T = Eigen::Matrix3d::Identity();
+      R_T(0, 0) = rc;
+      R_T(0, 1) = rs;
+      R_T(1, 0) = -rs;
+      R_T(1, 1) = rc;
+      const Cov3 local_cov = R_T * mr.covariance * R_T.transpose();
+      edge.information = covarianceToInfo(local_cov, job.info_scale);
       edge.is_loop_closure = true;
 
       res.found = true;
       res.used_global_fallback = is_global;
+      res.matched_submap_id = cand.submap_id;
       res.edge = edge;
       res.score = mr.score;
       res.visibility = bp.wall_visibility;

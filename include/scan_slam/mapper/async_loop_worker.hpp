@@ -51,11 +51,18 @@ struct LoopWorkerConfig
   std::string thread_name{"smap_loop"};  // OS 线程名（Linux 最长 15 字符）
 };
 
+struct SubmapMemberKf
+{
+  int kf_id{0};
+  Pose2 pose_in_sm{};
+};
+
 struct LoopCandidateSnapshot
 {
   int submap_id{0};
   int anchor_kf_id{0};
   Pose2 anchor_pose_at_creation{};
+  std::shared_ptr<const std::vector<SubmapMemberKf>> member_kfs;
   Pose2 prior_in_sm{};
   bool local_window_eligible{true};  // true 表示在局部搜索半径内，优先走宽窗路径
   double dist_to_prior{0.0};         // 与当前位姿距离，供 Pass 2 全局 B&B 优先排序
@@ -118,6 +125,7 @@ struct LoopWorkerResult
   int kf_id{0};
   bool found{false};
   bool used_global_fallback{false};
+  int matched_submap_id{-1};
   PoseEdge2D edge{};
   std::vector<PoseEdge2D> extra_edges;
   double score{0.0};
