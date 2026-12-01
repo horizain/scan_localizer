@@ -844,6 +844,101 @@ MatchResult SubmapGrid::matchScan(
   return res;
 }
 
+std::array<float, 25> SubmapGrid::computeBevDescriptor(const Vec2 & center_world) const
+{
+  std::array<float, 25> desc{};
+  desc.fill(0.0f);
+  if (empty() || prob_u8_.empty()) {
+    return desc;
+  }
+  constexpr double kMaxR = 16.0;
+  constexpr int kRings = 16;
+  constexpr int kSectors = 36;
+  std::array<float, kRings> ring_hist{};
+  ring_hist.fill(0.0f);
+  std::array<float, kSectors> sector_sum{};
+  std::array<int, kSectors> sector_cnt{};
+  sector_sum.fill(0.0f);
+  sector_cnt.fill(0);
+
+  const std::uint8_t occ_u8 = static_cast<std::uint8_t>(
+    std::clamp(std::lround(cfg_.occ_thresh * 254.0), 1L, 254L));
+  const double res = cfg_.resolution;
+  const int stride = std::max(1, static_cast<int>(std::lround(0.05 / res)));
+  int occ_count = 0;
+
+  for (int iy = 0; iy < height_; iy += stride) {
+    const double wy = origin_y_ + (static_cast<double>(iy) + 0.5) * res;
+    const double dy = wy - center_world.y();
+    if (std::abs(dy) >= kMaxR) {
+      continue;
+    }
+    const std::size_t row = static_cast<std::size_t>(iy) * width_;
+    for (int ix = 0; ix < width_; ix += stride) {
+      const std::uint8_t v = prob_u8_[row + static_cast<std::size_t>(ix)];
+      if (v == 255u || v < occ_u8) {
+        continue;
+      }
+      const double wx = origin_x_ + (static_cast<double>(ix) + 0.5) * res;
+      const double dx = wx - center_world.x();
+      const double r = std::hypot(dx, dy);
+      if (r < 0.05 || r >= kMaxR) {
+        continue;
+      }
+      const int rb = std::clamp(static_cast<int>(r), 0, kRings - 1);
+      ring_hist[static_cast<std::size_t>(rb)] += 1.0f;
+
+      double ang = std::atan2(dy, dx);
+      if (ang < 0.0) {
+        ang += 2.0 * kPi;
+      }
+      const int sb = std::clamp(
+        static_cast<int>(ang * (static_cast<double>(kSectors) / (2.0 * kPi))),
+        0, kSectors - 1);
+      sector_sum[static_cast<std::size_t>(sb)] += static_cast<float>(r / kMaxR);
+      sector_cnt[static_cast<std::size_t>(sb)] += 1;
+      ++occ_count;
+    }
+  }
+  if (occ_count < 16) {
+    return desc;
+  }
+
+  const float inv_n = 1.0f / static_cast<float>(occ_count);
+  for (int i = 0; i < kRings; ++i) {
+    desc[static_cast<std::size_t>(i)] = ring_hist[static_cast<std::size_t>(i)] * inv_n;
+  }
+  std::array<double, kSectors> sector_r{};
+  for (int m = 0; m < kSectors; ++m) {
+    sector_r[static_cast<std::size_t>(m)] = (sector_cnt[static_cast<std::size_t>(m)] > 0) ?
+      (static_cast<double>(sector_sum[static_cast<std::size_t>(m)]) /
+      static_cast<double>(sector_cnt[static_cast<std::size_t>(m)])) : 0.0;
+  }
+  constexpr double kTwoPiOverM = 2.0 * kPi / static_cast<double>(kSectors);
+  for (int k = 0; k < 9; ++k) {
+    double re = 0.0;
+    double im = 0.0;
+    for (int m = 0; m < kSectors; ++m) {
+      const double phi = kTwoPiOverM * static_cast<double>(k * m);
+      re += sector_r[static_cast<std::size_t>(m)] * std::cos(phi);
+      im -= sector_r[static_cast<std::size_t>(m)] * std::sin(phi);
+    }
+    desc[static_cast<std::size_t>(kRings + k)] =
+      static_cast<float>(std::hypot(re, im) / static_cast<double>(kSectors));
+  }
+  double norm2 = 0.0;
+  for (float v : desc) {
+    norm2 += static_cast<double>(v) * static_cast<double>(v);
+  }
+  if (norm2 > 1e-12) {
+    const float inv_norm = static_cast<float>(1.0 / std::sqrt(norm2));
+    for (float & v : desc) {
+      v *= inv_norm;
+    }
+  }
+  return desc;
+}
+
 Vec2 SubmapGrid::centerWorld() const
 {
   if (empty()) {

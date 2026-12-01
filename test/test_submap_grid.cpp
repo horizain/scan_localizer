@@ -233,3 +233,38 @@ TEST(SubmapGridTest, Continuous2dTsdfSubgridPrecisionAndFreezeFallback)
     EXPECT_NEAR(mr_fb.pose.y, gt.y, 0.06);
   }
 }
+
+TEST(SubmapGridTest, BevDescriptorRotationInvarianceAcrossOppositeHeadings)
+{
+  // 验证子图级 360° BEV 旋转不变描述子对 180° 逆向重访具备高余弦相似度（>0.95）
+  const auto wh = sim::make_warehouse(0.05);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.0;
+  std::mt19937 rng1(101), rng2(102);
+
+  SubmapConfig cfg;
+  cfg.resolution = 0.05;
+  SubmapGrid sm_fwd(1, Pose2(6.0, 5.0, 0.0), cfg);
+  SubmapGrid sm_rev(2, Pose2(6.0, 5.0, kPi), cfg);
+  for (int k = 0; k < 5; ++k) {
+    const Pose2 p_fwd(6.0 + 0.15 * k, 5.0, 0.0);
+    const Pose2 p_rev(6.0 + 0.15 * k, 5.0, kPi);
+    sm_fwd.insertScan(p_fwd, sim::make_scan(wh, p_fwd, scfg, rng1));
+    sm_rev.insertScan(p_rev, sim::make_scan(wh, p_rev, scfg, rng2));
+  }
+  const auto d1 = sm_fwd.computeBevDescriptor(Vec2(6.3, 5.0));
+  const auto d2 = sm_rev.computeBevDescriptor(Vec2(6.3, 5.0));
+  double dot = 0.0;
+  double n1 = 0.0;
+  double n2 = 0.0;
+  for (std::size_t i = 0; i < d1.size(); ++i) {
+    dot += static_cast<double>(d1[i]) * static_cast<double>(d2[i]);
+    n1 += static_cast<double>(d1[i]) * static_cast<double>(d1[i]);
+    n2 += static_cast<double>(d2[i]) * static_cast<double>(d2[i]);
+  }
+  EXPECT_NEAR(n1, 1.0, 1e-4);
+  EXPECT_NEAR(n2, 1.0, 1e-4);
+  EXPECT_GT(dot, 0.95);
+}

@@ -259,6 +259,8 @@ private:
     std::shared_ptr<MapField> field;  // 冻结后填充
     bool build_dispatched{false};
     std::vector<ScanDescriptor> descriptors;  // 子图起/中/末代表关键帧的旋转不变几何描述子
+    ScanDescriptor bev_descriptor{};          // 冻结子图 360° 局部地图 BEV 几何描述子（抗 180° 逆向重访）
+    bool has_bev_descriptor{false};
     std::shared_ptr<std::vector<SubmapMemberKf>> member_kfs;  // 子图内各关键帧入图时的局部精确位姿
   };
 

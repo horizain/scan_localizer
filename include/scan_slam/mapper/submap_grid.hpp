@@ -22,6 +22,7 @@
 //   · 双线性概率插值与解析梯度，直接支撑 Scan-to-Submap 粗搜 + GN 精修；
 //   · 子图冻结后一键导出标准 OccupancyGrid 与 sloc::MapField（供 B&B 闭环搜索）。
 // ============================================================================
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -104,6 +105,10 @@ public:
 
   // 计算已观测区域的几何中心（世界系），供闭环空间近邻筛选
   Vec2 centerWorld() const;
+
+  // 提取以 center_world 为原点的 25 维旋转不变 360° 局部地图 BEV 几何描述子
+  // （16 径向占据密度环 + 9 阶极坐标 DFT 幅值谱，克服单帧 180° 激光逆向重访视角盲区）
+  std::array<float, 25> computeBevDescriptor(const Vec2 & center_world) const;
 
   // 导出 ROS 标准左下角原点 OccupancyGrid（-1 未知 / 0 空闲 / 100 占据）
   OccupancyGrid toOccupancyGrid() const;
