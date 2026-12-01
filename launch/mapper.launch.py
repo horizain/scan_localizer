@@ -29,8 +29,8 @@ def _resolve_profile_files(share_dir, profile_name):
     if not profile_name:
         return []
     profiles_dir = os.path.join(share_dir, 'config', 'profiles')
-    if profile_name == 'rk3399':
-        return [os.path.join(profiles_dir, 'rk3399_mapper.yaml')]
+    if profile_name in ('lite', 'pro', 'max'):
+        return [os.path.join(profiles_dir, f'{profile_name}_mapper.yaml')]
     return [profile_name]
 
 
@@ -111,7 +111,7 @@ def generate_launch_description():
             description='Base YAML parameter file (defaults to config/mapper.yaml)'),
         DeclareLaunchArgument(
             'profile', default_value='',
-            description='Optional delta profile: rk3399 or custom YAML path'),
+            description='Optional delta profile: lite, pro, max, or custom YAML path'),
         DeclareLaunchArgument(
             'override_params_file', default_value='',
             description='Optional site/robot delta YAML overlaid on top of base and profile'),

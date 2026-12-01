@@ -299,22 +299,25 @@ scan_slam/
 
 `scan_slam` 内置纯 C++20 子图位姿图建图引擎 `scan_mapper`，支持 ≥10,000 m² 场景实时建图、4D EKF IMU 零偏融合、空间哈希多候选异步闭环、1 B/格冻结子图压缩、5 cm 闭环场解耦、子图级逆向 Log-Odds 快速拼图以及 `.ssmap` 二进制多会话续建（详见基准 [docs/mapper_benchmark_results_x86.txt](docs/mapper_benchmark_results_x86.txt)）。
 
-### 硬件 × 精度三档配置 Profile（叠加在 `config/mapper.yaml` 之上）
+### Lite / Pro / Max 三档建图配置 Profile（叠加在 `config/mapper.yaml` 之上）
 
-| 档位 | 适用平台 | 配置文件 | 分辨率 | 激光采样 | 闭环场 LRU 上限 | 适用场景 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **L1 轻量级** | RK3399 / RPi4 | [config/profiles/rk3399_mapper.yaml](config/profiles/rk3399_mapper.yaml) | 5 cm | `scan_subsample: 2` | 16 | 中小场景实时建图、严格算力与内存预算 |
-| **L2 标准万平米级** | RK3588（4×A76） | [config/profiles/rk3588_mapper.yaml](config/profiles/rk3588_mapper.yaml) | 5 cm | `scan_subsample: 1` | 48 | ≥10,000 m² 仓库/园区标准高精度建图 |
-| **L3 高精万平米级** | x86_64 / Jetson Orin | [config/profiles/x86_highres_mapper.yaml](config/profiles/x86_highres_mapper.yaml) | 2.5 cm（闭环场 5 cm） | `scan_subsample: 1` | 64 | ≥10,000 m² 精细建图与高精度对接地图导出 |
+| 档位 | 配置文件 | 分辨率 | 激光采样 | 闭环场 LRU 上限 | 适用定位 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Lite** | [config/profiles/lite_mapper.yaml](config/profiles/lite_mapper.yaml) | 5 cm | `scan_subsample: 2` | 16 | 轻量级低功耗场景，严格控制 CPU 与内存占用 |
+| **Pro** | [config/profiles/pro_mapper.yaml](config/profiles/pro_mapper.yaml) | 5 cm | `scan_subsample: 1` | 48 | 标准万平米级（≥10,000 m²）高精度实时建图 |
+| **Max** | [config/profiles/max_mapper.yaml](config/profiles/max_mapper.yaml) | 2.5 cm（闭环场 5 cm） | `scan_subsample: 1` | 64 | 高精万平米级（≥10,000 m²）精细建图与对接地图导出 |
 
 ```bash
 # 运行 M1–M7 建图基准（含 100×100m 万平米 5cm / 2.5cm 压测）
 ros2 run scan_slam scan_mapper_benchmark
 
-# 按硬件档位启动建图节点（以 RK3588 万平米 5cm 档为例）
+# 按档位启动建图节点（支持 lite / pro / max，以 pro 档为例）
+ros2 launch scan_slam mapper.launch.py profile:=pro autostart:=true
+
+# 或显式叠加 YAML 启动独立节点：
 ros2 run scan_slam scan_mapper_node --ros-args \
   --params-file $(ros2 pkg prefix scan_slam)/share/scan_slam/config/mapper.yaml \
-  --params-file $(ros2 pkg prefix scan_slam)/share/scan_slam/config/profiles/rk3588_mapper.yaml \
+  --params-file $(ros2 pkg prefix scan_slam)/share/scan_slam/config/profiles/pro_mapper.yaml \
   -p autostart:=true
 ```
 
