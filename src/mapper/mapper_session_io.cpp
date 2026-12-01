@@ -14,10 +14,18 @@
 
 #include "scan_slam/mapper/mapper_core.hpp"
 
+#ifdef __unix__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -58,6 +66,80 @@ bool read_pod(std::istream & is, T & v, std::uint32_t & crc)
   return true;
 }
 
+
+bool write_session_durable_atomic(
+  const std::string & path,
+  const std::string & payload,
+  std::string & err)
+{
+  namespace fs = std::filesystem;
+  const fs::path dst(path);
+  const fs::path tmp = dst.string() + ".tmp";
+  std::error_code ec;
+#ifdef __unix__
+  const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) {
+    err = "MapperCore::saveSession: cannot open temp file for writing";
+    return false;
+  }
+  const char * ptr = payload.data();
+  std::size_t remaining = payload.size();
+  while (remaining > 0u) {
+    const ssize_t n = ::write(fd, ptr, remaining);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      ::close(fd);
+      fs::remove(tmp, ec);
+      err = "MapperCore::saveSession: write failed";
+      return false;
+    }
+    ptr += n;
+    remaining -= static_cast<std::size_t>(n);
+  }
+  const int sync_rc = ::fsync(fd);
+  const int close_rc = ::close(fd);
+  if (sync_rc != 0 || close_rc != 0) {
+    fs::remove(tmp, ec);
+    err = "MapperCore::saveSession: fsync/close failed";
+    return false;
+  }
+#else
+  {
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+      err = "MapperCore::saveSession: cannot open temp file for writing";
+      return false;
+    }
+    ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    ofs.flush();
+    if (!ofs.good()) {
+      ofs.close();
+      fs::remove(tmp, ec);
+      err = "MapperCore::saveSession: write failed";
+      return false;
+    }
+  }
+#endif
+  fs::rename(tmp, dst, ec);
+  if (ec) {
+    fs::remove(tmp, ec);
+    err = "MapperCore::saveSession: atomic rename failed";
+    return false;
+  }
+#ifdef __unix__
+  const fs::path parent = dst.parent_path();
+  const fs::path dir = parent.empty() ? fs::path(".") : parent;
+  const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+  if (dfd >= 0) {
+    (void)::fsync(dfd);
+    ::close(dfd);
+  }
+#endif
+  return true;
+}
+
 }  // namespace
 
 bool MapperCore::saveSession(const std::string & ssmap_path, std::string & err)
@@ -85,11 +167,7 @@ bool MapperCore::saveSession(const std::string & ssmap_path, std::string & err)
     return false;
   }
 
-  std::ofstream ofs(ssmap_path, std::ios::binary | std::ios::trunc);
-  if (!ofs) {
-    err = "MapperCore::saveSession: cannot open file for writing";
-    return false;
-  }
+  std::ostringstream ofs(std::ios::binary);
 
   std::uint32_t crc = 2166136261u;
   ofs.write(kSsmapMagic, sizeof(kSsmapMagic));
@@ -169,12 +247,11 @@ bool MapperCore::saveSession(const std::string & ssmap_path, std::string & err)
   }
 
   ok = ok && static_cast<bool>(ofs.write(reinterpret_cast<const char *>(&crc), sizeof(crc)));
-  ofs.flush();
   if (!ok || !ofs.good()) {
-    err = "MapperCore::saveSession: write failed";
+    err = "MapperCore::saveSession: serialization failed";
     return false;
   }
-  return true;
+  return write_session_durable_atomic(ssmap_path, ofs.str(), err);
 }
 
 bool MapperCore::loadSession(

@@ -71,7 +71,21 @@ private:
   void readParameters();
   MapperPipelineConfig buildPipelineConfig() const;
 
+  struct SecondaryScanCache
+  {
+    Scan scan;
+    std::vector<double> rel_times;
+    double stamp_s{0.0};
+    bool valid{false};
+  };
+
+  bool parseLaserScan(
+    const sensor_msgs::msg::LaserScan & msg,
+    bool require_tf,
+    Scan & out_scan,
+    std::vector<double> & out_rel_times) const;
   void onScan(const sensor_msgs::msg::LaserScan::SharedPtr msg);
+  void onSecondaryScan(std::size_t idx, const sensor_msgs::msg::LaserScan::SharedPtr msg);
   void onOdom(const nav_msgs::msg::Odometry::SharedPtr msg);
   void onImu(const sensor_msgs::msg::Imu::SharedPtr msg);
   void onSaveMapPath(const std_msgs::msg::String::SharedPtr msg);
@@ -114,6 +128,8 @@ private:
   std::string save_session_path_{"/tmp/scan_mapper_session.ssmap"};
   std::string load_session_path_;
   int min_scan_points_{10};
+  std::vector<std::string> scan_topics_;
+  double multi_scan_sync_window_s_{0.15};
 
   MapperPipelineConfig pipe_cfg_{};
 
@@ -141,7 +157,10 @@ private:
   rclcpp_lifecycle::LifecyclePublisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr
     status_pub_;
 
+  mutable std::mutex secondary_scans_mtx_;
+  std::vector<SecondaryScanCache> secondary_scans_;
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
+  std::vector<rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr> secondary_scan_subs_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr save_path_sub_;

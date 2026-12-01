@@ -26,6 +26,8 @@ scan_mapper:
     save_session_path: "/tmp/scan_mapper_session.ssmap"
     load_session_path: ""
     min_scan_points: 10
+    scan_topics: []             # 空则默认订阅单雷达 scan；多雷达按 [主雷达, 副雷达...] 填写
+    multi_scan_sync_window_s: 0.15  # 多雷达同步融合最大时间差 (s)
 
     # 子图与关键帧
     resolution: 0.05

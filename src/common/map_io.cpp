@@ -17,7 +17,13 @@
 // ============================================================================
 #include "scan_slam/common/map_io.hpp"
 
+#ifdef __unix__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
+#include <cerrno>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -402,6 +408,87 @@ bool load_map_yaml(
   return true;
 }
 
+
+namespace
+{
+
+bool write_bytes_durable_atomic(
+  const std::filesystem::path & dst,
+  const void * data,
+  std::size_t size,
+  std::string & err)
+{
+  namespace fs = std::filesystem;
+  const fs::path tmp = dst.string() + ".tmp";
+  std::error_code ec;
+#ifdef __unix__
+  const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) {
+    err = "cannot open temp file for writing: " + tmp.string();
+    return false;
+  }
+  const auto * ptr = static_cast<const char *>(data);
+  std::size_t remaining = size;
+  while (remaining > 0u) {
+    const ssize_t n = ::write(fd, ptr, remaining);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      ::close(fd);
+      fs::remove(tmp, ec);
+      err = "failed writing temp file: " + tmp.string();
+      return false;
+    }
+    ptr += n;
+    remaining -= static_cast<std::size_t>(n);
+  }
+  const int sync_rc = ::fsync(fd);
+  const int close_rc = ::close(fd);
+  if (sync_rc != 0 || close_rc != 0) {
+    fs::remove(tmp, ec);
+    err = "failed fsync/close temp file: " + tmp.string();
+    return false;
+  }
+#else
+  {
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) {
+      err = "cannot open temp file for writing: " + tmp.string();
+      return false;
+    }
+    if (size > 0u) {
+      f.write(static_cast<const char *>(data), static_cast<std::streamsize>(size));
+    }
+    f.flush();
+    if (!f.good()) {
+      f.close();
+      fs::remove(tmp, ec);
+      err = "failed writing temp file: " + tmp.string();
+      return false;
+    }
+  }
+#endif
+  fs::rename(tmp, dst, ec);
+  if (ec) {
+    fs::remove(tmp, ec);
+    err = "failed atomically renaming temp file to: " + dst.string();
+    return false;
+  }
+#ifdef __unix__
+  const fs::path parent = dst.parent_path();
+  const fs::path dir = parent.empty() ? fs::path(".") : parent;
+  const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+  if (dfd >= 0) {
+    (void)::fsync(dfd);
+    ::close(dfd);
+  }
+#endif
+  return true;
+}
+
+}  // namespace
+
 bool save_map_yaml(
   const OccupancyGrid & grid, const std::string & base_path,
   std::string & err)
@@ -427,17 +514,15 @@ bool save_map_yaml(
     return false;
   }
 
-  // PGM：占据=黑(0)，自由=白(254)，未知=灰(205) —— map_server 同款
+  // PGM：占据=黑(0)，自由=白(254)，未知=灰(205) —— map_server 同款，原子落盘防断电损坏
   const std::filesystem::path pgm_fs(base_path + ".pgm");
   {
-    std::ofstream f(pgm_fs, std::ios::binary);
-    if (!f.is_open()) {
-      err = "cannot write pgm: " + pgm_fs.string();
-      return false;
-    }
-    f << "P5\n# scan_localizer map\n" << grid.width << " " << grid.height <<
-      "\n255\n";
-    std::vector<uint8_t> buf(expected);
+    std::ostringstream hdr;
+    hdr << "P5\n# scan_localizer map\n" << grid.width << " " << grid.height << "\n255\n";
+    const std::string hdr_str = hdr.str();
+    std::vector<uint8_t> buf(hdr_str.size() + expected);
+    std::copy(hdr_str.begin(), hdr_str.end(), buf.begin());
+    uint8_t * pix = buf.data() + hdr_str.size();
     for (int iy = 0; iy < grid.height; ++iy) {
       const std::size_t row_pgm =
         static_cast<std::size_t>(grid.height - 1 - iy);
@@ -450,36 +535,26 @@ bool save_map_yaml(
           row_pgm * static_cast<std::size_t>(grid.width) +
           static_cast<std::size_t>(ix);
         const int8_t c = grid.cells[src_idx];
-        buf[dst_idx] = c > 65 ? 0 : (c < 0 ? 205 : 254);
+        pix[dst_idx] = c > 65 ? 0 : (c < 0 ? 205 : 254);
       }
     }
-    f.write(
-      reinterpret_cast<const char *>(buf.data()),
-      static_cast<std::streamsize>(buf.size()));
-    f.flush();
-    if (!f.good()) {
-      err = "failed writing pgm: " + pgm_fs.string();
+    if (!write_bytes_durable_atomic(pgm_fs, buf.data(), buf.size(), err)) {
       return false;
     }
   }
 
-  // YAML（ROS 标准左下角 origin 约定）
+  // YAML（ROS 标准左下角 origin 约定，PGM 落盘后再原子提交 YAML）
   const std::filesystem::path yaml_fs(base_path + ".yaml");
   {
-    std::ofstream f(yaml_fs);
-    if (!f.is_open()) {
-      err = "cannot write yaml: " + yaml_fs.string();
-      return false;
-    }
+    std::ostringstream yss;
     const std::string pgm_name = pgm_fs.filename().string();
-    f << std::setprecision(10);
-    f << "image: " << pgm_name << "\n";
-    f << "resolution: " << grid.resolution << "\n";
-    f << "origin: [" << grid.origin_x << ", " << grid.origin_y << ", 0.0]\n";
-    f << "negate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n";
-    f.flush();
-    if (!f.good()) {
-      err = "failed writing yaml: " + yaml_fs.string();
+    yss << std::setprecision(10);
+    yss << "image: " << pgm_name << "\n";
+    yss << "resolution: " << grid.resolution << "\n";
+    yss << "origin: [" << grid.origin_x << ", " << grid.origin_y << ", 0.0]\n";
+    yss << "negate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n";
+    const std::string ystr = yss.str();
+    if (!write_bytes_durable_atomic(yaml_fs, ystr.data(), ystr.size(), err)) {
       return false;
     }
   }
