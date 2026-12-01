@@ -1,0 +1,890 @@
+// Copyright 2026 ruijianding
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// ============================================================================
+// 统一离线公开数据集 2D 建图评测工具（零 ROS 依赖，可直接用于横比与 CI 门控）
+//
+// 支持输入格式：
+//   - Carmen .clf / .gfs（FLASER / ROBOTLASER1，适配 Intel/MIT/Freiburg/ACES 等经典公开集）
+//   - 统一文本流 .slocds（SCAN / IMU 记录，便于 rosbag 转换后接入 MiR100/德博/GP-SLAM-2D）
+//
+// 支持评测口径：
+//   - Kümmerle/Burgard .relations 相对位姿关系误差（平移 Mean±Std/RMSE、旋转 Mean±Std/RMSE）
+//   - TUM / 2D 轨迹真值 Umeyama SE(2) 对齐 ATE（RMSE/Mean/Median/Max）
+//   - 单帧耗时 p50/p90/p99、实时倍率 RTF、建图与出图耗时、峰值 RSS (VmHWM)
+// ============================================================================
+#include <Eigen/Dense>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "scan_slam/common/se2.hpp"
+#include "scan_slam/mapper/mapper_core.hpp"
+#include "scan_slam/mapper/mapper_pipeline.hpp"
+
+namespace
+{
+
+using sloc::MapperConfig;
+using sloc::MapperCore;
+using sloc::MapperPipeline;
+using sloc::MapperPipelineConfig;
+using sloc::OccupancyGrid;
+using sloc::Pose2;
+using sloc::Scan;
+using sloc::Vec2;
+using sloc::kPi;
+using sloc::wrap_angle;
+
+struct ImuSample
+{
+  double stamp_s{0.0};
+  double wz{0.0};
+  bool has_tilt{false};
+  double roll{0.0};
+  double pitch{0.0};
+};
+
+struct DatasetFrame
+{
+  double stamp_s{0.0};
+  bool has_odom{false};
+  Pose2 odom{};
+  Scan scan;
+};
+
+struct RelationGT
+{
+  double t1{0.0};
+  double t2{0.0};
+  Pose2 rel{};
+};
+
+struct GtPose
+{
+  double stamp_s{0.0};
+  Pose2 pose{};
+};
+
+struct EvalArgs
+{
+  std::string input_path;
+  std::string relations_path;
+  std::string gt_tum_path;
+  std::string json_out_path;
+  std::string map_out_base;
+  std::string traj_out_path;
+  std::string profile{"pro"};
+  bool sync_mode{false};
+  bool no_odom{false};
+  double resolution{-1.0};
+  double max_range{30.0};
+  int submap_scans{-1};
+  double loop_radius{-1.0};
+  int max_frames{0};
+};
+
+double read_peak_rss_mb()
+{
+  std::ifstream ifs("/proc/self/status");
+  std::string line;
+  while (std::getline(ifs, line)) {
+    if (line.rfind("VmHWM:", 0) == 0) {
+      std::istringstream iss(line.substr(6));
+      double kb = 0.0;
+      if (iss >> kb) {
+        return kb / 1024.0;
+      }
+    }
+  }
+  return 0.0;
+}
+
+double percentile_sorted(const std::vector<double> & sorted, double p)
+{
+  if (sorted.empty()) {
+    return 0.0;
+  }
+  const double idx_f = std::clamp(p, 0.0, 1.0) * static_cast<double>(sorted.size() - 1u);
+  const std::size_t idx = static_cast<std::size_t>(std::lround(idx_f));
+  return sorted[std::min(idx, sorted.size() - 1u)];
+}
+
+void build_scan_points(
+  const std::vector<double> & ranges,
+  double angle_min,
+  double angle_inc,
+  double max_valid_range,
+  const Pose2 & base_to_laser,
+  Scan & out)
+{
+  out.points.clear();
+  out.origins.clear();
+  out.points.reserve(ranges.size());
+  const bool has_offset =
+    std::hypot(base_to_laser.x, base_to_laser.y) > 1e-4 ||
+    std::abs(base_to_laser.theta) > 1e-4;
+  if (has_offset) {
+    out.origins.reserve(ranges.size());
+  }
+  const double cl = std::cos(base_to_laser.theta);
+  const double sl = std::sin(base_to_laser.theta);
+  for (std::size_t i = 0; i < ranges.size(); ++i) {
+    const double r = ranges[i];
+    if (!std::isfinite(r) || r < 0.05 || r >= max_valid_range) {
+      continue;
+    }
+    const double a = angle_min + static_cast<double>(i) * angle_inc;
+    const double lx = r * std::cos(a);
+    const double ly = r * std::sin(a);
+    if (has_offset) {
+      const double bx = base_to_laser.x + cl * lx - sl * ly;
+      const double by = base_to_laser.y + sl * lx + cl * ly;
+      out.points.emplace_back(bx, by);
+      out.origins.emplace_back(base_to_laser.x, base_to_laser.y);
+    } else {
+      out.points.emplace_back(lx, ly);
+    }
+  }
+}
+
+bool load_dataset(
+  const std::string & path,
+  double max_range_filter,
+  int max_frames,
+  std::vector<DatasetFrame> & frames,
+  std::vector<ImuSample> & imus,
+  std::string & err)
+{
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) {
+    err = "cannot open dataset: " + path;
+    return false;
+  }
+  frames.clear();
+  imus.clear();
+  std::string line;
+  while (std::getline(ifs, line)) {
+    if (line.empty() || line[0] == '#') {
+      continue;
+    }
+    std::istringstream iss(line);
+    std::string tag;
+    if (!(iss >> tag)) {
+      continue;
+    }
+    if (tag == "FLASER") {
+      int n = 0;
+      if (!(iss >> n) || n <= 0) {
+        continue;
+      }
+      std::vector<double> ranges(static_cast<std::size_t>(n));
+      bool ok = true;
+      for (int i = 0; i < n; ++i) {
+        if (!(iss >> ranges[static_cast<std::size_t>(i)])) {
+          ok = false;
+          break;
+        }
+      }
+      double lx = 0.0, ly = 0.0, lth = 0.0;
+      double ox = 0.0, oy = 0.0, oth = 0.0;
+      double stamp = 0.0;
+      if (!ok || !(iss >> lx >> ly >> lth >> ox >> oy >> oth >> stamp)) {
+        continue;
+      }
+      const Pose2 odom_p(ox, oy, wrap_angle(oth));
+      const Pose2 laser_p(lx, ly, wrap_angle(lth));
+      const Pose2 base_to_laser = odom_p.inverse() * laser_p;
+      DatasetFrame fr;
+      fr.stamp_s = stamp;
+      fr.has_odom = true;
+      fr.odom = odom_p;
+      const double angle_inc = kPi / static_cast<double>(n);
+      const double angle_min = -0.5 * kPi;
+      const double range_cap = std::min(max_range_filter, 79.0);
+      build_scan_points(ranges, angle_min, angle_inc, range_cap, base_to_laser, fr.scan);
+      if (fr.scan.points.size() >= 10u) {
+        frames.push_back(std::move(fr));
+      }
+    } else if (tag == "ROBOTLASER1") {
+      int laser_type = 0, remission_mode = 0, n = 0;
+      double start_ang = 0.0, fov = 0.0, ang_res = 0.0, max_r = 0.0, acc = 0.0;
+      if (!(iss >> laser_type >> start_ang >> fov >> ang_res >> max_r >> acc >>
+        remission_mode >> n) || n <= 0)
+      {
+        continue;
+      }
+      std::vector<double> ranges(static_cast<std::size_t>(n));
+      bool ok = true;
+      for (int i = 0; i < n; ++i) {
+        if (!(iss >> ranges[static_cast<std::size_t>(i)])) {
+          ok = false;
+          break;
+        }
+      }
+      int n_rem = 0;
+      if (!ok || !(iss >> n_rem) || n_rem < 0) {
+        continue;
+      }
+      for (int i = 0; i < n_rem; ++i) {
+        double dummy = 0.0;
+        if (!(iss >> dummy)) {
+          ok = false;
+          break;
+        }
+      }
+      double lx = 0.0, ly = 0.0, lth = 0.0;
+      double ox = 0.0, oy = 0.0, oth = 0.0;
+      double tv = 0.0, rv = 0.0, fsd = 0.0, ssd = 0.0, ta = 0.0, stamp = 0.0;
+      if (!ok || !(iss >> lx >> ly >> lth >> ox >> oy >> oth >>
+        tv >> rv >> fsd >> ssd >> ta >> stamp))
+      {
+        continue;
+      }
+      const Pose2 odom_p(ox, oy, wrap_angle(oth));
+      const Pose2 laser_p(lx, ly, wrap_angle(lth));
+      const Pose2 base_to_laser = odom_p.inverse() * laser_p;
+      DatasetFrame fr;
+      fr.stamp_s = stamp;
+      fr.has_odom = true;
+      fr.odom = odom_p;
+      const double range_cap = std::min(max_range_filter, std::max(1.0, max_r - 0.1));
+      build_scan_points(ranges, start_ang, ang_res, range_cap, base_to_laser, fr.scan);
+      if (fr.scan.points.size() >= 10u) {
+        frames.push_back(std::move(fr));
+      }
+    } else if (tag == "SCAN") {
+      double stamp = 0.0, ox = 0.0, oy = 0.0, oth = 0.0;
+      double ang_min = 0.0, ang_inc = 0.0, max_r = 0.0;
+      int n = 0;
+      if (!(iss >> stamp >> ox >> oy >> oth >> ang_min >> ang_inc >> max_r >> n) || n <= 0) {
+        continue;
+      }
+      std::vector<double> ranges(static_cast<std::size_t>(n));
+      bool ok = true;
+      for (int i = 0; i < n; ++i) {
+        if (!(iss >> ranges[static_cast<std::size_t>(i)])) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) {
+        continue;
+      }
+      DatasetFrame fr;
+      fr.stamp_s = stamp;
+      fr.has_odom = true;
+      fr.odom = Pose2(ox, oy, wrap_angle(oth));
+      const double range_cap = std::min(max_range_filter, std::max(1.0, max_r - 0.05));
+      build_scan_points(ranges, ang_min, ang_inc, range_cap, Pose2{}, fr.scan);
+      if (fr.scan.points.size() >= 10u) {
+        frames.push_back(std::move(fr));
+      }
+    } else if (tag == "IMU") {
+      ImuSample im;
+      if (iss >> im.stamp_s >> im.wz) {
+        if (iss >> im.roll >> im.pitch) {
+          im.has_tilt = true;
+        }
+        imus.push_back(im);
+      }
+    }
+    if (max_frames > 0 && static_cast<int>(frames.size()) >= max_frames) {
+      break;
+    }
+  }
+  if (frames.empty()) {
+    err = "no valid laser frames parsed from: " + path;
+    return false;
+  }
+  return true;
+}
+
+bool load_relations(const std::string & path, std::vector<RelationGT> & rels)
+{
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) {
+    return false;
+  }
+  rels.clear();
+  std::string line;
+  while (std::getline(ifs, line)) {
+    if (line.empty() || line[0] == '#') {
+      continue;
+    }
+    std::istringstream iss(line);
+    double t1 = 0.0, t2 = 0.0, dx = 0.0, dy = 0.0, dz = 0.0;
+    double dr = 0.0, dp = 0.0, dyaw = 0.0;
+    if (iss >> t1 >> t2 >> dx >> dy >> dz >> dr >> dp >> dyaw) {
+      rels.push_back({t1, t2, Pose2(dx, dy, wrap_angle(dyaw))});
+    }
+  }
+  return !rels.empty();
+}
+
+bool load_gt_tum(const std::string & path, std::vector<GtPose> & gts)
+{
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) {
+    return false;
+  }
+  gts.clear();
+  std::string line;
+  while (std::getline(ifs, line)) {
+    if (line.empty() || line[0] == '#') {
+      continue;
+    }
+    std::istringstream iss(line);
+    std::vector<double> vals;
+    double v = 0.0;
+    while (iss >> v) {
+      vals.push_back(v);
+    }
+    if (vals.size() >= 8u) {
+      const double qx = vals[4], qy = vals[5], qz = vals[6], qw = vals[7];
+      const double yaw = std::atan2(
+        2.0 * (qw * qz + qx * qy),
+        1.0 - 2.0 * (qy * qy + qz * qz));
+      gts.push_back({vals[0], Pose2(vals[1], vals[2], wrap_angle(yaw))});
+    } else if (vals.size() >= 4u) {
+      gts.push_back({vals[0], Pose2(vals[1], vals[2], wrap_angle(vals[3]))});
+    }
+  }
+  return !gts.empty();
+}
+
+int find_nearest_index(const std::vector<double> & stamps, double target, double max_dt)
+{
+  if (stamps.empty()) {
+    return -1;
+  }
+  auto it = std::lower_bound(stamps.begin(), stamps.end(), target);
+  int best = -1;
+  double best_dt = max_dt + 1.0;
+  auto check = [&](std::vector<double>::const_iterator cand) {
+      if (cand == stamps.end()) {
+        return;
+      }
+      const double dt = std::abs(*cand - target);
+      if (dt <= max_dt && dt < best_dt) {
+        best_dt = dt;
+        best = static_cast<int>(cand - stamps.begin());
+      }
+    };
+  check(it);
+  if (it != stamps.begin()) {
+    check(it - 1);
+  }
+  return best;
+}
+
+struct RelationStats
+{
+  std::size_t total{0};
+  std::size_t evaluated{0};
+  double trans_mean_m{0.0};
+  double trans_std_m{0.0};
+  double trans_rmse_m{0.0};
+  double trans_max_m{0.0};
+  double rot_mean_deg{0.0};
+  double rot_std_deg{0.0};
+  double rot_rmse_deg{0.0};
+  double rot_max_deg{0.0};
+};
+
+RelationStats eval_relations(
+  const std::vector<double> & stamps,
+  const std::vector<Pose2> & poses,
+  const std::vector<RelationGT> & rels)
+{
+  RelationStats st;
+  st.total = rels.size();
+  std::vector<double> te;
+  std::vector<double> re;
+  te.reserve(rels.size());
+  re.reserve(rels.size());
+
+  for (const auto & r : rels) {
+    const int i1 = find_nearest_index(stamps, r.t1, 0.05);
+    const int i2 = find_nearest_index(stamps, r.t2, 0.05);
+    if (i1 < 0 || i2 < 0) {
+      continue;
+    }
+    const Pose2 est_rel = poses[static_cast<std::size_t>(i1)].inverse() *
+      poses[static_cast<std::size_t>(i2)];
+    const Pose2 err = r.rel.inverse() * est_rel;
+    const double d_trans = std::hypot(err.x, err.y);
+    const double d_rot_deg = std::abs(wrap_angle(err.theta)) * 180.0 / kPi;
+    te.push_back(d_trans);
+    re.push_back(d_rot_deg);
+    st.trans_max_m = std::max(st.trans_max_m, d_trans);
+    st.rot_max_deg = std::max(st.rot_max_deg, d_rot_deg);
+  }
+  st.evaluated = te.size();
+  if (te.empty()) {
+    return st;
+  }
+  auto calc_m_s_r = [](const std::vector<double> & v, double & mean, double & sd, double & rmse) {
+      double sum = 0.0;
+      double sq = 0.0;
+      for (double x : v) {
+        sum += x;
+        sq += x * x;
+      }
+      mean = sum / static_cast<double>(v.size());
+      rmse = std::sqrt(sq / static_cast<double>(v.size()));
+      double var = 0.0;
+      for (double x : v) {
+        const double d = x - mean;
+        var += d * d;
+      }
+      sd = std::sqrt(var / static_cast<double>(v.size()));
+    };
+  calc_m_s_r(te, st.trans_mean_m, st.trans_std_m, st.trans_rmse_m);
+  calc_m_s_r(re, st.rot_mean_deg, st.rot_std_deg, st.rot_rmse_deg);
+  return st;
+}
+
+struct AteStats
+{
+  std::size_t matched{0};
+  double rmse_m{0.0};
+  double mean_m{0.0};
+  double median_m{0.0};
+  double max_m{0.0};
+};
+
+AteStats eval_ate_se2(
+  const std::vector<double> & stamps,
+  const std::vector<Pose2> & poses,
+  const std::vector<GtPose> & gts)
+{
+  AteStats st;
+  std::vector<Vec2> P_est;
+  std::vector<Vec2> P_gt;
+  for (const auto & g : gts) {
+    const int idx = find_nearest_index(stamps, g.stamp_s, 0.05);
+    if (idx >= 0) {
+      const auto & p = poses[static_cast<std::size_t>(idx)];
+      P_est.emplace_back(p.x, p.y);
+      P_gt.emplace_back(g.pose.x, g.pose.y);
+    }
+  }
+  st.matched = P_est.size();
+  if (P_est.size() < 2u) {
+    return st;
+  }
+  Vec2 mean_e = Vec2::Zero();
+  Vec2 mean_g = Vec2::Zero();
+  for (std::size_t i = 0; i < P_est.size(); ++i) {
+    mean_e += P_est[i];
+    mean_g += P_gt[i];
+  }
+  mean_e /= static_cast<double>(P_est.size());
+  mean_g /= static_cast<double>(P_gt.size());
+
+  Eigen::Matrix2d H = Eigen::Matrix2d::Zero();
+  for (std::size_t i = 0; i < P_est.size(); ++i) {
+    H += (P_est[i] - mean_e) * (P_gt[i] - mean_g).transpose();
+  }
+  Eigen::JacobiSVD<Eigen::Matrix2d> svd(H, Eigen::ComputeFullU | Eigen::ComputeFullV);
+  Eigen::Matrix2d R = svd.matrixV() * svd.matrixU().transpose();
+  if (R.determinant() < 0.0) {
+    Eigen::Matrix2d V = svd.matrixV();
+    V.col(1) *= -1.0;
+    R = V * svd.matrixU().transpose();
+  }
+  const Vec2 t = mean_g - R * mean_e;
+
+  std::vector<double> errs;
+  errs.reserve(P_est.size());
+  double sum = 0.0;
+  double sq = 0.0;
+  for (std::size_t i = 0; i < P_est.size(); ++i) {
+    const double e = (R * P_est[i] + t - P_gt[i]).norm();
+    errs.push_back(e);
+    sum += e;
+    sq += e * e;
+    st.max_m = std::max(st.max_m, e);
+  }
+  std::sort(errs.begin(), errs.end());
+  st.mean_m = sum / static_cast<double>(errs.size());
+  st.rmse_m = std::sqrt(sq / static_cast<double>(errs.size()));
+  st.median_m = percentile_sorted(errs, 0.50);
+  return st;
+}
+
+void apply_profile(const std::string & profile, MapperPipelineConfig & pcfg)
+{
+  pcfg.core.enable_loop_closure = true;
+  pcfg.core.final_map_reproject = false;
+  pcfg.core.loop_map_resolution_m = 0.05;
+  if (profile == "lite") {
+    pcfg.core.submap.resolution = 0.05;
+    pcfg.core.scan_subsample = 2;
+    pcfg.core.submap_num_scans = 40;
+    pcfg.core.loop_check_every_n_keyframes = 4;
+    pcfg.core.loop_max_local_candidates = 4;
+    pcfg.core.loop_max_edges_per_check = 1;
+    pcfg.core.max_cached_loop_fields = 16;
+  } else if (profile == "max") {
+    pcfg.core.submap.resolution = 0.025;
+    pcfg.core.scan_subsample = 1;
+    pcfg.core.submap_num_scans = 50;
+    pcfg.core.loop_check_every_n_keyframes = 3;
+    pcfg.core.loop_max_local_candidates = 8;
+    pcfg.core.loop_max_edges_per_check = 2;
+    pcfg.core.max_cached_loop_fields = 64;
+  } else {
+    // 默认 pro 档位
+    pcfg.core.submap.resolution = 0.05;
+    pcfg.core.scan_subsample = 1;
+    pcfg.core.submap_num_scans = 45;
+    pcfg.core.loop_check_every_n_keyframes = 3;
+    pcfg.core.loop_max_local_candidates = 6;
+    pcfg.core.loop_max_edges_per_check = 2;
+    pcfg.core.max_cached_loop_fields = 48;
+  }
+}
+
+bool parse_args(int argc, char ** argv, EvalArgs & a)
+{
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    auto need_val = [&](const std::string & opt) -> std::string {
+        if (i + 1 >= argc) {
+          std::cerr << "Missing value for " << opt << "\n";
+          return "";
+        }
+        return argv[++i];
+      };
+    if (arg == "--input") {
+      a.input_path = need_val(arg);
+    } else if (arg == "--relations") {
+      a.relations_path = need_val(arg);
+    } else if (arg == "--gt-tum") {
+      a.gt_tum_path = need_val(arg);
+    } else if (arg == "--json-out") {
+      a.json_out_path = need_val(arg);
+    } else if (arg == "--map-out") {
+      a.map_out_base = need_val(arg);
+    } else if (arg == "--traj-out") {
+      a.traj_out_path = need_val(arg);
+    } else if (arg == "--profile") {
+      a.profile = need_val(arg);
+    } else if (arg == "--sync") {
+      a.sync_mode = true;
+    } else if (arg == "--no-odom") {
+      a.no_odom = true;
+    } else if (arg == "--resolution") {
+      a.resolution = std::stod(need_val(arg));
+    } else if (arg == "--max-range") {
+      a.max_range = std::stod(need_val(arg));
+    } else if (arg == "--submap-scans") {
+      a.submap_scans = std::stoi(need_val(arg));
+    } else if (arg == "--loop-radius") {
+      a.loop_radius = std::stod(need_val(arg));
+    } else if (arg == "--max-frames") {
+      a.max_frames = std::stoi(need_val(arg));
+    } else if (arg == "-h" || arg == "--help") {
+      std::cout << "Usage: scan_mapper_dataset_eval --input <file.clf|.slocds> "
+                << "[--relations <file.relations>] [--gt-tum <gt.txt>] "
+                << "[--profile lite|pro|max] [--sync] [--no-odom] "
+                << "[--json-out <out.json>] [--map-out <base>] [--traj-out <tum.txt>]\n";
+      return false;
+    }
+  }
+  return !a.input_path.empty();
+}
+
+}  // namespace
+
+int main(int argc, char ** argv)
+{
+  EvalArgs args;
+  if (!parse_args(argc, argv, args)) {
+    return 1;
+  }
+
+  std::vector<DatasetFrame> frames;
+  std::vector<ImuSample> imus;
+  std::string err;
+  if (!load_dataset(args.input_path, args.max_range, args.max_frames, frames, imus, err)) {
+    std::cerr << "Error: " << err << "\n";
+    return 2;
+  }
+
+  MapperPipelineConfig pcfg;
+  apply_profile(args.profile, pcfg);
+  pcfg.core.submap.max_ray_range = args.max_range;
+  pcfg.core.async_loop_closure = !args.sync_mode;
+  if (args.resolution > 0.0) {
+    pcfg.core.submap.resolution = args.resolution;
+  }
+  if (args.submap_scans > 0) {
+    pcfg.core.submap_num_scans = args.submap_scans;
+  }
+  if (args.loop_radius > 0.0) {
+    pcfg.core.loop_search_radius_m = args.loop_radius;
+  }
+  if (!imus.empty()) {
+    pcfg.core.use_imu = true;
+  }
+
+  std::vector<double> stamps;
+  std::vector<Pose2> online_poses;
+  std::vector<int> frame_kf_id;
+  std::vector<Pose2> kf_online_poses;
+  std::vector<double> frame_ms;
+  stamps.reserve(frames.size());
+  online_poses.reserve(frames.size());
+  frame_kf_id.reserve(frames.size());
+  frame_ms.reserve(frames.size());
+
+  const auto t_total_0 = std::chrono::steady_clock::now();
+  std::size_t imu_idx = 0;
+
+  std::size_t num_keyframes = 0;
+  std::size_t num_submaps = 0;
+  std::size_t num_loops = 0;
+  std::size_t num_global_loops = 0;
+  double mapbuild_ms = 0.0;
+  std::vector<Pose2> final_poses;
+
+  auto reconstruct_final_poses = [&](const std::vector<Pose2> & kf_opt_poses) {
+      final_poses.resize(frames.size());
+      for (std::size_t i = 0; i < frames.size(); ++i) {
+        const int kid = frame_kf_id[i];
+        if (kid >= 0 && static_cast<std::size_t>(kid) < kf_opt_poses.size() &&
+          static_cast<std::size_t>(kid) < kf_online_poses.size())
+        {
+          const Pose2 rel = kf_online_poses[static_cast<std::size_t>(kid)].inverse() *
+            online_poses[i];
+          final_poses[i] = kf_opt_poses[static_cast<std::size_t>(kid)] * rel;
+        } else {
+          final_poses[i] = online_poses[i];
+        }
+      }
+    };
+
+  if (args.sync_mode) {
+    MapperCore core(pcfg.core);
+    int last_kf = -1;
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+      const auto & fr = frames[i];
+      while (imu_idx < imus.size() && imus[imu_idx].stamp_s <= fr.stamp_s) {
+        if (imu_idx > 0) {
+          const double dt = imus[imu_idx].stamp_s - imus[imu_idx - 1].stamp_s;
+          if (dt > 0.0 && dt <= 0.5) {
+            core.onImuGyro(imus[imu_idx].wz, dt);
+          }
+        }
+        if (imus[imu_idx].has_tilt) {
+          core.onImuTilt(imus[imu_idx].roll, imus[imu_idx].pitch);
+        }
+        ++imu_idx;
+      }
+      const auto t0 = std::chrono::steady_clock::now();
+      const auto upd = (fr.has_odom && !args.no_odom) ?
+        core.processScan(fr.stamp_s, fr.scan, fr.odom) :
+        core.processScanWithDelta(fr.stamp_s, fr.scan, Pose2{}, false);
+      const auto t1 = std::chrono::steady_clock::now();
+      frame_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+      stamps.push_back(fr.stamp_s);
+      online_poses.push_back(upd.pose);
+      if (upd.keyframe_inserted && upd.keyframe_id >= 0) {
+        last_kf = upd.keyframe_id;
+        if (static_cast<std::size_t>(last_kf) >= kf_online_poses.size()) {
+          kf_online_poses.resize(static_cast<std::size_t>(last_kf) + 1u);
+        }
+        kf_online_poses[static_cast<std::size_t>(last_kf)] = upd.pose;
+      }
+      frame_kf_id.push_back(last_kf);
+    }
+    (void)core.optimizeGraph();
+    num_keyframes = core.numKeyframes();
+    num_submaps = core.numFinishedSubmaps();
+    num_loops = core.numLoopClosures();
+    num_global_loops = core.numGlobalLoopClosures();
+
+    std::vector<Pose2> kf_opt(num_keyframes);
+    for (std::size_t k = 0; k < num_keyframes; ++k) {
+      kf_opt[k] = core.keyframePose(static_cast<int>(k));
+    }
+    reconstruct_final_poses(kf_opt);
+
+    const auto mb0 = std::chrono::steady_clock::now();
+    if (!args.map_out_base.empty()) {
+      std::string map_err;
+      if (!core.saveMapYaml(args.map_out_base, map_err)) {
+        std::cerr << "Warning: saveMapYaml failed: " << map_err << "\n";
+      }
+    } else {
+      (void)core.buildGlobalMap();
+    }
+    mapbuild_ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - mb0).count();
+  } else {
+    MapperPipeline pipeline(pcfg);
+    int last_kf = -1;
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+      const auto & fr = frames[i];
+      while (imu_idx < imus.size() && imus[imu_idx].stamp_s <= fr.stamp_s) {
+        (void)pipeline.push_imu_gyro(imus[imu_idx].stamp_s, imus[imu_idx].wz);
+        ++imu_idx;
+      }
+      const auto t0 = std::chrono::steady_clock::now();
+      const auto upd = pipeline.process_scan_with_odom(
+        fr.stamp_s, fr.scan, fr.has_odom && !args.no_odom, fr.odom);
+      const auto t1 = std::chrono::steady_clock::now();
+      frame_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+      stamps.push_back(fr.stamp_s);
+      online_poses.push_back(upd.pose);
+      if (upd.keyframe_inserted && upd.keyframe_id >= 0) {
+        last_kf = upd.keyframe_id;
+        if (static_cast<std::size_t>(last_kf) >= kf_online_poses.size()) {
+          kf_online_poses.resize(static_cast<std::size_t>(last_kf) + 1u);
+        }
+        kf_online_poses[static_cast<std::size_t>(last_kf)] = upd.pose;
+      }
+      frame_kf_id.push_back(last_kf);
+    }
+    (void)pipeline.wait_async_idle(30000);
+    const auto diag = pipeline.diagnostics();
+    num_keyframes = diag.num_keyframes;
+    num_submaps = diag.num_finished_submaps;
+    num_loops = diag.num_loop_closures;
+    num_global_loops = diag.worker_global_found;
+    // 异步管线终态位姿直接以在线轨迹评估（或使用 --sync 获取全图优化关键帧轨迹）
+    final_poses = online_poses;
+
+    const auto mb0 = std::chrono::steady_clock::now();
+    if (!args.map_out_base.empty()) {
+      std::string map_err;
+      if (!pipeline.finalize_and_save_map(args.map_out_base, map_err, 10000)) {
+        std::cerr << "Warning: finalize_and_save_map failed: " << map_err << "\n";
+      }
+    } else {
+      (void)pipeline.build_global_map();
+    }
+    mapbuild_ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - mb0).count();
+  }
+
+  const double total_ms = std::chrono::duration<double, std::milli>(
+    std::chrono::steady_clock::now() - t_total_0).count();
+  const double duration_s = std::max(0.0, stamps.back() - stamps.front());
+  const double rtf = (total_ms > 1e-3 && duration_s > 0.0) ?
+    (duration_s / (total_ms * 1e-3)) : 0.0;
+
+  std::sort(frame_ms.begin(), frame_ms.end());
+  const double ms_med = percentile_sorted(frame_ms, 0.50);
+  const double ms_p90 = percentile_sorted(frame_ms, 0.90);
+  const double ms_p99 = percentile_sorted(frame_ms, 0.99);
+  const double rss_mb = read_peak_rss_mb();
+
+  if (!args.traj_out_path.empty()) {
+    std::ofstream ofs(args.traj_out_path);
+    ofs << std::fixed << std::setprecision(6);
+    for (std::size_t i = 0; i < final_poses.size(); ++i) {
+      const double half = 0.5 * final_poses[i].theta;
+      ofs << stamps[i] << " " << final_poses[i].x << " " << final_poses[i].y
+          << " 0.000000 0.000000 0.000000 " << std::sin(half) << " " << std::cos(half) << "\n";
+    }
+  }
+
+  bool has_rels = false;
+  RelationStats rel_st;
+  if (!args.relations_path.empty()) {
+    std::vector<RelationGT> rels;
+    if (load_relations(args.relations_path, rels)) {
+      rel_st = eval_relations(stamps, final_poses, rels);
+      has_rels = true;
+    }
+  }
+
+  bool has_ate = false;
+  AteStats ate_st;
+  if (!args.gt_tum_path.empty()) {
+    std::vector<GtPose> gts;
+    if (load_gt_tum(args.gt_tum_path, gts)) {
+      ate_st = eval_ate_se2(stamps, final_poses, gts);
+      has_ate = true;
+    }
+  }
+
+  std::ostringstream json;
+  json << std::fixed << std::setprecision(6)
+       << "{\n"
+       << "  \"schema_version\": 1,\n"
+       << "  \"input\": \"" << args.input_path << "\",\n"
+       << "  \"profile\": \"" << args.profile << "\",\n"
+       << "  \"mode\": \"" << (args.sync_mode ? "sync" : "async") << "\",\n"
+       << "  \"resolution_m\": " << pcfg.core.submap.resolution << ",\n"
+       << "  \"frames\": " << frames.size() << ",\n"
+       << "  \"keyframes\": " << num_keyframes << ",\n"
+       << "  \"submaps\": " << num_submaps << ",\n"
+       << "  \"loops\": " << num_loops << ",\n"
+       << "  \"global_loops\": " << num_global_loops << ",\n"
+       << "  \"ms_med\": " << ms_med << ",\n"
+       << "  \"ms_p90\": " << ms_p90 << ",\n"
+       << "  \"ms_p99\": " << ms_p99 << ",\n"
+       << "  \"total_ms\": " << total_ms << ",\n"
+       << "  \"dataset_duration_s\": " << duration_s << ",\n"
+       << "  \"realtime_factor\": " << rtf << ",\n"
+       << "  \"mapbuild_ms\": " << mapbuild_ms << ",\n"
+       << "  \"rss_mb\": " << rss_mb;
+  if (has_rels) {
+    json << ",\n"
+         << "  \"relations\": {\n"
+         << "    \"total\": " << rel_st.total << ",\n"
+         << "    \"evaluated\": " << rel_st.evaluated << ",\n"
+         << "    \"trans_mean_m\": " << rel_st.trans_mean_m << ",\n"
+         << "    \"trans_std_m\": " << rel_st.trans_std_m << ",\n"
+         << "    \"trans_rmse_m\": " << rel_st.trans_rmse_m << ",\n"
+         << "    \"trans_max_m\": " << rel_st.trans_max_m << ",\n"
+         << "    \"rot_mean_deg\": " << rel_st.rot_mean_deg << ",\n"
+         << "    \"rot_std_deg\": " << rel_st.rot_std_deg << ",\n"
+         << "    \"rot_rmse_deg\": " << rel_st.rot_rmse_deg << ",\n"
+         << "    \"rot_max_deg\": " << rel_st.rot_max_deg << "\n"
+         << "  }";
+  }
+  if (has_ate) {
+    json << ",\n"
+         << "  \"ate\": {\n"
+         << "    \"matched\": " << ate_st.matched << ",\n"
+         << "    \"rmse_m\": " << ate_st.rmse_m << ",\n"
+         << "    \"mean_m\": " << ate_st.mean_m << ",\n"
+         << "    \"median_m\": " << ate_st.median_m << ",\n"
+         << "    \"max_m\": " << ate_st.max_m << "\n"
+         << "  }";
+  }
+  json << "\n}\n";
+
+  std::cout << json.str();
+  if (!args.json_out_path.empty()) {
+    std::ofstream ofs(args.json_out_path);
+    ofs << json.str();
+  }
+  return 0;
+}

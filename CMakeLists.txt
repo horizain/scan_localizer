@@ -138,6 +138,12 @@ target_link_libraries(scan_mapper_benchmark PRIVATE
 )
 target_compile_options(scan_mapper_benchmark PRIVATE ${SCAN_SLAM_WARN_FLAGS})
 
+add_executable(scan_mapper_dataset_eval src/mapper/dataset_eval.cpp)
+target_link_libraries(scan_mapper_dataset_eval PRIVATE
+  scan_slam_core
+)
+target_compile_options(scan_mapper_dataset_eval PRIVATE ${SCAN_SLAM_WARN_FLAGS})
+
 add_executable(sim_map_export src/common/sim_map_export.cpp)
 target_link_libraries(sim_map_export PRIVATE
   scan_slam_core

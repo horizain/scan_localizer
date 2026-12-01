@@ -37,6 +37,8 @@ jobs:
           SCAN_SLAM_BENCHMARK_BIN=/tmp/sloc_ci/scan_slam_benchmark \
             SCAN_SLAM_MAPPER_BENCHMARK_BIN=/tmp/sloc_ci/scan_mapper_benchmark \
             python3 -B test/test_run_acceptance_drill.py -v
+          PYTHONPATH=. SCAN_SLAM_DATASET_EVAL_BIN=/tmp/sloc_ci/scan_mapper_dataset_eval \
+            python3 -B test/test_eval_public_datasets.py -v
 
   core-asan-ubsan:
     name: Core Unit Tests (ASan + UBSan)
