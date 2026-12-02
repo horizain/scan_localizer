@@ -74,10 +74,16 @@ LocalizerPipeline::LocalizerPipeline(PipelineConfig cfg)
   if (cfg_.blackbox.enabled) {
     blackbox_ = std::make_shared<BlackboxRecorder>(cfg_.blackbox);
   }
+  if (!cfg_.control_socket_path.empty()) {
+    std::string ipc_err;
+    static_cast<void>(start_control_ipc(cfg_.control_socket_path, ipc_err));
+  }
 }
 
 LocalizerPipeline::~LocalizerPipeline()
 {
+  stop_control_ipc();
+  stop_recording();
   global_worker_.reset();
   blackbox_.reset();
 }
@@ -421,6 +427,7 @@ void LocalizerPipeline::push_odom(
 bool LocalizerPipeline::push_imu_gyro(
   double stamp_s, double wz, double max_dt_s, double * rejected_dt_out)
 {
+  recorder_.record_imu(stamp_s, wz);
   if (!std::isfinite(stamp_s) || !std::isfinite(wz)) {return true;}
   std::lock_guard<std::mutex> slk(sensor_mtx_);
   if (!imu_started_) {
@@ -706,6 +713,9 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
       }
     } else if (!scan_stack_buf_.empty()) {
       scan_stack_buf_.clear();
+    }
+    if (recorder_.is_recording()) {
+      recorder_.record_scan(stamp_s, have_odom ? odom_at_scan : Pose2{}, scan);
     }
     out = core_->on_scan(active_scan);
     last_match_cpu_ms_ = match_cpu.elapsed_ms();
@@ -1073,6 +1083,128 @@ PipelineDiagnostics LocalizerPipeline::diagnostics_snapshot(
     global_worker_ ? global_worker_->last_cpu_ms() : last_sync_global_cpu_ms_;
   diag.mapbuild_cpu_ms = last_mapbuild_cpu_ms_;
   return diag;
+}
+
+
+bool LocalizerPipeline::start_control_ipc(const std::string & socket_path, std::string & err)
+{
+  return control_ipc_.start(
+    socket_path,
+    [this](const std::string & req) {return handle_control_json(req);},
+    err);
+}
+
+void LocalizerPipeline::stop_control_ipc()
+{
+  control_ipc_.stop();
+}
+
+bool LocalizerPipeline::start_recording(const std::string & out_path, std::string & err)
+{
+  return recorder_.start(out_path, err);
+}
+
+void LocalizerPipeline::stop_recording()
+{
+  recorder_.stop();
+}
+
+std::string LocalizerPipeline::handle_control_json(const std::string & req_json)
+{
+  std::string cmd;
+  if (!json_get_string(req_json, "cmd", cmd)) {
+    return "{\"ok\":false,\"error\":\"missing cmd\"}";
+  }
+  if (cmd == "status") {
+    const auto d = diagnostics_snapshot();
+    const Pose2 p = pose();
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(5)
+        << "{\"ok\":true,\"state\":" << static_cast<int>(d.state)
+        << ",\"pose\":[" << p.x << "," << p.y << "," << p.theta << "]"
+        << ",\"fine_on\":" << (d.fine_on ? "true" : "false")
+        << ",\"active_zones\":\"" << json_escape(d.active_zones) << "\""
+        << ",\"active_patch_zone\":\"" << json_escape(d.active_patch_zone) << "\""
+        << ",\"gyro_bias\":" << d.gyro_bias
+        << ",\"match_cpu_ms\":" << d.match_cpu_ms
+        << ",\"global_cpu_ms\":" << d.global_cpu_ms
+        << ",\"worker_dropped\":" << d.worker_dropped
+        << ",\"recording\":" << (recorder_.is_recording() ? "true" : "false")
+        << ",\"recorded_scans\":" << recorder_.recorded_scans()
+        << "}";
+    return oss.str();
+  }
+  if (cmd == "set_param") {
+    bool fine_v = false;
+    if (json_get_bool(req_json, "fine_mode", fine_v)) {
+      set_fine_mode(fine_v);
+    }
+    {
+      std::lock_guard<std::mutex> lk(state_mtx_);
+      double dv = 0.0;
+      int iv = 0;
+      bool bv = false;
+      if (json_get_double(req_json, "jump_edge_thresh_m", dv)) {
+        cfg_.filter.jump_edge_thresh_m = std::max(0.0, dv);
+      }
+      if (json_get_double(req_json, "max_grazing_angle_deg", dv)) {
+        cfg_.filter.max_grazing_angle_deg = std::clamp(dv, 0.0, 89.5);
+      }
+      if (json_get_int(req_json, "scan_stack_frames", iv)) {
+        cfg_.scan_stack_frames = std::clamp(iv, 1, 8);
+      }
+      if (json_get_bool(req_json, "use_intensity_frontend", bv)) {
+        cfg_.core.use_intensity_frontend = bv;
+      }
+      if (json_get_double(req_json, "min_score", dv)) {
+        cfg_.core.min_score = std::clamp(dv, 0.05, 0.99);
+      }
+      if (json_get_double(req_json, "min_inlier_ratio", dv)) {
+        cfg_.core.min_inlier_ratio = std::clamp(dv, 0.05, 0.99);
+      }
+      sync_effective_config_locked();
+    }
+    return "{\"ok\":true}";
+  }
+  if (cmd == "register_patch") {
+    std::string zone_id;
+    std::string yaml_path;
+    double sigma = 0.08;
+    json_get_double(req_json, "sigma", sigma);
+    if (!json_get_string(req_json, "zone", zone_id) ||
+      !json_get_string(req_json, "yaml", yaml_path))
+    {
+      return "{\"ok\":false,\"error\":\"missing zone or yaml\"}";
+    }
+    if (!register_zone_patch_yaml(zone_id, yaml_path, sigma)) {
+      return "{\"ok\":false,\"error\":\"failed to register patch\"}";
+    }
+    return "{\"ok\":true}";
+  }
+  if (cmd == "clear_patches") {
+    clear_zone_patches();
+    return "{\"ok\":true}";
+  }
+  if (cmd == "relocalize") {
+    const bool ok = request_global(true, 0.0);
+    return ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"relocalize rejected\"}";
+  }
+  if (cmd == "record_start") {
+    std::string out_path;
+    if (!json_get_string(req_json, "out", out_path)) {
+      return "{\"ok\":false,\"error\":\"missing out\"}";
+    }
+    std::string err;
+    if (!start_recording(out_path, err)) {
+      return "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}";
+    }
+    return "{\"ok\":true}";
+  }
+  if (cmd == "record_stop") {
+    stop_recording();
+    return "{\"ok\":true}";
+  }
+  return "{\"ok\":false,\"error\":\"unknown cmd: " + json_escape(cmd) + "\"}";
 }
 
 }  // namespace sloc

@@ -127,6 +127,7 @@ PipelineConfig LocalizerNode::buildPipelineConfigLocked() const
   pcfg.pose_persist_path = pose_persist_path_;
   pcfg.pose_persist_interval_s = pose_persist_interval_s_;
   pcfg.semantic_zones_path = semantic_zones_path_;
+  pcfg.control_socket_path = control_socket_path_;
   pcfg.semantic_zones_strict_hash = semantic_zones_strict_hash_;
   pcfg.online_calib.enabled = online_calib_enabled_;
   pcfg.online_calib.max_odom_linear_scale_err = online_calib_max_odom_scale_err_;

@@ -1,0 +1,286 @@
+// Copyright 2026 horizain
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "scan_slam/common/control_ipc.hpp"
+
+#ifdef __unix__
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
+
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <utility>
+
+#include "scan_slam/common/thread_utils.hpp"
+
+namespace sloc
+{
+
+namespace
+{
+
+bool find_json_value_start(const std::string & json, const std::string & key, std::size_t & pos)
+{
+  const std::string needle = "\"" + key + "\"";
+  std::size_t idx = json.find(needle);
+  while (idx != std::string::npos) {
+    std::size_t p = idx + needle.size();
+    while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) {
+      ++p;
+    }
+    if (p < json.size() && json[p] == ':') {
+      ++p;
+      while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) {
+        ++p;
+      }
+      if (p < json.size()) {
+        pos = p;
+        return true;
+      }
+    }
+    idx = json.find(needle, idx + 1u);
+  }
+  return false;
+}
+
+}  // namespace
+
+bool json_get_string(const std::string & json, const std::string & key, std::string & out)
+{
+  std::size_t p = 0u;
+  if (!find_json_value_start(json, key, p) || json[p] != '"') {
+    return false;
+  }
+  ++p;
+  std::string res;
+  while (p < json.size()) {
+    const char ch = json[p++];
+    if (ch == '\\' && p < json.size()) {
+      const char esc = json[p++];
+      if (esc == 'n') {
+        res.push_back('\n');
+      } else if (esc == 't') {
+        res.push_back('\t');
+      } else {
+        res.push_back(esc);
+      }
+    } else if (ch == '"') {
+      out = std::move(res);
+      return true;
+    } else {
+      res.push_back(ch);
+    }
+  }
+  return false;
+}
+
+bool json_get_double(const std::string & json, const std::string & key, double & out)
+{
+  std::size_t p = 0u;
+  if (!find_json_value_start(json, key, p)) {
+    return false;
+  }
+  char * endptr = nullptr;
+  const double v = std::strtod(json.c_str() + p, &endptr);
+  if (endptr == json.c_str() + p || !std::isfinite(v)) {
+    return false;
+  }
+  out = v;
+  return true;
+}
+
+bool json_get_int(const std::string & json, const std::string & key, int & out)
+{
+  double v = 0.0;
+  if (!json_get_double(json, key, v)) {
+    return false;
+  }
+  out = static_cast<int>(std::llround(v));
+  return true;
+}
+
+bool json_get_bool(const std::string & json, const std::string & key, bool & out)
+{
+  std::size_t p = 0u;
+  if (!find_json_value_start(json, key, p)) {
+    return false;
+  }
+  if (json.compare(p, 4u, "true") == 0) {
+    out = true;
+    return true;
+  }
+  if (json.compare(p, 5u, "false") == 0) {
+    out = false;
+    return true;
+  }
+  return false;
+}
+
+std::string json_escape(const std::string & s)
+{
+  std::string out;
+  out.reserve(s.size() + 8u);
+  for (const char ch : s) {
+    if (ch == '"' || ch == '\\') {
+      out.push_back('\\');
+      out.push_back(ch);
+    } else if (ch == '\n') {
+      out += "\\n";
+    } else if (ch == '\r') {
+      out += "\\r";
+    } else if (ch == '\t') {
+      out += "\\t";
+    } else {
+      out.push_back(ch);
+    }
+  }
+  return out;
+}
+
+ControlIpcServer::~ControlIpcServer()
+{
+  stop();
+}
+
+bool ControlIpcServer::start(
+  const std::string & socket_path, HandlerFn handler, std::string & err)
+{
+  if (socket_path.empty() || !handler) {
+    err = "ControlIpcServer::start: empty socket_path or handler";
+    return false;
+  }
+  stop();
+
+#ifdef __unix__
+  if (socket_path.size() >= sizeof(sockaddr_un::sun_path)) {
+    err = "ControlIpcServer::start: socket_path too long";
+    return false;
+  }
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) {
+    err = "ControlIpcServer::start: socket() failed";
+    return false;
+  }
+  ::unlink(socket_path.c_str());
+
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  std::strncpy(addr.sun_path, socket_path.c_str(), sizeof(addr.sun_path) - 1u);
+  if (::bind(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) < 0) {
+    err = "ControlIpcServer::start: bind() failed on " + socket_path;
+    ::close(fd);
+    return false;
+  }
+  if (::listen(fd, 8) < 0) {
+    err = "ControlIpcServer::start: listen() failed";
+    ::close(fd);
+    ::unlink(socket_path.c_str());
+    return false;
+  }
+
+  socket_path_ = socket_path;
+  handler_ = std::move(handler);
+  listen_fd_ = fd;
+  stop_requested_.store(false, std::memory_order_release);
+  running_.store(true, std::memory_order_release);
+  server_thread_ = std::thread(&ControlIpcServer::serve_loop, this);
+  return true;
+#else
+  err = "ControlIpcServer::start: Unix domain sockets not supported on this platform";
+  return false;
+#endif
+}
+
+void ControlIpcServer::stop()
+{
+  stop_requested_.store(true, std::memory_order_release);
+  if (server_thread_.joinable()) {
+    server_thread_.join();
+  }
+  running_.store(false, std::memory_order_release);
+#ifdef __unix__
+  if (listen_fd_ >= 0) {
+    ::close(listen_fd_);
+    listen_fd_ = -1;
+  }
+  if (!socket_path_.empty()) {
+    ::unlink(socket_path_.c_str());
+  }
+#endif
+}
+
+void ControlIpcServer::serve_loop()
+{
+#ifdef __unix__
+  const ScopedThreadName scoped_name("sloc_ipc");
+  while (!stop_requested_.load(std::memory_order_acquire)) {
+    pollfd pfd{};
+    pfd.fd = listen_fd_;
+    pfd.events = POLLIN;
+    const int pr = ::poll(&pfd, 1, 100);
+    if (pr <= 0 || (pfd.revents & POLLIN) == 0) {
+      continue;
+    }
+    const int cfd = ::accept(listen_fd_, nullptr, nullptr);
+    if (cfd < 0) {
+      continue;
+    }
+    timeval tv{};
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    std::string req;
+    req.reserve(512u);
+    char buf[1024];
+    constexpr std::size_t kMaxReqBytes = 65536u;
+    while (req.size() < kMaxReqBytes) {
+      const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+      if (n <= 0) {
+        break;
+      }
+      req.append(buf, static_cast<std::size_t>(n));
+      const std::size_t nl = req.find('\n');
+      if (nl != std::string::npos) {
+        req.resize(nl);
+        break;
+      }
+    }
+
+    std::string resp = "{\"ok\":false,\"error\":\"empty request\"}";
+    if (!req.empty() && handler_) {
+      resp = handler_(req);
+    }
+    resp.push_back('\n');
+    std::size_t sent = 0u;
+    while (sent < resp.size()) {
+      const ssize_t n = ::send(cfd, resp.data() + sent, resp.size() - sent, MSG_NOSIGNAL);
+      if (n <= 0) {
+        break;
+      }
+      sent += static_cast<std::size_t>(n);
+    }
+    ::close(cfd);
+  }
+#endif
+}
+
+}  // namespace sloc
