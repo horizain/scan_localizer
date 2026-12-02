@@ -455,6 +455,94 @@ CoreOutput LocalizerPipeline::process_scan(
     stamp_s, active_scan, have_odom, odom_at_scan, false, nullptr);
 }
 
+
+namespace
+{
+Scan fuse_stacked_scans(
+  const Pose2 & cur_odom,
+  const std::deque<std::pair<Pose2, Scan>> & entries)
+{
+  if (entries.size() <= 1u) {
+    return entries.empty() ? Scan{} : entries.back().second;
+  }
+  // 以当前帧各束为锚点，仅融合历史帧中落在同一物理表面（距离 <= 0.12 m）的近邻观测，
+  // 杜绝墙角/遮挡边界跨深度平均产生悬空鬼影，同时保持束数与顺序不变。
+  const Scan & cur = entries.back().second;
+  if (cur.points.empty()) {
+    return cur;
+  }
+  constexpr int kBins = 720;
+  constexpr double kInvBin = static_cast<double>(kBins) / (2.0 * M_PI);
+  constexpr double kGate2 = 0.08 * 0.08;
+
+  std::vector<Vec2> sum_pts = cur.points;
+  std::vector<int> cnt(cur.points.size(), 1);
+  const bool has_int = cur.hasIntensities();
+  std::vector<double> sum_int(cur.points.size(), 0.0);
+  if (has_int) {
+    for (std::size_t i = 0; i < cur.points.size(); ++i) {
+      sum_int[i] = static_cast<double>(cur.intensities[i]);
+    }
+  }
+
+  // 建立当前帧极角桶索引（每桶 1°）
+  std::vector<std::vector<std::size_t>> bin_anchors(static_cast<std::size_t>(kBins));
+  for (std::size_t i = 0; i < cur.points.size(); ++i) {
+    double ang = std::atan2(cur.points[i].y(), cur.points[i].x()) + M_PI;
+    if (ang >= 2.0 * M_PI) {ang -= 2.0 * M_PI;}
+    const int b = std::clamp(static_cast<int>(ang * kInvBin), 0, kBins - 1);
+    bin_anchors[static_cast<std::size_t>(b)].push_back(i);
+  }
+
+  const Pose2 inv_cur = cur_odom.inverse();
+  for (std::size_t ei = 0; ei + 1u < entries.size(); ++ei) {
+    const Pose2 rel = inv_cur * entries[ei].first;
+    const double c = std::cos(rel.theta);
+    const double s_ang = std::sin(rel.theta);
+    const Scan & hist = entries[ei].second;
+    const bool hist_int = has_int && hist.hasIntensities();
+    for (std::size_t j = 0; j < hist.points.size(); ++j) {
+      const Vec2 hp(
+        rel.x + c * hist.points[j].x() - s_ang * hist.points[j].y(),
+        rel.y + s_ang * hist.points[j].x() + c * hist.points[j].y());
+      double ang = std::atan2(hp.y(), hp.x()) + M_PI;
+      if (ang >= 2.0 * M_PI) {ang -= 2.0 * M_PI;}
+      const int b0 = std::clamp(static_cast<int>(ang * kInvBin), 0, kBins - 1);
+      int best_idx = -1;
+      double best_d2 = kGate2;
+      for (int db = -1; db <= 1; ++db) {
+        const int b = (b0 + db + kBins) % kBins;
+        for (const std::size_t ai : bin_anchors[static_cast<std::size_t>(b)]) {
+          const double d2 = (cur.points[ai] - hp).squaredNorm();
+          if (d2 < best_d2) {
+            best_d2 = d2;
+            best_idx = static_cast<int>(ai);
+          }
+        }
+      }
+      if (best_idx >= 0) {
+        const auto bi = static_cast<std::size_t>(best_idx);
+        sum_pts[bi] += hp;
+        if (hist_int) {
+          sum_int[bi] += static_cast<double>(hist.intensities[j]);
+        }
+        ++cnt[bi];
+      }
+    }
+  }
+
+  Scan out = cur;
+  for (std::size_t i = 0; i < out.points.size(); ++i) {
+    const double inv_n = 1.0 / static_cast<double>(cnt[i]);
+    out.points[i] = sum_pts[i] * inv_n;
+    if (has_int) {
+      out.intensities[i] = static_cast<float>(sum_int[i] * inv_n);
+    }
+  }
+  return out;
+}
+}  // namespace
+
 CoreOutput LocalizerPipeline::process_scan_with_odom(
   double stamp_s, const Scan & scan,
   bool have_odom, const Pose2 & odom_at_scan,
@@ -512,7 +600,9 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
       }
       if (prefiltered_base_scan) {
         if (effective_filter_cfg_.range_max > 0.0 ||
-          effective_filter_cfg_.outlier_radius != cfg_.filter.outlier_radius)
+          effective_filter_cfg_.outlier_radius != cfg_.filter.outlier_radius ||
+          effective_filter_cfg_.jump_edge_thresh_m != cfg_.filter.jump_edge_thresh_m ||
+          effective_filter_cfg_.max_grazing_angle_deg != cfg_.filter.max_grazing_angle_deg)
         {
           active_scan = filter_scan(active_scan, effective_filter_cfg_);
         }
@@ -531,6 +621,43 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
 
     const auto t_scan0 = std::chrono::steady_clock::now();
     const ThreadCpuTimer match_cpu;
+    const int eff_stack = std::clamp(
+      zone_map_ ? active_stack_frames_ : cfg_.scan_stack_frames, 1, 8);
+    if (eff_stack > 1 && have_odom) {
+      bool low_speed = true;
+      if (!scan_stack_buf_.empty()) {
+        const auto & prev = scan_stack_buf_.back();
+        const double dt = stamp_s - prev.stamp_s;
+        if (dt > 1e-3 && dt < 2.0) {
+          const Pose2 d = prev.odom.inverse() * odom_at_scan;
+          const double lin_v = std::hypot(d.x, d.y) / dt;
+          const double ang_v = std::abs(d.theta) / dt;
+          if (lin_v > cfg_.scan_stack_max_speed_mps ||
+            ang_v > cfg_.scan_stack_max_yaw_rate_rps)
+          {
+            low_speed = false;
+          }
+        } else if (dt <= 0.0 || dt >= 2.0) {
+          low_speed = false;
+        }
+      }
+      if (!low_speed) {
+        scan_stack_buf_.clear();
+      }
+      scan_stack_buf_.push_back({stamp_s, odom_at_scan, active_scan});
+      while (static_cast<int>(scan_stack_buf_.size()) > eff_stack) {
+        scan_stack_buf_.pop_front();
+      }
+      if (scan_stack_buf_.size() >= 2u) {
+        std::deque<std::pair<Pose2, Scan>> pairs;
+        for (const auto & e : scan_stack_buf_) {
+          pairs.emplace_back(e.odom, e.scan);
+        }
+        active_scan = fuse_stacked_scans(odom_at_scan, pairs);
+      }
+    } else if (!scan_stack_buf_.empty()) {
+      scan_stack_buf_.clear();
+    }
     out = core_->on_scan(active_scan);
     last_match_cpu_ms_ = match_cpu.elapsed_ms();
     const double scan_ms = std::chrono::duration<double, std::milli>(
@@ -763,6 +890,7 @@ void LocalizerPipeline::sync_effective_config_locked()
 {
   CoreConfig eff_core = cfg_.core;
   ScanFilterConfig eff_filter = cfg_.filter;
+  active_stack_frames_ = cfg_.scan_stack_frames;
   if (zone_map_ && active_zone_mask_.any()) {
     const auto cov = core_->last_cov();
     const double pos_sigma = std::sqrt(

@@ -101,6 +101,9 @@ struct ZonePolicyOverride
   std::optional<double> odom_rot_var_per_rad;
   std::optional<double> scan_range_max;
   std::optional<double> scan_outlier_radius;
+  std::optional<double> scan_jump_edge_m;
+  std::optional<double> scan_max_grazing_deg;
+  std::optional<int> scan_stack_frames;
   std::optional<bool> disable_wall_phys;
 
   void merge_from(const ZonePolicyOverride & other);

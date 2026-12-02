@@ -21,6 +21,7 @@
 // 精修模式、外部假设验证、异步全局重定位、黑匣子录制与断电锚点持久化。
 // ============================================================================
 #include <cstddef>
+#include <deque>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -65,6 +66,10 @@ struct PipelineConfig
   std::string semantic_zones_path{};
   bool semantic_zones_strict_hash{false};
   OnlineCalibConfig online_calib{};
+  // 可选低速多帧极坐标融合叠加滤波（默认 1 帧关闭零开销；对接区可通过 SemanticZone 开启）
+  int scan_stack_frames{1};
+  double scan_stack_max_speed_mps{0.15};
+  double scan_stack_max_yaw_rate_rps{0.15};
 };
 
 struct PipelineDiagnostics
@@ -201,6 +206,14 @@ private:
 
   ZoneMask active_zone_mask_{};
   std::string active_zones_str_;
+  struct StackedScanEntry
+  {
+    double stamp_s{0.0};
+    Pose2 odom{};
+    Scan scan{};
+  };
+  std::deque<StackedScanEntry> scan_stack_buf_;
+  int active_stack_frames_{1};
   ScanFilterConfig effective_filter_cfg_{};
   LocState last_zone_eval_state_{LocState::UNINIT};
   bool last_zone_manual_global_{false};

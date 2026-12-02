@@ -44,10 +44,17 @@ struct ScanFilterConfig
   int outlier_min_neighbors{1};
   int outlier_window{4};
 
+  // 金属边缘混合像素跳变飞点滤波 (m)，<=0 关闭；拦截前景-背景深度阶跃间的孤立拖尾点
+  double jump_edge_thresh_m{0.0};
+
+  // 大入射角掠射墙面剔除阈值 (deg，如 78.0)，<=0 关闭；消除斜射光斑拉长带来的系统偏置
+  double max_grazing_angle_deg{0.0};
+
   bool active() const
   {
     return self_crop_radius > 0.0 || range_max > 0.0 ||
-           enable_box_crop || outlier_radius > 0.0;
+           enable_box_crop || outlier_radius > 0.0 ||
+           jump_edge_thresh_m > 0.0 || max_grazing_angle_deg > 0.0;
   }
 };
 

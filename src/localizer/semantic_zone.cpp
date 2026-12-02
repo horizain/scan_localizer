@@ -328,6 +328,12 @@ void parse_policy_override(const JsonValue & obj, ZonePolicyOverride & out)
       out.scan_range_max = v.nval;
     } else if (k == "scan_outlier_radius" && is_num && v.nval >= 0.0) {
       out.scan_outlier_radius = v.nval;
+    } else if (k == "scan_jump_edge_m" && is_num && v.nval >= 0.0) {
+      out.scan_jump_edge_m = v.nval;
+    } else if (k == "scan_max_grazing_deg" && is_num && v.nval >= 0.0 && v.nval <= 89.5) {
+      out.scan_max_grazing_deg = v.nval;
+    } else if (k == "scan_stack_frames" && is_num && v.nval >= 1.0 && v.nval <= 8.0) {
+      out.scan_stack_frames = static_cast<int>(std::llround(v.nval));
     } else if (k == "disable_wall_phys" && v.type == JsonValue::Type::kBool) {
       out.disable_wall_phys = v.bval;
     } else {
@@ -356,6 +362,11 @@ void ZonePolicyOverride::merge_from(const ZonePolicyOverride & other)
   if (other.odom_rot_var_per_rad.has_value()) {odom_rot_var_per_rad = other.odom_rot_var_per_rad;}
   if (other.scan_range_max.has_value()) {scan_range_max = other.scan_range_max;}
   if (other.scan_outlier_radius.has_value()) {scan_outlier_radius = other.scan_outlier_radius;}
+  if (other.scan_jump_edge_m.has_value()) {scan_jump_edge_m = other.scan_jump_edge_m;}
+  if (other.scan_max_grazing_deg.has_value()) {
+    scan_max_grazing_deg = other.scan_max_grazing_deg;
+  }
+  if (other.scan_stack_frames.has_value()) {scan_stack_frames = other.scan_stack_frames;}
   if (other.disable_wall_phys.has_value()) {disable_wall_phys = other.disable_wall_phys;}
 }
 
@@ -596,6 +607,12 @@ void SemanticZoneMap::apply_policy(
   }
   if (merged.scan_outlier_radius.has_value()) {
     filter_cfg.outlier_radius = *merged.scan_outlier_radius;
+  }
+  if (merged.scan_jump_edge_m.has_value()) {
+    filter_cfg.jump_edge_thresh_m = *merged.scan_jump_edge_m;
+  }
+  if (merged.scan_max_grazing_deg.has_value()) {
+    filter_cfg.max_grazing_angle_deg = *merged.scan_max_grazing_deg;
   }
 }
 
