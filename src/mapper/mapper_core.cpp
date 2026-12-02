@@ -179,6 +179,7 @@ void MapperCore::reset()
   pruned_submaps_ = 0;
   online_calib_.reset();
   bev_index_.clear();
+  ct_time_offset_s_ = 0.0;
   calib_odom_accum_ = Pose2{};
   pending_global_loops_.clear();
   active_submaps_.clear();
@@ -295,6 +296,43 @@ Eigen::Matrix3d MapperCore::covarianceToInfo(const Cov3 & cov, double scale)
     inv_vals(k) = scale / v;
   }
   return eig.eigenvectors() * inv_vals.asDiagonal() * eig.eigenvectors().transpose();
+}
+
+bool MapperCore::refineContinuousTimeScan(
+  double stamp_s,
+  const Scan & raw_scan,
+  const std::vector<double> & rel_times_s,
+  const Pose2 & odom_delta,
+  bool has_odom,
+  double vx, double vy, double wz,
+  const std::vector<ImuGyroSample> & imu_samples,
+  Scan & out_deskewed_scan)
+{
+  if (!cfg_.use_continuous_time_frontend || !initialized_ ||
+    active_submaps_.empty() || !active_submaps_.front().grid ||
+    active_submaps_.front().grid->numInserts() < 2 ||
+    rel_times_s.size() != raw_scan.points.size())
+  {
+    return false;
+  }
+  const auto & primary_sm = active_submaps_.front();
+  const Pose2 anchor_now = graph_.nodePose(primary_sm.anchor_kf_id);
+  const Pose2 world_to_sm = primary_sm.anchor_pose_at_creation * anchor_now.inverse();
+  const Pose2 prior_world = has_odom ? (current_pose_ * odom_delta) : current_pose_;
+  const Pose2 prior_in_sm = world_to_sm * prior_world;
+
+  ContinuousTimeSe2Spline spline(cfg_.ct_frontend);
+  const ContinuousTimeResult ct = spline.optimizeScan(
+    *primary_sm.grid, stamp_s, raw_scan, rel_times_s,
+    prior_in_sm, vx, vy, wz, gyro_bias_, imu_samples, ct_time_offset_s_);
+  if (!ct.valid) {
+    return false;
+  }
+  if (cfg_.ct_frontend.estimate_time_offset) {
+    ct_time_offset_s_ = 0.85 * ct_time_offset_s_ + 0.15 * ct.estimated_time_offset_s;
+  }
+  out_deskewed_scan = ct.deskewed_scan;
+  return true;
 }
 
 MapperUpdate MapperCore::processScan(

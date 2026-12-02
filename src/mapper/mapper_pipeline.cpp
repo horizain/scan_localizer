@@ -168,13 +168,21 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
       imu_window.assign(imu_gyro_ring_.begin(), imu_gyro_ring_.end());
     }
   }
-  const Scan active_scan =
-    (!rel_times_s.empty() && rel_times_s.size() == scan.points.size()) ?
+  Scan ct_deskewed;
+  const bool used_ct =
+    cfg_.core.use_continuous_time_frontend &&
+    !rel_times_s.empty() && rel_times_s.size() == scan.points.size() &&
+    core_.refineContinuousTimeScan(
+      stamp_s, scan, rel_times_s, odom_delta, have_delta,
+      vx, vy, wz, imu_window, ct_deskewed);
+  const Scan active_scan = used_ct ?
+    ct_deskewed :
+    ((!rel_times_s.empty() && rel_times_s.size() == scan.points.size()) ?
     (!imu_window.empty() ?
       deskew_scan_with_imu(
         scan, rel_times_s, stamp_s, vx, vy, wz, core_.gyroBias(), imu_window) :
       deskew_scan(scan, rel_times_s, vx, vy, wz)) :
-    scan;
+    scan);
 
   const ThreadCpuTimer match_cpu;
   MapperUpdate upd = core_.processScanWithDelta(stamp_s, active_scan, odom_delta, have_delta);
@@ -403,6 +411,7 @@ MapperPipelineDiagnostics MapperPipeline::diagnostics() const
     static_cast<double>(last_mapbuild_cpu_us_.load(std::memory_order_acquire)) * 1e-3;
   d.num_pruned_submaps = core_.numPrunedSubmaps();
   d.online_calib = core_.onlineCalibStatus();
+  d.ct_time_offset_s = core_.continuousTimeOffsetS();
   return d;
 }
 

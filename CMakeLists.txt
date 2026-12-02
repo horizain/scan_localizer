@@ -87,6 +87,7 @@ set(SLOC_LOCALIZER_SRCS
 set(SLOC_MAPPER_SRCS
   src/mapper/async_loop_worker.cpp
   src/mapper/bev_feature_index.cpp
+  src/mapper/continuous_time_spline.cpp
   src/mapper/mapper_core.cpp
   src/mapper/mapper_pipeline.cpp
   src/mapper/mapper_session_io.cpp

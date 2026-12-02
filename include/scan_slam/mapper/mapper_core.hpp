@@ -41,6 +41,7 @@
 #include "scan_slam/localizer/online_calib_monitor.hpp"
 #include "scan_slam/mapper/async_loop_worker.hpp"
 #include "scan_slam/mapper/bev_feature_index.hpp"
+#include "scan_slam/mapper/continuous_time_spline.hpp"
 #include "scan_slam/mapper/pose_graph_2d.hpp"
 #include "scan_slam/mapper/submap_grid.hpp"
 #include "scan_slam/matching/matchers.hpp"
@@ -134,6 +135,11 @@ struct MapperConfig
   // 实机运行期在线外参/轮径比例自标定闭环（OnlineCalibMonitor）
   OnlineCalibConfig online_calib{};
   bool apply_online_odom_scale_calib{false};
+
+  // 可选 2D SE(2) 连续时间 B-Spline 局部滑窗前端（默认关闭：高频 40Hz 雷达零开销跳过，
+  // 低频 10-15Hz 机械雷达急转或双雷达异步场景按需开启）
+  bool use_continuous_time_frontend{false};
+  ContinuousTimeConfig ct_frontend{};
 };
 
 struct Keyframe
@@ -260,6 +266,18 @@ public:
   std::size_t numLoopClosures() const {return graph_.numLoopEdges();}
   std::size_t numGlobalLoopClosures() const {return global_loop_closures_;}
   OnlineCalibStatus onlineCalibStatus() const {return online_calib_.status();}
+  double continuousTimeOffsetS() const {return ct_time_offset_s_;}
+
+  // 在活跃子图连续 2D TSDF 上执行闭环 B-Spline 去畸变（供 MapperPipeline 在开启时调用）
+  bool refineContinuousTimeScan(
+    double stamp_s,
+    const Scan & raw_scan,
+    const std::vector<double> & rel_times_s,
+    const Pose2 & odom_delta,
+    bool has_odom,
+    double vx, double vy, double wz,
+    const std::vector<ImuGyroSample> & imu_samples,
+    Scan & out_deskewed_scan);
   Pose2 keyframePose(int kf_id) const {return graph_.nodePose(kf_id);}
   const PoseGraph2D & poseGraph() const {return graph_;}
 
@@ -331,6 +349,7 @@ private:
   std::uint64_t map_version_{0};
   OnlineCalibMonitor online_calib_{};
   BevFeatureIndex bev_index_{};
+  double ct_time_offset_s_{0.0};
   Pose2 calib_odom_accum_{};
   std::deque<PendingGlobalLoop> pending_global_loops_;
   std::deque<SubmapRecord> active_submaps_;
