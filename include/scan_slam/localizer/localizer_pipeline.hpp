@@ -21,6 +21,7 @@
 // 精修模式、外部假设验证、异步全局重定位、黑匣子录制与断电锚点持久化。
 // ============================================================================
 #include <cstddef>
+#include <deque>
 #include <cstdint>
 #include <memory>
 #include <mutex>
