@@ -268,6 +268,15 @@ public:
   // 执行最终优化并将全局地图保存为 nav2/scan_slam 兼容的 YAML + PGM
   bool saveMapYaml(const std::string & base_path, std::string & err);
 
+  // 基于优化后关键帧在指定 ROI 框内重投影导出局部高精度补丁图（如 1.5-2 cm，与全局 map 同坐标系）
+  OccupancyGrid buildRoiPatchMap(
+    double min_x, double max_x, double min_y, double max_y,
+    double resolution_m = 0.02, double margin_m = 1.0) const;
+  bool saveRoiPatchMapYaml(
+    const std::string & base_path,
+    double min_x, double max_x, double min_y, double max_y,
+    double resolution_m, std::string & err, double margin_m = 1.0);
+
   // 将位姿图与全部 1B/格压缩子图保存为二进制 .ssmap（支持断电续建与多会话增量更新）
   bool saveSession(const std::string & ssmap_path, std::string & err);
 

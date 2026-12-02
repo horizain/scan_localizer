@@ -1740,4 +1740,93 @@ bool MapperCore::saveMapYaml(const std::string & base_path, std::string & err)
   return save_map_yaml(grid, base_path, err);
 }
 
+
+OccupancyGrid MapperCore::buildRoiPatchMap(
+  double min_x, double max_x, double min_y, double max_y,
+  double resolution_m, double margin_m) const
+{
+  const ScopedThreadName scoped_name("smap_patch");
+  if (keyframes_.empty() || !std::isfinite(min_x) || !std::isfinite(max_x) ||
+    !std::isfinite(min_y) || !std::isfinite(max_y) ||
+    max_x <= min_x || max_y <= min_y)
+  {
+    return OccupancyGrid{};
+  }
+  const double res = std::clamp(resolution_m, 0.01, 0.10);
+  const double margin = std::max(0.0, margin_m);
+  const double roi_x0 = min_x - margin;
+  const double roi_x1 = max_x + margin;
+  const double roi_y0 = min_y - margin;
+  const double roi_y1 = max_y + margin;
+
+  SubmapConfig pcfg = cfg_.submap;
+  pcfg.resolution = res;
+  pcfg.use_tsdf_matching = false;
+  pcfg.use_intensity_layer = false;
+  const double reach = std::max(2.0, std::min(pcfg.max_ray_range, 16.0));
+  SubmapGrid fine_sm(-2, Pose2{}, pcfg);
+  int inserted = 0;
+  for (const auto & kf : keyframes_) {
+    const Pose2 p = graph_.nodePose(kf.id);
+    if (p.x < roi_x0 - reach || p.x > roi_x1 + reach ||
+      p.y < roi_y0 - reach || p.y > roi_y1 + reach)
+    {
+      continue;
+    }
+    fine_sm.insertScan(p, kf.scan);
+    ++inserted;
+  }
+  if (inserted == 0 || fine_sm.empty()) {
+    return OccupancyGrid{};
+  }
+
+  const OccupancyGrid full = fine_sm.toOccupancyGrid();
+  if (full.width <= 0 || full.height <= 0) {
+    return OccupancyGrid{};
+  }
+  const int ix0 = std::clamp(
+    static_cast<int>(std::floor((roi_x0 - full.origin_x) / full.resolution)), 0, full.width - 1);
+  const int ix1 = std::clamp(
+    static_cast<int>(std::ceil((roi_x1 - full.origin_x) / full.resolution)), ix0 + 1, full.width);
+  const int iy0 = std::clamp(
+    static_cast<int>(std::floor((roi_y0 - full.origin_y) / full.resolution)), 0, full.height - 1);
+  const int iy1 = std::clamp(
+    static_cast<int>(std::ceil((roi_y1 - full.origin_y) / full.resolution)), iy0 + 1, full.height);
+
+  OccupancyGrid patch;
+  patch.resolution = full.resolution;
+  patch.width = ix1 - ix0;
+  patch.height = iy1 - iy0;
+  patch.origin_x = full.origin_x + static_cast<double>(ix0) * full.resolution;
+  patch.origin_y = full.origin_y + static_cast<double>(iy0) * full.resolution;
+  patch.cells.assign(
+    static_cast<std::size_t>(patch.width) * static_cast<std::size_t>(patch.height), -1);
+  for (int y = 0; y < patch.height; ++y) {
+    const int sy = iy0 + y;
+    for (int x = 0; x < patch.width; ++x) {
+      const int sx = ix0 + x;
+      patch.cells[static_cast<std::size_t>(y) * static_cast<std::size_t>(patch.width) +
+        static_cast<std::size_t>(x)] =
+        full.cells[static_cast<std::size_t>(sy) * static_cast<std::size_t>(full.width) +
+        static_cast<std::size_t>(sx)];
+    }
+  }
+  return patch;
+}
+
+bool MapperCore::saveRoiPatchMapYaml(
+  const std::string & base_path,
+  double min_x, double max_x, double min_y, double max_y,
+  double resolution_m, std::string & err, double margin_m)
+{
+  optimizeGraph();
+  const OccupancyGrid patch = buildRoiPatchMap(
+    min_x, max_x, min_y, max_y, resolution_m, margin_m);
+  if (patch.width <= 0 || patch.height <= 0) {
+    err = "MapperCore::saveRoiPatchMapYaml: empty ROI patch map";
+    return false;
+  }
+  return save_map_yaml(patch, base_path, err);
+}
+
 }  // namespace sloc

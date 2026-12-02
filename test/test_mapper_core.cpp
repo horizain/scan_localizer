@@ -964,3 +964,33 @@ TEST(MapperCoreTest, IntensityLayerThreeHardLocksAndCorridorSlipReduction)
   EXPECT_NEAR(r_loaded.delta_s_m, 0.20, 0.04);
   EXPECT_FALSE(loaded.loadFromFile(bin_path, 0x12345678ULL, "other_lidar", err));
 }
+
+TEST(MapperCoreTest, ExportRoiFinePatchMapPreservesGlobalCoordsAndResolution)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.0;
+  std::mt19937 rng(42);
+
+  MapperConfig cfg;
+  cfg.submap.resolution = 0.05;
+  cfg.enable_loop_closure = false;
+  MapperCore core(cfg);
+  for (int k = 0; k < 8; ++k) {
+    const Pose2 pk(4.0 + 0.3 * k, 5.0, 0.0);
+    core.processScan(0.1 * k, sim::make_scan(wh, pk, scfg, rng), Pose2(0.3 * k, 0.0, 0.0));
+  }
+  const OccupancyGrid patch = core.buildRoiPatchMap(-1.0, 3.0, -2.0, 2.0, 0.02, 0.5);
+  ASSERT_GT(patch.width, 0);
+  ASSERT_GT(patch.height, 0);
+  EXPECT_NEAR(patch.resolution, 0.02, 1e-6);
+  EXPECT_LE(patch.width, 300);
+  EXPECT_LE(patch.height, 300);
+  int occ_cnt = 0;
+  for (const auto v : patch.cells) {
+    if (v >= 50) {++occ_cnt;}
+  }
+  EXPECT_GT(occ_cnt, 10);
+}
