@@ -41,6 +41,7 @@
 #include "scan_slam/localizer/online_calib_monitor.hpp"
 #include "scan_slam/mapper/async_loop_worker.hpp"
 #include "scan_slam/mapper/bev_feature_index.hpp"
+#include "scan_slam/mapper/intensity_loop_index.hpp"
 #include "scan_slam/mapper/continuous_time_spline.hpp"
 #include "scan_slam/mapper/pose_graph_2d.hpp"
 #include "scan_slam/mapper/submap_grid.hpp"
@@ -143,6 +144,9 @@ struct MapperConfig
   // 可选 2D 反射纹理前端切向修正（默认关闭：零开销；仅在走廊几何退化时触发三道硬锁修正）
   bool use_intensity_frontend{false};
   IntensityFrontendConfig intensity_frontend{};
+  // 可选反射纹理转折点回环 SE(2) 初值索引（默认关闭零开销；后台异步建索引）
+  bool use_intensity_loop{false};
+  IntensityLoopConfig intensity_loop{};
 };
 
 struct Keyframe
@@ -352,6 +356,7 @@ private:
   std::uint64_t map_version_{0};
   OnlineCalibMonitor online_calib_{};
   BevFeatureIndex bev_index_{};
+  IntensityLoopIndex intensity_loop_index_{};
   double ct_time_offset_s_{0.0};
   Pose2 calib_odom_accum_{};
   std::deque<PendingGlobalLoop> pending_global_loops_;

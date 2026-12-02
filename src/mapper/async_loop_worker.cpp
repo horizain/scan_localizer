@@ -235,6 +235,13 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
         }
       }
       res.built_fields.emplace_back(pb.submap_id, std::move(field));
+      if (pb.build_intensity_features) {
+        auto feats = IntensityLoopIndex::extract(
+          pb.submap_id, *pb.grid, pb.intensity_loop_cfg);
+        if (!feats.keypoints.empty()) {
+          res.built_intensity_features.push_back(std::move(feats));
+        }
+      }
     }
   }
 
@@ -279,7 +286,55 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
     }
   }
 
-  // Pass 1.5: MapClosures BEV 特征树 + RANSAC 直接 SE(2) 初值快路径（绕开耗时 360° B&B 穷搜）
+  // 旁路统计：在几何退化门控前记录反射纹理回环初值候选数与被退化门控拦截数
+  for (const auto & cand : resolved_candidates) {
+    if (cand.has_intensity_pose_hint) {
+      ++res.intensity_hints_evaluated;
+      if (!global_obs_ok) {
+        ++res.intensity_hints_blocked_by_obs;
+      }
+    }
+  }
+
+  // Pass 1.5a: 反射纹理对应点 RANSAC SE(2) 初值快路径（含竞争峰复核，失败自动回退 B&B）
+  if (global_obs_ok && !res.found && job.allow_global_fallback) {
+    const auto ti0 = std::chrono::steady_clock::now();
+    for (const auto & cand : resolved_candidates) {
+      if (!cand.has_intensity_pose_hint || !cand.field || !cand.field->valid()) {
+        continue;
+      }
+      MatchOptions hint_opt = job.match_opt;
+      hint_opt.window_lin = std::max(hint_opt.window_lin, 0.85);
+      hint_opt.window_ang = std::max(hint_opt.window_ang, 0.30);
+      const MatchResult mr = local_matcher.match(
+        *cand.field, cand.intensity_pose_hint_in_sm, job.scan, hint_opt);
+      bool competing_clear = true;
+      if (mr.valid && cand.has_intensity_competing_hint) {
+        const MatchResult mr_comp = local_matcher.match(
+          *cand.field, cand.intensity_competing_hint_in_sm, job.scan, hint_opt);
+        if (mr_comp.valid &&
+          (mr.score - mr_comp.score) < job.global_min_peak_margin)
+        {
+          competing_clear = false;
+        }
+      }
+      if (competing_clear && accept_match(
+          cand, mr,
+          job.global_min_score,
+          job.global_min_inlier_ratio,
+          job.global_min_visibility,
+          true))
+      {
+        res.used_intensity_pose_hint = true;
+        break;
+      }
+    }
+    const auto ti1 = std::chrono::steady_clock::now();
+    res.intensity_retrieval_ms +=
+      std::chrono::duration<double, std::milli>(ti1 - ti0).count();
+  }
+
+  // Pass 1.5b: MapClosures BEV 特征树 + RANSAC 直接 SE(2) 初值快路径（绕开耗时 360° B&B 穷搜）
   if (global_obs_ok && !res.found && job.allow_global_fallback) {
     for (const auto & cand : resolved_candidates) {
       if (!cand.has_bev_pose_hint || !cand.field || !cand.field->valid()) {
@@ -625,6 +680,13 @@ void AsyncLoopWorker::worker_loop()
         auto field = std::make_shared<MapField>();
         if (field->build(occ, build_item.sigma_m)) {
           res.built_fields.emplace_back(build_item.submap_id, std::move(field));
+          if (build_item.build_intensity_features) {
+            auto feats = IntensityLoopIndex::extract(
+              build_item.submap_id, *build_item.grid, build_item.intensity_loop_cfg);
+            if (!feats.keypoints.empty()) {
+              res.built_intensity_features.push_back(std::move(feats));
+            }
+          }
         }
       }
       completed_.fetch_add(1, std::memory_order_relaxed);
@@ -646,7 +708,8 @@ void AsyncLoopWorker::worker_loop()
     bool notify_idle = false;
     {
       std::lock_guard<std::mutex> lk(mtx_);
-      if (res.epoch == epoch_ && (res.found || !res.built_fields.empty())) {
+      if (res.epoch == epoch_ && (res.found || !res.built_fields.empty() ||
+        !res.built_intensity_features.empty())) {
         if (results_.size() >= cfg_.max_queued_results) {
           results_.pop_front();
         }
