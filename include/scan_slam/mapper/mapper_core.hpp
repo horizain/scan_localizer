@@ -178,6 +178,19 @@ struct GlobalMapSnapshot
   std::vector<GlobalMapSubmapSlice> slices;
 };
 
+
+struct IntensityDiagnostics
+{
+  std::uint64_t frontend_eval_frames{0};        // 退化走廊触发纹理切向评估帧数
+  std::uint64_t frontend_accepted_frames{0};    // 三道硬锁通过并更新切向帧数
+  std::uint64_t frontend_multipeak_abstains{0};  // 多峰或双侧墙矛盾弃权次数
+  double frontend_total_ms{0.0};                // 前端纹理切向匹配累计耗时 (ms)
+  std::uint64_t loop_hints_evaluated{0};        // 退化门控前纹理回环初值候选总数
+  std::uint64_t loop_hints_blocked_by_obs{0};   // 有纹理初值但被几何退化门控拦截数
+  std::uint64_t loop_hints_accepted{0};         // Pass 1.5a 纹理初值直接入图成功数
+  double loop_retrieval_total_ms{0.0};          // 后台纹理回环检索累计耗时 (ms)
+};
+
 struct MapperUpdate
 {
   Pose2 pose{};
@@ -274,6 +287,7 @@ public:
   std::size_t numGlobalLoopClosures() const {return global_loop_closures_;}
   OnlineCalibStatus onlineCalibStatus() const {return online_calib_.status();}
   double continuousTimeOffsetS() const {return ct_time_offset_s_;}
+  IntensityDiagnostics intensityDiagnostics() const {return intensity_diag_;}
 
   // 在活跃子图连续 2D TSDF 上执行闭环 B-Spline 去畸变（供 MapperPipeline 在开启时调用）
   bool refineContinuousTimeScan(
@@ -358,6 +372,7 @@ private:
   BevFeatureIndex bev_index_{};
   IntensityLoopIndex intensity_loop_index_{};
   double ct_time_offset_s_{0.0};
+  IntensityDiagnostics intensity_diag_{};
   Pose2 calib_odom_accum_{};
   std::deque<PendingGlobalLoop> pending_global_loops_;
   std::deque<SubmapRecord> active_submaps_;

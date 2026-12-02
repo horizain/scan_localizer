@@ -18,3 +18,8 @@ scan_mapper:
     async_loop_closure: true
     loop_worker_cpu_affinity: [4, 5]
     loop_worker_nice: 10
+    # 反射纹理按雷达盲测结论按需开启（Lite 默认关闭零开销；开启时限制特征与候选预算）
+    use_intensity_frontend: false
+    use_intensity_loop: false
+    intensity_loop_max_features: 24
+    intensity_loop_max_candidates: 2
