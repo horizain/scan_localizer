@@ -24,6 +24,7 @@
 //   · 一键收尾等待后台闭环完成、全局 PGO 并导出标准 YAML + PGM。
 // ============================================================================
 #include <atomic>
+#include <deque>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -142,6 +143,7 @@ private:
   double last_imu_wz_{0.0};
   double pending_imu_dyaw_{0.0};
   double pending_imu_dt_{0.0};
+  std::deque<ImuGyroSample> imu_gyro_ring_;
 
   bool has_last_scan_odom_{false};
   double last_scan_odom_stamp_s_{0.0};

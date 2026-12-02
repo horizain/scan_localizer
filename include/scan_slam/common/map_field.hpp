@@ -125,6 +125,11 @@ public:
   const OccupancyGrid & grid() const {return *grid_;}
   std::shared_ptr<const OccupancyGrid> gridPtr() const {return grid_;}
 
+  // 用冻结子图保留的 1B 量化连续 TSDF 亚像素精修墙面窄带 SDF（消除二值化 ±半格偏心）
+  void applySubpixelTsdf(
+    const std::vector<std::int8_t> & tsdf_i8,
+    int tsdf_w, int tsdf_h, double tsdf_res, double tsdf_trunc_m);
+
   // SDF(m)：>0 自由空间距墙距离，=0 障碍表面，<0 墙体内部深度/未知区，双线性插值
   // grad: 插值解析梯度（指向 SDF 增大方向，单位 m/m）
   double sdf(double gx, double gy, Eigen::Vector2d * grad = nullptr) const;

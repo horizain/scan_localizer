@@ -56,6 +56,8 @@ struct MapperConfig
   double keyframe_dist_m{0.25};      // 关键帧平移门限 (m)
   double keyframe_ang_rad{0.15};     // 关键帧旋转门限 (rad)
   int scan_subsample{1};             // 激光降采样步长（>=1）
+  double scan_voxel_size_m{0.02};    // 高密激光自适应 2D 网格均匀降采样分辨率 (m)，<=0 关闭
+  int scan_voxel_min_points{400};    // 仅当扫描点数超过该阈值时启用 2D 网格均匀降采样
 
   // IMU 陀螺航向融合与 4D 各向异性 EKF 在线零偏估计
   bool use_imu{false};
@@ -288,6 +290,8 @@ private:
   double imu_dyaw_{0.0};
   double imu_dt_accum_{0.0};
   bool has_imu_delta_{false};
+  double kf_imu_dyaw_{0.0};
+  double kf_imu_dt_{0.0};
   bool has_imu_tilt_{false};
   double imu_roll_{0.0};
   double imu_pitch_{0.0};

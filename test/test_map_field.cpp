@@ -450,3 +450,28 @@ TEST(MapFieldTest, SurfaceLikelihoodSmoothsThinWallBackOnly)
   // Open frontier with no nearby wall (x=11, y=18): must stay at unknown_score_
   EXPECT_NEAR(field.surfaceLikelihoodAtF(11.0, 18.0), field.unknown_score_, 1e-6);
 }
+
+TEST(MapFieldTest, ApplySubpixelTsdfRefinesWallCellsWithoutCorruptingUnknown)
+{
+  using namespace sloc;  // NOLINT
+  OccupancyGrid g;
+  g.width = 10;
+  g.height = 10;
+  g.resolution = 0.05;
+  g.cells.assign(100, 0);
+  g.cells[5 * 10 + 5] = 100;  // wall cell
+  g.cells[0] = -1;            // unknown cell
+  MapField mf;
+  ASSERT_TRUE(mf.build(g, 0.20));
+  const float unk_before = mf.cellSdf(0, 0);
+  EXPECT_LT(unk_before, 0.0f);
+
+  std::vector<std::int8_t> tsdf_i8(100, -128);
+  // 墙面格亚像素偏移 -0.015 m（位于 ±0.025 m 半格内）
+  tsdf_i8[5 * 10 + 5] = static_cast<std::int8_t>(std::lround(-0.015 / 0.15 * 127.0));
+  tsdf_i8[0] = 60;  // 未知格即使有值也不得被覆盖为正
+  mf.applySubpixelTsdf(tsdf_i8, 10, 10, 0.05, 0.15);
+
+  EXPECT_NEAR(mf.cellSdf(5, 5), -0.015f, 0.002f);
+  EXPECT_FLOAT_EQ(mf.cellSdf(0, 0), unk_before);
+}

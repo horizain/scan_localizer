@@ -184,6 +184,88 @@ inline Scan deskew_scan(
   return out;
 }
 
+struct ImuGyroSample
+{
+  double stamp_s{0.0};
+  double wz{0.0};
+};
+
+// 高频 IMU 逐束插值去畸变：按每束激光相对时间戳积分去零偏陀螺角速度，消除急转/加减速拖影；
+// 若 IMU 缓冲未覆盖当前扫描窗口则自动回退至恒速 deskew_scan
+inline Scan deskew_scan_with_imu(
+  const Scan & raw,
+  const std::vector<double> & rel_times_s,
+  double scan_stamp_s,
+  double vx, double vy, double fallback_wz,
+  double gyro_bias,
+  const std::vector<ImuGyroSample> & imu_samples)
+{
+  if (raw.points.empty() || rel_times_s.size() != raw.points.size()) {
+    return raw;
+  }
+  if (imu_samples.size() < 2u ||
+    !std::isfinite(scan_stamp_s) || !std::isfinite(gyro_bias))
+  {
+    return deskew_scan(raw, rel_times_s, vx, vy, fallback_wz);
+  }
+  const double t_first = imu_samples.front().stamp_s;
+  const double t_last = imu_samples.back().stamp_s;
+  if (scan_stamp_s < t_first - 0.1 || scan_stamp_s > t_last + 0.1) {
+    return deskew_scan(raw, rel_times_s, vx, vy, fallback_wz);
+  }
+
+  auto integrate_yaw = [&](double t0, double t1) -> double {
+      if (std::abs(t1 - t0) < 1e-9) {
+        return 0.0;
+      }
+      const double sign = (t1 >= t0) ? 1.0 : -1.0;
+      const double a = std::min(t0, t1);
+      const double b = std::max(t0, t1);
+      double yaw = 0.0;
+      for (std::size_t k = 0; k + 1u < imu_samples.size(); ++k) {
+        const double s0 = imu_samples[k].stamp_s;
+        const double s1 = imu_samples[k + 1u].stamp_s;
+        if (s1 <= a || s0 >= b || s1 <= s0) {
+          continue;
+        }
+        const double lo = std::max(a, s0);
+        const double hi = std::min(b, s1);
+        const double w0 = imu_samples[k].wz - gyro_bias;
+        const double w1 = imu_samples[k + 1u].wz - gyro_bias;
+        const double frac_lo = (lo - s0) / (s1 - s0);
+        const double frac_hi = (hi - s0) / (s1 - s0);
+        const double w_lo = w0 + (w1 - w0) * frac_lo;
+        const double w_hi = w0 + (w1 - w0) * frac_hi;
+        yaw += 0.5 * (w_lo + w_hi) * (hi - lo);
+      }
+      return sign * yaw;
+    };
+
+  Scan out;
+  out.points.reserve(raw.points.size());
+  const bool has_origins = (raw.origins.size() == raw.points.size());
+  if (has_origins) {
+    out.origins.reserve(raw.origins.size());
+  }
+  for (std::size_t i = 0; i < raw.points.size(); ++i) {
+    const double dt = rel_times_s[i];
+    const double dth = integrate_yaw(scan_stamp_s, scan_stamp_s + dt);
+    const double c = std::cos(dth);
+    const double s = std::sin(dth);
+    const Vec2 & pt = raw.points[i];
+    out.points.emplace_back(
+      c * pt.x() - s * pt.y() + vx * dt,
+      s * pt.x() + c * pt.y() + vy * dt);
+    if (has_origins) {
+      const Vec2 & org = raw.origins[i];
+      out.origins.emplace_back(
+        c * org.x() - s * org.y() + vx * dt,
+        s * org.x() + c * org.y() + vy * dt);
+    }
+  }
+  return out;
+}
+
 // 从四元数提取 roll / pitch（弧度，置零 yaw；四元数非法返回 false）
 inline bool quat_to_roll_pitch(
   double w, double x, double y, double z,
