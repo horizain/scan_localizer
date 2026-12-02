@@ -64,6 +64,8 @@ struct MapperPipelineDiagnostics
   double match_cpu_ms{0.0};
   double loop_cpu_ms{0.0};
   double mapbuild_cpu_ms{0.0};
+  std::size_t num_pruned_submaps{0};
+  OnlineCalibStatus online_calib{};
 };
 
 class MapperPipeline
@@ -127,6 +129,7 @@ public:
   Pose2 pose() const;
   Pose2 map_to_odom() const;
   double gyro_bias() const;
+  OnlineCalibStatus online_calib_status() const;
   MapperPipelineDiagnostics diagnostics() const;
 
 private:

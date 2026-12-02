@@ -401,6 +401,8 @@ MapperPipelineDiagnostics MapperPipeline::diagnostics() const
   d.loop_cpu_ms = loop_worker_.last_cpu_ms();
   d.mapbuild_cpu_ms =
     static_cast<double>(last_mapbuild_cpu_us_.load(std::memory_order_acquire)) * 1e-3;
+  d.num_pruned_submaps = core_.numPrunedSubmaps();
+  d.online_calib = core_.onlineCalibStatus();
   return d;
 }
 

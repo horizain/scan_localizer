@@ -235,3 +235,34 @@ TEST(PoseGraph2DTest, MultiFrameConfirmedLargeLoopPullsBackMultiMeterDrift)
   const auto p_end = g.nodePose(N - 1);
   EXPECT_LT(std::abs(p_end.x - static_cast<double>(N - 1)), 0.15);
 }
+
+TEST(PoseGraph2DTest, OptimizeLocalSpanSolvesWindowAndPropagatesTail)
+{
+  PoseGraph2D g;
+  for (int i = 0; i < 12; ++i) {
+    g.addNode(Pose2(static_cast<double>(i), 0.0, 0.0), i == 0);
+    if (i > 0) {
+      PoseEdge2D e;
+      e.from_id = i - 1;
+      e.to_id = i;
+      e.measurement = Pose2(1.0, 0.0, 0.0);
+      e.information = Eigen::Matrix3d::Identity() * 100.0;
+      g.addEdge(e);
+    }
+  }
+  // 在 [4, 8] 局部窗口注入闭环约束：要求节点 8 相对节点 4 仅前进 3.6m（而非 4.0m）
+  PoseEdge2D loop;
+  loop.from_id = 4;
+  loop.to_id = 8;
+  loop.measurement = Pose2(3.6, 0.0, 0.0);
+  loop.information = Eigen::Matrix3d::Identity() * 400.0;
+  loop.is_loop_closure = true;
+  g.addEdge(loop);
+
+  const PoseGraphStats st = g.optimizeLocalSpan(4, 8);
+  EXPECT_LT(st.final_cost, st.initial_cost);
+  // 节点 0..4 冻结不动，节点 8 显著向 7.6 收敛，尾部节点 9..11 同步刚性跟随
+  EXPECT_NEAR(g.nodePose(4).x, 4.0, 1e-6);
+  EXPECT_LT(g.nodePose(8).x, 7.90);
+  EXPECT_NEAR(g.nodePose(11).x - g.nodePose(8).x, 3.0, 1e-4);
+}

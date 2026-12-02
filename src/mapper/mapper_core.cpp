@@ -120,7 +120,7 @@ double descriptorCosineSim(
 }  // namespace
 
 MapperCore::MapperCore(const MapperConfig & cfg)
-: cfg_(cfg)
+: cfg_(cfg), online_calib_(cfg.online_calib)
 {
   cfg_.submap_num_scans = std::max(6, cfg_.submap_num_scans);
   cfg_.scan_subsample = std::max(1, cfg_.scan_subsample);
@@ -176,6 +176,9 @@ void MapperCore::reset()
   next_global_confirm_only_ = false;
   consecutive_match_failures_ = 0;
   global_loop_closures_ = 0;
+  pruned_submaps_ = 0;
+  online_calib_.reset();
+  calib_odom_accum_ = Pose2{};
   pending_global_loops_.clear();
   active_submaps_.clear();
   finished_submaps_.clear();
@@ -405,8 +408,24 @@ MapperUpdate MapperCore::processScanWithDelta(
 
   // 陀螺零偏尚未收敛（P_bg > 0.02）且存在里程计时，先验航向暂用里程计避免未标定零偏污染首子图，
   // 同时继续由激光航向增量驱动 4D EKF 快速收敛零偏；收敛后立即切回无打滑 IMU 航向先验。
+  Pose2 eff_odom_delta = odom_delta;
+  if (has_odom && cfg_.apply_online_odom_scale_calib && online_calib_.config().enabled) {
+    const OnlineCalibStatus cst = online_calib_.status();
+    const auto min_n = static_cast<std::uint64_t>(std::max(1, cfg_.online_calib.min_samples));
+    if (cst.linear_samples >= min_n &&
+      cst.odom_linear_scale >= 0.80 && cst.odom_linear_scale <= 1.25)
+    {
+      eff_odom_delta.x *= cst.odom_linear_scale;
+      eff_odom_delta.y *= cst.odom_linear_scale;
+    }
+    if (cst.angular_samples >= min_n &&
+      cst.odom_angular_scale >= 0.80 && cst.odom_angular_scale <= 1.25)
+    {
+      eff_odom_delta.theta = wrap_angle(eff_odom_delta.theta * cst.odom_angular_scale);
+    }
+  }
   const bool imu_bias_ready = (!has_odom) || (P4_(3, 3) <= 0.02);
-  Pose2 pred_delta = has_odom ? odom_delta : Pose2{};
+  Pose2 pred_delta = has_odom ? eff_odom_delta : Pose2{};
   if (use_imu_step && imu_bias_ready) {
     const double debiased_dyaw = wrap_angle(step_imu_dyaw - gyro_bias_ * step_imu_dt);
     pred_delta.theta = debiased_dyaw;
@@ -606,6 +625,12 @@ MapperUpdate MapperCore::processScanWithDelta(
   out.consecutive_match_failures = consecutive_match_failures_;
 
   current_pose_ = est_world;
+  if (has_odom && online_calib_.config().enabled) {
+    calib_odom_accum_ = calib_odom_accum_ * odom_delta;
+    online_calib_.update(
+      est_world, calib_odom_accum_, match_ok && !used_recovery,
+      mr.score, mr.inlier_ratio);
+  }
   out.pose = current_pose_;
   out.gyro_bias = gyro_bias_;
 
@@ -707,6 +732,7 @@ MapperUpdate MapperCore::processScanWithDelta(
     finished_submaps_.push_back(std::move(done));
     enforceLoopFieldLru(frozen_id);
     indexFinishedSubmap(finished_submaps_.size() - 1u);
+    pruneStaleSubmapsIfNeeded();
     submap_just_frozen = true;
   }
 
@@ -815,6 +841,41 @@ void MapperCore::enforceLoopFieldLru(int keep_submap_id)
       }
     }
   }
+}
+
+void MapperCore::pruneStaleSubmapsIfNeeded()
+{
+  if (cfg_.max_finished_submaps <= 0 ||
+    finished_submaps_.size() <= static_cast<std::size_t>(cfg_.max_finished_submaps))
+  {
+    return;
+  }
+  const double overlap_r = std::max(0.5, cfg_.lifelong_overlap_radius_m);
+  while (finished_submaps_.size() > static_cast<std::size_t>(cfg_.max_finished_submaps)) {
+    // 优先淘汰被较新子图高重叠覆盖的最老子图（Lifelong 环境更新），否则淘汰最老子图
+    std::size_t victim = 0u;
+    bool found_overlap = false;
+    const std::size_t n = finished_submaps_.size();
+    for (std::size_t i = 0; i + 4u < n && !found_overlap; ++i) {
+      const Vec2 ci = submapWorldCenter(i);
+      for (std::size_t j = n - 1u; j > i + 3u; --j) {
+        const Vec2 cj = submapWorldCenter(j);
+        if ((ci - cj).norm() <= overlap_r) {
+          victim = i;
+          found_overlap = true;
+          break;
+        }
+      }
+    }
+    const int victim_id = finished_submaps_[victim].id;
+    finished_submaps_.erase(finished_submaps_.begin() + static_cast<std::ptrdiff_t>(victim));
+    field_lru_order_.erase(
+      std::remove(field_lru_order_.begin(), field_lru_order_.end(), victim_id),
+      field_lru_order_.end());
+    ++pruned_submaps_;
+  }
+  rebuildSubmapSpatialHash();
+  ++map_version_;
 }
 
 void MapperCore::rebuildSubmapSpatialHash()
@@ -1241,6 +1302,7 @@ PoseGraphStats MapperCore::optimizeGraph()
     current_pose_.theta = wrap_angle(current_pose_.theta);
     resetPoseCovarianceKeepBias();
   }
+  online_calib_.break_continuity();
   rebuildSubmapSpatialHash();
   ++map_version_;
   return stats;

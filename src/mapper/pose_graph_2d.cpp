@@ -232,6 +232,15 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
     stats.converged = true;
     return stats;
   }
+  if (numLoopEdges() == 0u) {
+    const double init_c = evaluateCost(opt.cauchy_delta);
+    if (init_c < 1e-12) {
+      stats.initial_cost = init_c;
+      stats.final_cost = init_c;
+      stats.converged = true;
+      return stats;
+    }
+  }
 
   // 将所有未固定节点映射到紧凑的自由变量索引 [0, num_free)
   std::vector<int> free_idx(nodes_.size(), -1);
@@ -453,6 +462,54 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
 
 
 
+  return stats;
+}
+
+PoseGraphStats PoseGraph2D::optimizeLocalSpan(
+  int min_node_id, int max_node_id, const PoseGraphOptions & opt)
+{
+  PoseGraphStats stats;
+  const int n_total = static_cast<int>(nodes_.size());
+  if (n_total < 2 || edges_.empty()) {
+    stats.converged = true;
+    return stats;
+  }
+  const int lo = std::clamp(min_node_id, 0, n_total - 1);
+  const int hi = std::clamp(max_node_id, lo, n_total - 1);
+  if (lo == 0 && hi == n_total - 1) {
+    return optimize(opt);
+  }
+  if (hi - lo < 1) {
+    stats.converged = true;
+    return stats;
+  }
+
+  // 构建局部子图：锚定 lo 节点，纳入两端均落在 [lo, hi] 内的全部约束边
+  PoseGraph2D sub;
+  for (int id = lo; id <= hi; ++id) {
+    const bool fix = (id == lo) || nodes_[static_cast<std::size_t>(id)].fixed;
+    sub.addNode(nodes_[static_cast<std::size_t>(id)].pose, fix);
+  }
+  for (const auto & e : edges_) {
+    if (e.from_id >= lo && e.from_id <= hi && e.to_id >= lo && e.to_id <= hi) {
+      PoseEdge2D se = e;
+      se.from_id -= lo;
+      se.to_id -= lo;
+      sub.addEdge(se);
+    }
+  }
+  stats = sub.optimize(opt);
+
+  const Pose2 old_hi = nodes_[static_cast<std::size_t>(hi)].pose;
+  for (int id = lo; id <= hi; ++id) {
+    nodes_[static_cast<std::size_t>(id)].pose = sub.nodePose(id - lo);
+  }
+  const Pose2 new_hi = nodes_[static_cast<std::size_t>(hi)].pose;
+  const Pose2 tail_corr = new_hi * old_hi.inverse();
+  for (int id = hi + 1; id < n_total; ++id) {
+    nodes_[static_cast<std::size_t>(id)].pose =
+      tail_corr * nodes_[static_cast<std::size_t>(id)].pose;
+  }
   return stats;
 }
 

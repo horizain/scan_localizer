@@ -774,3 +774,47 @@ TEST(MapperCoreTest, MemberKfReanchoringSelectsNearestSubmapKeyframe)
   EXPECT_NEAR(reconstructed.y, gt_pose.y, 0.08);
   EXPECT_NEAR(wrap_angle(reconstructed.theta - gt_pose.theta), 0.0, 0.05);
 }
+
+TEST(MapperCoreTest, LifelongSubmapPruningBoundsFinishedSubmapsAndOnlineCalibTracksScale)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.0;
+  std::mt19937 rng(2026);
+
+  MapperConfig cfg;
+  cfg.submap_num_scans = 6;
+  cfg.keyframe_dist_m = 0.20;
+  cfg.max_finished_submaps = 3;
+  cfg.lifelong_overlap_radius_m = 3.0;
+  cfg.online_calib.enabled = true;
+  cfg.online_calib.min_samples = 8;
+  cfg.online_calib.min_score = 0.45;
+  cfg.online_calib.min_inlier_ratio = 0.45;
+  cfg.apply_online_odom_scale_calib = true;
+
+  MapperCore mapper(cfg);
+  // 沿走廊往返多圈触发子图冻结与 Lifelong 淘汰，同时注入 +10% 轮径尺度偏差
+  Pose2 odom_biased(0.0, 0.0, 0.0);
+  Pose2 prev_gt(4.0, 5.0, 0.0);
+  for (int i = 0; i < 40; ++i) {
+    const double x = 4.0 + 0.30 * static_cast<double>(i % 20);
+    const Pose2 gt(x, 5.0, 0.0);
+    if (i > 0) {
+      Pose2 d = prev_gt.inverse() * gt;
+      d.x *= 1.10;  // 模拟轮径偏大 10%
+      odom_biased = odom_biased * d;
+    }
+    prev_gt = gt;
+    const Scan sc = sim::make_scan(wh, gt, scfg, rng);
+    (void)mapper.processScan(static_cast<double>(i) * 0.1, sc, odom_biased);
+  }
+  EXPECT_LE(mapper.numFinishedSubmaps(), 3u);
+  EXPECT_GT(mapper.numPrunedSubmaps(), 0u);
+  const OnlineCalibStatus cst = mapper.onlineCalibStatus();
+  EXPECT_TRUE(cst.enabled);
+  EXPECT_GT(cst.linear_samples, 0u);
+  EXPECT_LT(cst.odom_linear_scale, 0.98);
+}
