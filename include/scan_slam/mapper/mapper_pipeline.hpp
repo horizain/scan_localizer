@@ -110,6 +110,15 @@ public:
   OccupancyGrid build_global_map() const;
 
   // 等待异步闭环完成、执行全局位姿图优化并保存 YAML + PGM
+  // 在指定 ROI 框内导出局部高精度补丁图（如 2cm，供对接区定位复用）
+  OccupancyGrid build_roi_patch_map(
+    double min_x, double max_x, double min_y, double max_y,
+    double resolution_m = 0.02, double margin_m = 1.0) const;
+  bool save_roi_patch_map(
+    const std::string & base_path,
+    double min_x, double max_x, double min_y, double max_y,
+    double resolution_m, std::string & err, double margin_m = 1.0);
+
   bool finalize_and_save_map(
     const std::string & base_path, std::string & err,
     int wait_timeout_ms = 5000, bool * async_idle_out = nullptr);

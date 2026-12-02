@@ -275,6 +275,25 @@ OccupancyGrid MapperPipeline::build_global_map() const
   return grid;
 }
 
+
+OccupancyGrid MapperPipeline::build_roi_patch_map(
+  double min_x, double max_x, double min_y, double max_y,
+  double resolution_m, double margin_m) const
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  return core_.buildRoiPatchMap(min_x, max_x, min_y, max_y, resolution_m, margin_m);
+}
+
+bool MapperPipeline::save_roi_patch_map(
+  const std::string & base_path,
+  double min_x, double max_x, double min_y, double max_y,
+  double resolution_m, std::string & err, double margin_m)
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  return core_.saveRoiPatchMapYaml(
+    base_path, min_x, max_x, min_y, max_y, resolution_m, err, margin_m);
+}
+
 bool MapperPipeline::finalize_and_save_map(
   const std::string & base_path, std::string & err,
   int wait_timeout_ms, bool * async_idle_out)

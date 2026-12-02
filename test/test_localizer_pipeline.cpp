@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <fstream>
 #include <filesystem>
 #include <random>
 #include <thread>
@@ -295,6 +296,72 @@ TEST(LocalizerPipelineTest, LowSpeedMultiFrameStackingReducesPoseJitter)
   const double err_single = run_jitter(1);
   const double err_stack5 = run_jitter(5);
   EXPECT_LE(err_stack5, err_single + 0.003);
+}
+
+TEST(LocalizerPipelineTest, SemanticZoneSeamlessFinePatchSwitching)
+{
+  const auto wh_5cm = sloc::sim::make_warehouse(0.05);
+  const auto wh_2cm = sloc::sim::make_warehouse(0.02);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.005;
+  std::mt19937 rng(101);
+
+  // 写入临时语义对接区 JSON：x in [6.5, 9.5], y in [3.5, 6.5]
+  const std::string zpath = "/tmp/test_dock_patch_zones.json";
+  {
+    std::ofstream ofs(zpath);
+    ofs << "{\n"
+        << "  \"schema_version\": 1,\n"
+        << "  \"map_meta\": {\"width\": " << wh_5cm.width
+        << ", \"height\": " << wh_5cm.height
+        << ", \"resolution\": " << wh_5cm.resolution
+        << ", \"origin_x\": " << wh_5cm.origin_x
+        << ", \"origin_y\": " << wh_5cm.origin_y << "},\n"
+        << R"(  "zones": [
+        {
+          "id": "dock_1",
+          "name": "dock_1",
+          "profile": "precision_dock",
+          "scope": "robot_pose",
+          "priority": 10,
+          "hysteresis_m": 0.15,
+          "polygon": [[6.5, 3.5], [9.5, 3.5], [9.5, 6.5], [6.5, 6.5]]
+        }
+      ]
+    })";
+  }
+
+  sloc::PipelineConfig pcfg;
+  pcfg.use_global_search = false;
+  sloc::LocalizerPipeline pipe(pcfg);
+  ASSERT_TRUE(pipe.load_map(wh_5cm, false, zpath));
+  ASSERT_TRUE(pipe.register_zone_patch("dock_1", wh_2cm, 0.08));
+
+  // 1) 在对接区外 (4.5, 5.0)：使用 5 cm 全局主图
+  pipe.set_initial_pose(sloc::Pose2(4.5, 5.0, 0.0));
+  auto out1 = pipe.process_scan_with_odom(
+    1.0, sloc::sim::make_scan(wh_2cm, sloc::Pose2(4.5, 5.0, 0.0), scfg, rng),
+    true, sloc::Pose2(0.0, 0.0, 0.0));
+  EXPECT_EQ(out1.state, sloc::LocState::TRACKING);
+  EXPECT_TRUE(pipe.diagnostics_snapshot().active_patch_zone.empty());
+
+  // 2) 进入对接区 (8.0, 5.0)：自动切至 2 cm 局部高清补丁，无失锁无跳变
+  auto out2 = pipe.process_scan_with_odom(
+    2.0, sloc::sim::make_scan(wh_2cm, sloc::Pose2(8.0, 5.0, 0.0), scfg, rng),
+    true, sloc::Pose2(3.5, 0.0, 0.0));
+  EXPECT_EQ(out2.state, sloc::LocState::TRACKING);
+  EXPECT_EQ(pipe.diagnostics_snapshot().active_patch_zone, "dock_1");
+  EXPECT_NEAR(out2.pose.x, 8.0, 0.04);
+  EXPECT_NEAR(out2.pose.y, 5.0, 0.04);
+
+  // 3) 退出对接区 (4.5, 5.0)：自动无缝切回 5 cm 全局主图
+  auto out3 = pipe.process_scan_with_odom(
+    3.0, sloc::sim::make_scan(wh_2cm, sloc::Pose2(4.5, 5.0, 0.0), scfg, rng),
+    true, sloc::Pose2(0.0, 0.0, 0.0));
+  EXPECT_EQ(out3.state, sloc::LocState::TRACKING);
+  EXPECT_TRUE(pipe.diagnostics_snapshot().active_patch_zone.empty());
 }
 
 }  // namespace

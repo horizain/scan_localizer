@@ -219,6 +219,55 @@ bool LocalizerPipeline::load_map(
   return true;
 }
 
+
+bool LocalizerPipeline::register_zone_patch(
+  const std::string & zone_id,
+  const OccupancyGrid & patch_grid,
+  double likelihood_sigma)
+{
+  if (zone_id.empty() || patch_grid.width <= 0 || patch_grid.height <= 0 ||
+    patch_grid.resolution <= 0.0)
+  {
+    return false;
+  }
+  auto f = std::make_shared<MapField>();
+  const double sigma = std::clamp(likelihood_sigma, 0.03, 0.50);
+  if (!f->build(patch_grid, sigma, cfg_.map_max_pool_levels, cfg_.map_max_memory_mb)) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  zone_patches_[zone_id] = std::move(f);
+  if (zone_map_ && active_zone_mask_.any()) {
+    sync_effective_config_locked();
+  }
+  return true;
+}
+
+bool LocalizerPipeline::register_zone_patch_yaml(
+  const std::string & zone_id,
+  const std::string & yaml_path,
+  double likelihood_sigma)
+{
+  OccupancyGrid g;
+  std::string err;
+  if (!sloc::load_map_yaml(yaml_path, g, err)) {
+    return false;
+  }
+  return register_zone_patch(zone_id, g, likelihood_sigma);
+}
+
+void LocalizerPipeline::clear_zone_patches()
+{
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  zone_patches_.clear();
+  if (!active_patch_zone_.empty()) {
+    active_patch_zone_.clear();
+    if (core_ && field_) {
+      core_->set_map(field_);
+    }
+  }
+}
+
 bool LocalizerPipeline::load_map_yaml(
   const std::string & yaml_path, bool keep_pose,
   const std::string & zones_json_path)
@@ -904,6 +953,37 @@ void LocalizerPipeline::sync_effective_config_locked()
   }
   effective_filter_cfg_ = eff_filter;
   core_->set_options(eff_core);
+  if (field_ && !zone_patches_.empty()) {
+    std::string target_patch_id;
+    std::shared_ptr<const MapField> target_patch_field;
+    int best_prio = -1000000;
+    if (zone_map_ && active_zone_mask_.any()) {
+      const auto & zs = zone_map_->zones();
+      for (std::size_t i = 0; i < zs.size() && i < kMaxSemanticZones; ++i) {
+        if (!active_zone_mask_.test(i) || zs[i].scope != ZoneScope::kRobotPose) {
+          continue;
+        }
+        auto it = zone_patches_.find(zs[i].id);
+        if (it == zone_patches_.end()) {
+          it = zone_patches_.find(zs[i].name);
+        }
+        if (it != zone_patches_.end() && zs[i].priority >= best_prio) {
+          best_prio = zs[i].priority;
+          target_patch_id = it->first;
+          target_patch_field = it->second;
+        }
+      }
+    }
+    if (target_patch_field) {
+      if (active_patch_zone_ != target_patch_id) {
+        active_patch_zone_ = target_patch_id;
+        core_->set_map(target_patch_field);
+      }
+    } else if (!active_patch_zone_.empty()) {
+      active_patch_zone_.clear();
+      core_->set_map(field_);
+    }
+  }
 }
 
 bool LocalizerPipeline::has_map() const
@@ -971,6 +1051,7 @@ PipelineDiagnostics LocalizerPipeline::diagnostics_snapshot(
     diag.map_hash = field_->map_hash();
   }
   diag.active_zones = active_zones_str_;
+  diag.active_patch_zone = active_patch_zone_;
   diag.last_map_load_ok = last_map_load_ok_;
   diag.last_map_load_error = last_map_load_error_;
 

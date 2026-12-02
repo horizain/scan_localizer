@@ -26,6 +26,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "scan_slam/common/map_field.hpp"
@@ -84,6 +85,7 @@ struct PipelineDiagnostics
   std::size_t blackbox_dumps{0};
   std::string map_hash;
   std::string active_zones;
+  std::string active_patch_zone;
   bool last_map_load_ok{true};
   std::string last_map_load_error;
   std::vector<Pose2> hypotheses;
@@ -110,6 +112,17 @@ public:
     std::shared_ptr<OccupancyGrid> grid, bool keep_pose = true,
     const std::string & zones_json_path = "",
     const std::string & map_yaml_hint = "");
+  // 为指定语义对接区挂载可选局部高精度 MapField 补丁（如 1.5-2 cm，与全局 map 同坐标系）
+  bool register_zone_patch(
+    const std::string & zone_id,
+    const OccupancyGrid & patch_grid,
+    double likelihood_sigma = 0.08);
+  bool register_zone_patch_yaml(
+    const std::string & zone_id,
+    const std::string & yaml_path,
+    double likelihood_sigma = 0.08);
+  void clear_zone_patches();
+
   bool load_map_yaml(
     const std::string & yaml_path, bool keep_pose = true,
     const std::string & zones_json_path = "");
@@ -214,6 +227,8 @@ private:
   };
   std::deque<StackedScanEntry> scan_stack_buf_;
   int active_stack_frames_{1};
+  std::unordered_map<std::string, std::shared_ptr<const MapField>> zone_patches_;
+  std::string active_patch_zone_;
   ScanFilterConfig effective_filter_cfg_{};
   LocState last_zone_eval_state_{LocState::UNINIT};
   bool last_zone_manual_global_{false};
