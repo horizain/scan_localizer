@@ -188,6 +188,7 @@ void MapperCore::reset()
   ct_time_offset_s_ = 0.0;
   calib_odom_accum_ = Pose2{};
   pending_global_loops_.clear();
+  pending_local_loops_.clear();
   active_submaps_.clear();
   finished_submaps_.clear();
   field_lru_order_.clear();
@@ -1343,6 +1344,101 @@ bool MapperCore::verifyGlobalLoopConsistency(const PoseEdge2D & edge, int submap
   return confirmed;
 }
 
+bool MapperCore::verifyLocalLoopConsistency(
+  const PoseEdge2D & edge,
+  int submap_id,
+  std::vector<PoseEdge2D> & out_confirmed_edges)
+{
+  out_confirmed_edges.clear();
+  if (!cfg_.require_local_loop_consistency) {
+    out_confirmed_edges.push_back(edge);
+    return true;
+  }
+
+  const Pose2 cur_from = graph_.nodePose(edge.from_id);
+  const Pose2 cur_to = graph_.nodePose(edge.to_id);
+  const Pose2 corr_new = (cur_from * edge.measurement) * cur_to.inverse();
+  const int win = std::max(5, cfg_.local_loop_pcm_kf_window);
+
+  // 1) 若邻域内已有已确认的局部/全局回环边，要求新回环与之几何一致，否则直接拦截错边
+  bool has_accepted_neighbor = false;
+  bool agrees_with_accepted = false;
+  for (const auto & e : graph_.edges()) {
+    if (!e.is_loop_closure) {
+      continue;
+    }
+    if (std::abs(e.to_id - edge.to_id) <= win &&
+      std::abs(e.from_id - edge.from_id) <= win * 2)
+    {
+      has_accepted_neighbor = true;
+      const Pose2 pf = graph_.nodePose(e.from_id);
+      const Pose2 pt = graph_.nodePose(e.to_id);
+      const Pose2 corr_acc = (pf * e.measurement) * pt.inverse();
+      const Pose2 diff = corr_acc.inverse() * corr_new;
+      if (std::hypot(diff.x, diff.y) <= cfg_.local_loop_pcm_trans_m &&
+        std::abs(wrap_angle(diff.theta)) <= cfg_.local_loop_pcm_rot_rad)
+      {
+        agrees_with_accepted = true;
+        break;
+      }
+    }
+  }
+  if (has_accepted_neighbor) {
+    if (agrees_with_accepted) {
+      PoseEdge2D confirmed = edge;
+      confirmed.multi_frame_confirmed = true;
+      out_confirmed_edges.push_back(std::move(confirmed));
+      return true;
+    }
+    return false;
+  }
+
+  // 2) 邻域尚无已入图回环：在挂起队列中寻找另一条不同关键帧的成对一致边，双确认后一起放行
+  int matched_idx = -1;
+  for (int idx = static_cast<int>(pending_local_loops_.size()) - 1; idx >= 0; --idx) {
+    const auto & prev = pending_local_loops_[static_cast<std::size_t>(idx)];
+    if (prev.edge.to_id == edge.to_id) {
+      continue;
+    }
+    if (std::abs(edge.to_id - prev.edge.to_id) > win ||
+      std::abs(edge.from_id - prev.edge.from_id) > win * 2)
+    {
+      continue;
+    }
+    const Pose2 pf = graph_.nodePose(prev.edge.from_id);
+    const Pose2 pt = graph_.nodePose(prev.edge.to_id);
+    const Pose2 corr_prev = (pf * prev.edge.measurement) * pt.inverse();
+    const Pose2 diff = corr_prev.inverse() * corr_new;
+    if (std::hypot(diff.x, diff.y) <= cfg_.local_loop_pcm_trans_m &&
+      std::abs(wrap_angle(diff.theta)) <= cfg_.local_loop_pcm_rot_rad)
+    {
+      matched_idx = idx;
+      break;
+    }
+  }
+
+  if (matched_idx >= 0) {
+    PoseEdge2D prev_edge =
+      pending_local_loops_[static_cast<std::size_t>(matched_idx)].edge;
+    prev_edge.multi_frame_confirmed = true;
+    out_confirmed_edges.push_back(prev_edge);
+
+    PoseEdge2D cur_edge = edge;
+    cur_edge.multi_frame_confirmed = true;
+    out_confirmed_edges.push_back(cur_edge);
+
+    pending_local_loops_.erase(pending_local_loops_.begin() + matched_idx);
+    return true;
+  }
+
+  pending_local_loops_.push_back(
+    PendingLocalLoop{submap_id, edge});
+  if (pending_local_loops_.size() > 24u) {
+    pending_local_loops_.pop_front();
+  }
+  return false;
+}
+
 int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & results)
 {
   // 1. 回挂后台已构建完成的子图 MapField
@@ -1389,15 +1485,23 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
       static_cast<std::size_t>(e.to_id) < graph_.numNodes() &&
       e.from_id != e.to_id)
     {
-      PoseEdge2D edge_to_add = e;
+      std::vector<PoseEdge2D> edges_to_add;
       if (r.used_global_fallback) {
-        if (!verifyGlobalLoopConsistency(edge_to_add, r.matched_submap_id)) {
+        if (!verifyGlobalLoopConsistency(e, r.matched_submap_id)) {
           continue;
         }
-        edge_to_add.multi_frame_confirmed = true;
+        PoseEdge2D confirmed = e;
+        confirmed.multi_frame_confirmed = true;
+        edges_to_add.push_back(std::move(confirmed));
+      } else {
+        if (!verifyLocalLoopConsistency(e, r.matched_submap_id, edges_to_add)) {
+          continue;
+        }
       }
-      graph_.addEdge(edge_to_add);
-      ++added;
+      for (const auto & ea : edges_to_add) {
+        graph_.addEdge(ea);
+        ++added;
+      }
       if (r.used_global_fallback) {
         ++global_loop_closures_;
       }
@@ -1485,15 +1589,24 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, bool allow_global_fallback)
   if (!res.found) {
     return 0;
   }
-  PoseEdge2D edge_to_add = res.edge;
+  std::vector<PoseEdge2D> edges_to_add;
   if (res.used_global_fallback) {
-    if (!verifyGlobalLoopConsistency(edge_to_add, res.matched_submap_id)) {
+    if (!verifyGlobalLoopConsistency(res.edge, res.matched_submap_id)) {
       return 0;
     }
-    edge_to_add.multi_frame_confirmed = true;
+    PoseEdge2D confirmed = res.edge;
+    confirmed.multi_frame_confirmed = true;
+    edges_to_add.push_back(std::move(confirmed));
+  } else {
+    if (!verifyLocalLoopConsistency(res.edge, res.matched_submap_id, edges_to_add)) {
+      return 0;
+    }
   }
-  graph_.addEdge(edge_to_add);
-  int added = 1;
+  int added = 0;
+  for (const auto & ea : edges_to_add) {
+    graph_.addEdge(ea);
+    ++added;
+  }
   for (const auto & ex : res.extra_edges) {
     if (ex.from_id >= 0 && ex.to_id >= 0 &&
       static_cast<std::size_t>(ex.from_id) < graph_.numNodes() &&
