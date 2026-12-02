@@ -13,14 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""2D 雷达反射强度离线盲测评测工具（零第三方数值库依赖）.
-
-用于在不修改 SLAM 主干匹配器前，对量产 2D 雷达执行三项离线判定：
-1. 台架与驱动强度质量检查（逐束对齐、空数组/常量/饱和/跳档统计）；
-2. 沿墙位移盲测（对比 raw / local_zscore / gradient 与纯几何、打乱强度对照）；
-3. 困难负样本地点检索（对比仅几何 / 仅强度 / 几何+强度），输出雷达能力分级结论：
-   GEOM_ONLY / FRONTEND_ONLY / FRONTEND_AND_LOOP。
-"""
+"""2D 雷达反射强度离线盲测评测工具（台架检查、沿墙位移与困难负样本检索）."""
 
 import argparse
 import json
