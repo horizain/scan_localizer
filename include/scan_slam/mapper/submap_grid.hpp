@@ -88,6 +88,10 @@ public:
   // 直接读取原始 1B/格量化概率缓存（0..254；255 表示未观测），供子图级拼图高速查表
   const std::vector<std::uint8_t> & quantizedProbData() const {return prob_u8_;}
 
+  // 读取冻结后保留的 1B/格量化连续 TSDF（-128 未观测，[-127, 127] 映射 [-tau, +tau]）
+  const std::vector<std::int8_t> & quantizedTsdfData() const {return tsdf_i8_;}
+  double tsdfTruncM() const {return static_cast<double>(tsdf_trunc_);}
+
   // 查询世界系坐标 (wx, wy) 处的双线性插值占据概率与可选解析梯度 ∂P/∂(wx, wy)
   double probabilityAtWorld(
     double wx, double wy, Eigen::Vector2d * grad = nullptr) const;
@@ -153,6 +157,7 @@ private:
   std::vector<std::uint8_t> observed_;
   std::vector<float> tsdf_;            // 活跃期连续 2D TSDF 有符号距离 (m)，冻结后释放
   std::vector<float> tsdf_w_;          // 活跃期 TSDF 融合权重（0 表示未观测），冻结后释放
+  std::vector<std::int8_t> tsdf_i8_;   // 冻结后保留的 1B/格量化 TSDF（供后端 MapField 亚像素精修）
   bool compressed_{false};
   int num_inserts_{0};
 

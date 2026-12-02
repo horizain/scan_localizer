@@ -631,7 +631,20 @@ MatchResult SubmapGrid::matchScan(
           continue;
         }
         const double ad = std::abs(d);
-        const double w = (ad <= tsdf_huber) ? 1.0 : (tsdf_huber / ad);
+        double w = (ad <= tsdf_huber) ? 1.0 : (tsdf_huber / ad);
+        // 帧级动态点预剔除：初对齐后（iter >= 3）仅对落入极高置信自由区（prob <= 0.12）的大偏离外点降权
+        if (iter >= 3 && num_inserts_ >= 8 && ad > 0.10) {
+          const int cix = static_cast<int>(std::floor((wx - origin_x_) * inv_res));
+          const int ciy = static_cast<int>(std::floor((wy - origin_y_) * inv_res));
+          if (static_cast<unsigned>(cix) < static_cast<unsigned>(width_) &&
+            static_cast<unsigned>(ciy) < static_cast<unsigned>(height_))
+          {
+            const std::uint8_t pv = p8[static_cast<std::size_t>(ciy) * width_ + cix];
+            if (pv != 255u && pv <= 31u) {
+              w *= 0.25;
+            }
+          }
+        }
 
         // J = ∂d/∂(x, y, θ) = ∇TSDF · ∂(wx, wy)/∂(x, y, θ)
         Eigen::RowVector3d J;
@@ -1035,6 +1048,16 @@ void SubmapGrid::compressOnFreeze()
     return;
   }
   compressed_ = true;
+  if (!tsdf_.empty() && tsdf_.size() == tsdf_w_.size() && tsdf_trunc_ > 1e-6f) {
+    tsdf_i8_.assign(tsdf_.size(), static_cast<std::int8_t>(-128));
+    const float inv_tau = 127.0f / tsdf_trunc_;
+    for (std::size_t i = 0; i < tsdf_.size(); ++i) {
+      if (tsdf_w_[i] > 0.0f) {
+        const int q = static_cast<int>(std::lround(tsdf_[i] * inv_tau));
+        tsdf_i8_[i] = static_cast<std::int8_t>(std::clamp(q, -127, 127));
+      }
+    }
+  }
   std::vector<float>().swap(log_odds_);
   std::vector<std::uint8_t>().swap(observed_);
   std::vector<float>().swap(tsdf_);
@@ -1053,6 +1076,10 @@ std::shared_ptr<MapField> SubmapGrid::freezeToMapField(
     (target_res > 0.0) ? toOccupancyGridForLoop(target_res) : toOccupancyGrid());
   auto field = std::make_shared<MapField>();
   if (field->build(grid_ptr, sigma_m)) {
+    if (!tsdf_i8_.empty()) {
+      field->applySubpixelTsdf(
+        tsdf_i8_, width_, height_, cfg_.resolution, static_cast<double>(tsdf_trunc_));
+    }
     frozen_field_ = field;
   }
   return frozen_field_;

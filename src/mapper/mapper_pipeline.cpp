@@ -48,6 +48,12 @@ bool MapperPipeline::push_imu_gyro(double stamp_s, double wz)
     return false;
   }
   std::lock_guard<std::mutex> lk(sensor_mtx_);
+  imu_gyro_ring_.push_back({stamp_s, wz});
+  while (imu_gyro_ring_.size() > 512u ||
+    (!imu_gyro_ring_.empty() && (stamp_s - imu_gyro_ring_.front().stamp_s) > 2.0))
+  {
+    imu_gyro_ring_.pop_front();
+  }
   if (!has_last_imu_) {
     has_last_imu_ = true;
     last_imu_stamp_s_ = stamp_s;
@@ -122,6 +128,7 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
     imu_dt = pending_imu_dt_;
     pending_imu_dyaw_ = 0.0;
     pending_imu_dt_ = 0.0;
+    imu_gyro_ring_.clear();
     if (!rel_times_s.empty() && rel_times_s.size() == scan.points.size()) {
       have_twist = odom_sync_.estimate_twist(stamp_s, vx, vy, wz);
       if (has_last_imu_ && std::abs(stamp_s - last_imu_stamp_s_) <= cfg_.max_imu_dt_s) {
@@ -154,9 +161,19 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
     has_last_scan_odom_ = true;
   }
 
+  std::vector<ImuGyroSample> imu_window;
+  if (!rel_times_s.empty() && rel_times_s.size() == scan.points.size()) {
+    std::lock_guard<std::mutex> lk(sensor_mtx_);
+    if (imu_gyro_ring_.size() >= 2u) {
+      imu_window.assign(imu_gyro_ring_.begin(), imu_gyro_ring_.end());
+    }
+  }
   const Scan active_scan =
     (!rel_times_s.empty() && rel_times_s.size() == scan.points.size()) ?
-    deskew_scan(scan, rel_times_s, vx, vy, wz) :
+    (!imu_window.empty() ?
+      deskew_scan_with_imu(
+        scan, rel_times_s, stamp_s, vx, vy, wz, core_.gyroBias(), imu_window) :
+      deskew_scan(scan, rel_times_s, vx, vy, wz)) :
     scan;
 
   const ThreadCpuTimer match_cpu;

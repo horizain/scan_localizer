@@ -161,6 +161,7 @@ void computePcmLoopWeights(
   std::vector<Pose2> step_meas(num_nodes);
   for (const auto & e : edges) {
     if (!e.is_loop_closure && e.to_id == e.from_id + 1 &&
+      e.information(0, 0) > 0.0 &&
       e.from_id >= 0 && static_cast<std::size_t>(e.to_id) < num_nodes)
     {
       has_step[static_cast<std::size_t>(e.to_id)] = true;

@@ -159,6 +159,8 @@ void MapperCore::reset()
   imu_dyaw_ = 0.0;
   imu_dt_accum_ = 0.0;
   has_imu_delta_ = false;
+  kf_imu_dyaw_ = 0.0;
+  kf_imu_dt_ = 0.0;
   has_imu_tilt_ = false;
   imu_roll_ = 0.0;
   imu_pitch_ = 0.0;
@@ -211,6 +213,39 @@ Scan MapperCore::preprocessScan(const Scan & raw_scan) const
     raw_scan;
   if (cfg_.enable_tilt_projection && has_imu_tilt_) {
     filtered = project_scan_horizontal(filtered, imu_roll_, imu_pitch_);
+  }
+
+  // 自适应 2D 空间网格均匀降采样：针对 40Hz 高密雷达（如 1080 束）消除近密远疏权重偏斜并提速
+  if (cfg_.scan_voxel_size_m > 1e-3 &&
+    static_cast<int>(filtered.points.size()) > std::max(64, cfg_.scan_voxel_min_points))
+  {
+    const double inv_v = 1.0 / cfg_.scan_voxel_size_m;
+    const bool has_org = (filtered.origins.size() == filtered.points.size());
+    std::unordered_map<std::int64_t, std::size_t> seen_voxels;
+    seen_voxels.reserve(filtered.points.size() / 2u);
+    Scan vox;
+    vox.points.reserve(filtered.points.size() / 2u);
+    if (has_org) {
+      vox.origins.reserve(filtered.points.size() / 2u);
+    }
+    for (std::size_t i = 0; i < filtered.points.size(); ++i) {
+      const Vec2 & pt = filtered.points[i];
+      if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {
+        continue;
+      }
+      const int vx_i = static_cast<int>(std::floor(pt.x() * inv_v));
+      const int vy_i = static_cast<int>(std::floor(pt.y() * inv_v));
+      const std::int64_t key = spatialBucketKey(vx_i, vy_i);
+      if (seen_voxels.emplace(key, i).second) {
+        vox.points.push_back(pt);
+        if (has_org) {
+          vox.origins.push_back(filtered.origins[i]);
+        }
+      }
+    }
+    if (vox.points.size() >= 32u) {
+      filtered = std::move(vox);
+    }
   }
 
   if (cfg_.scan_subsample <= 1 || filtered.points.size() <= 32) {
@@ -373,7 +408,10 @@ MapperUpdate MapperCore::processScanWithDelta(
   const bool imu_bias_ready = (!has_odom) || (P4_(3, 3) <= 0.02);
   Pose2 pred_delta = has_odom ? odom_delta : Pose2{};
   if (use_imu_step && imu_bias_ready) {
-    pred_delta.theta = wrap_angle(step_imu_dyaw - gyro_bias_ * step_imu_dt);
+    const double debiased_dyaw = wrap_angle(step_imu_dyaw - gyro_bias_ * step_imu_dt);
+    pred_delta.theta = debiased_dyaw;
+    kf_imu_dyaw_ = wrap_angle(kf_imu_dyaw_ + debiased_dyaw);
+    kf_imu_dt_ += step_imu_dt;
   }
   const Pose2 prev_pose = current_pose_;
   const Pose2 prior_world = prev_pose * pred_delta;
@@ -596,6 +634,20 @@ MapperUpdate MapperCore::processScanWithDelta(
   base_info(2, 2) = cfg_.odom_info_theta;
   odom_edge.information = base_info + covarianceToInfo(match_cov, 0.25);
   graph_.addEdge(odom_edge);
+  if (cfg_.use_imu && kf_imu_dt_ > 1e-4 && kf_imu_dt_ <= 10.0 && P4_(3, 3) <= 0.02) {
+    PoseEdge2D imu_edge;
+    imu_edge.from_id = prev_kf_id;
+    imu_edge.to_id = kf_id;
+    imu_edge.measurement = Pose2(0.0, 0.0, wrap_angle(kf_imu_dyaw_));
+    imu_edge.is_loop_closure = false;
+    imu_edge.information = Eigen::Matrix3d::Zero();
+    const double imu_var = std::max(
+      1e-4, cfg_.imu_rot_var_per_rad * std::abs(kf_imu_dyaw_) + 5.0e-4 * kf_imu_dt_);
+    imu_edge.information(2, 2) = std::clamp(1.0 / imu_var, 20.0, 120.0);
+    graph_.addEdge(imu_edge);
+  }
+  kf_imu_dyaw_ = 0.0;
+  kf_imu_dt_ = 0.0;
 
   // 4. 更新全部活跃子图（双活跃交叠机制）
   const ScanDescriptor kf_desc = computeScanDescriptor(scan);

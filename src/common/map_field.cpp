@@ -741,6 +741,79 @@ LocalMapPrior MapField::queryPrior(double wx, double wy) const
   return out;
 }
 
+void MapField::applySubpixelTsdf(
+  const std::vector<std::int8_t> & tsdf_i8,
+  int tsdf_w, int tsdf_h, double tsdf_res, double tsdf_trunc_m)
+{
+  if (!valid_ || !grid_ || tsdf_i8.empty() ||
+    tsdf_w <= 0 || tsdf_h <= 0 ||
+    tsdf_i8.size() != static_cast<std::size_t>(tsdf_w) * static_cast<std::size_t>(tsdf_h) ||
+    !std::isfinite(tsdf_res) || tsdf_res <= 0.0 ||
+    !std::isfinite(tsdf_trunc_m) || tsdf_trunc_m <= 0.0)
+  {
+    return;
+  }
+  const int W = grid_->width;
+  const int H = grid_->height;
+  // 仅对墙面占据格做 ±0.5 格亚像素零等值面修正，严格保留自由区精确欧氏 EDT 与未知区负 SDF
+  const double half_cell = 0.5 * grid_->resolution;
+  const double scale = tsdf_trunc_m / 127.0;
+
+  if (tsdf_w == W && tsdf_h == H && std::abs(tsdf_res - grid_->resolution) < 1e-6) {
+    for (std::size_t i = 0; i < sdf_cells_.size(); ++i) {
+      if (grid_->cells[i] <= occupied_thresh_ || std::abs(sdf_cells_[i]) > 1e-4f) {
+        continue;
+      }
+      const std::int8_t q = tsdf_i8[i];
+      if (q == -128) {
+        continue;
+      }
+      const double d = static_cast<double>(q) * scale;
+      if (std::abs(d) <= half_cell) {
+        sdf_cells_[i] = static_cast<float>(std::min(0.0, d));
+      }
+    }
+    return;
+  }
+
+  // 支持 2.5cm -> 5cm 降采样闭环场：仅在占据表面格内用高分辨率 TSDF 均值做 ±0.5 格亚像素精修
+  const int factor = std::max(1, static_cast<int>(std::lround(grid_->resolution / tsdf_res)));
+  if (factor <= 1) {
+    return;
+  }
+  for (int y = 0; y < H; ++y) {
+    const int y0 = y * factor;
+    const int y1 = std::min(tsdf_h, y0 + factor);
+    for (int x = 0; x < W; ++x) {
+      const std::size_t dst_idx =
+        static_cast<std::size_t>(y) * static_cast<std::size_t>(W) + static_cast<std::size_t>(x);
+      if (grid_->cells[dst_idx] <= occupied_thresh_ || std::abs(sdf_cells_[dst_idx]) > 1e-4f) {
+        continue;
+      }
+      const int x0 = x * factor;
+      const int x1 = std::min(tsdf_w, x0 + factor);
+      double sum = 0.0;
+      int cnt = 0;
+      for (int sy = y0; sy < y1; ++sy) {
+        const std::size_t row = static_cast<std::size_t>(sy) * static_cast<std::size_t>(tsdf_w);
+        for (int sx = x0; sx < x1; ++sx) {
+          const std::int8_t q = tsdf_i8[row + static_cast<std::size_t>(sx)];
+          if (q != -128) {
+            sum += static_cast<double>(q) * scale;
+            ++cnt;
+          }
+        }
+      }
+      if (cnt > 0) {
+        const double d = sum / static_cast<double>(cnt);
+        if (std::abs(d) <= half_cell) {
+          sdf_cells_[dst_idx] = static_cast<float>(std::min(0.0, d));
+        }
+      }
+    }
+  }
+}
+
 double MapField::sdf(double gx, double gy, Eigen::Vector2d * grad) const
 {
   if (!valid_ || !std::isfinite(gx) || !std::isfinite(gy)) {

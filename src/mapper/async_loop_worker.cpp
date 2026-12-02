@@ -221,6 +221,14 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
           pb.grid->toOccupancyGrid());
     auto field = std::make_shared<MapField>();
     if (field->build(occ, pb.sigma_m)) {
+      if (!pb.grid->quantizedTsdfData().empty()) {
+        field->applySubpixelTsdf(
+          pb.grid->quantizedTsdfData(),
+          pb.grid->width(),
+          pb.grid->height(),
+          pb.grid->resolution(),
+          pb.grid->tsdfTruncM());
+      }
       for (auto & cand : resolved_candidates) {
         if (cand.submap_id == pb.submap_id && (!cand.field || !cand.field->valid())) {
           cand.field = field;
