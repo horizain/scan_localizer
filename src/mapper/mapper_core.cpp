@@ -734,8 +734,16 @@ MapperUpdate MapperCore::processScanWithDelta(
   out.pose = current_pose_;
   out.gyro_bias = gyro_bias_;
 
-  // 2. 独立写图门控与关键帧门控：匹配失败或已知区域重叠不足时仅输出预测位姿，禁止写图污染
-  const bool allow_map_write = match_ok && (known_overlap >= cfg_.min_write_overlap_ratio);
+  // 2. 独立写图门控与关键帧门控：匹配失败、已知重叠不足或无IMU急转畸变风险帧仅输出位姿，禁止写图污染
+  const bool rapid_turn_guard_trip =
+    !use_imu_step &&
+    (cfg_.rapid_rot_write_guard_rad > 0.0) &&
+    (dth > cfg_.rapid_rot_write_guard_rad) &&
+    (used_recovery || mr.inlier_ratio < cfg_.rapid_rot_min_inlier);
+  const bool allow_map_write =
+    match_ok &&
+    (known_overlap >= cfg_.min_write_overlap_ratio) &&
+    !rapid_turn_guard_trip;
   out.map_write_allowed = allow_map_write;
   if (!allow_map_write || !shouldInsertKeyframe(current_pose_)) {
     out.total_loop_closures = static_cast<int>(graph_.numLoopEdges());
@@ -757,7 +765,39 @@ MapperUpdate MapperCore::processScanWithDelta(
   base_info(0, 0) = cfg_.odom_info_xy;
   base_info(1, 1) = cfg_.odom_info_xy;
   base_info(2, 2) = cfg_.odom_info_theta;
-  odom_edge.information = base_info + covarianceToInfo(match_cov, 0.25);
+  if (cfg_.anisotropic_odom_info) {
+    // 将世界系匹配协方差旋回上一关键帧局部系；仅当明确检测到几何退化主轴 (v_max/v_min > 8 且 v_max >= 0.25)
+    // 时，将沿退化方向的平移底座平滑衰减至 odom_info_floor_xy，非退化区域保持原有高刚度
+    const double pc = std::cos(prev_kf_pose.theta);
+    const double ps = std::sin(prev_kf_pose.theta);
+    Eigen::Matrix3d R_w2p = Eigen::Matrix3d::Identity();
+    R_w2p(0, 0) = pc;
+    R_w2p(0, 1) = ps;
+    R_w2p(1, 0) = -ps;
+    R_w2p(1, 1) = pc;
+    const Cov3 cov_local = 0.5 * (
+      R_w2p * match_cov * R_w2p.transpose() +
+      (R_w2p * match_cov * R_w2p.transpose()).transpose());
+    const Eigen::Matrix2d C2 = cov_local.topLeftCorner<2, 2>();
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig2(C2);
+    if (eig2.info() == Eigen::Success) {
+      const double v_min = std::max(1e-6, eig2.eigenvalues()(0));
+      const double v_max = eig2.eigenvalues()(1);
+      if (v_max / v_min > 12.0 && v_max >= 0.35) {
+        const double floor_xy = std::max(1.0, cfg_.odom_info_floor_xy);
+        const double ceil_xy = std::max(floor_xy, cfg_.odom_info_xy);
+        const double ratio = v_max / v_min;
+        const double alpha = std::clamp((ratio - 12.0) / 16.0, 0.0, 1.0);
+        const double w_tang = ceil_xy - alpha * (ceil_xy - floor_xy);
+        Eigen::Vector2d w_xy(ceil_xy, w_tang);
+        base_info.topLeftCorner<2, 2>() =
+          eig2.eigenvectors() * w_xy.asDiagonal() * eig2.eigenvectors().transpose();
+      }
+    }
+    odom_edge.information = base_info + covarianceToInfo(cov_local, 0.25);
+  } else {
+    odom_edge.information = base_info + covarianceToInfo(match_cov, 0.25);
+  }
   graph_.addEdge(odom_edge);
   if (cfg_.use_imu && kf_imu_dt_ > 1e-4 && kf_imu_dt_ <= 10.0 && P4_(3, 3) <= 0.02) {
     PoseEdge2D imu_edge;
