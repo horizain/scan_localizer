@@ -202,6 +202,7 @@ private:
   std::string blackbox_output_dir_{"/tmp/scan_localizer_blackbox"};
   std::string pose_persist_path_{};
   std::string semantic_zones_path_{};
+  std::string control_socket_path_{};
   bool semantic_zones_strict_hash_{false};
   double pose_persist_interval_s_{15.0};
   double transform_tolerance_{0.1};
