@@ -183,7 +183,7 @@ struct IntensityDiagnostics
 {
   std::uint64_t frontend_eval_frames{0};        // 退化走廊触发纹理切向评估帧数
   std::uint64_t frontend_accepted_frames{0};    // 三道硬锁通过并更新切向帧数
-  std::uint64_t frontend_multipeak_abstains{0}; // 多峰或双侧墙矛盾弃权次数
+  std::uint64_t frontend_multipeak_abstains{0};  // 多峰或双侧墙矛盾弃权次数
   double frontend_total_ms{0.0};                // 前端纹理切向匹配累计耗时 (ms)
   std::uint64_t loop_hints_evaluated{0};        // 退化门控前纹理回环初值候选总数
   std::uint64_t loop_hints_blocked_by_obs{0};   // 有纹理初值但被几何退化门控拦截数
