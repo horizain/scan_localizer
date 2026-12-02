@@ -818,3 +818,57 @@ TEST(MapperCoreTest, LifelongSubmapPruningBoundsFinishedSubmapsAndOnlineCalibTra
   EXPECT_GT(cst.linear_samples, 0u);
   EXPECT_LT(cst.odom_linear_scale, 0.98);
 }
+
+TEST(MapperCoreTest, BevFeatureIndexHbstAndRansacRecovers180DegPoseDirectly)
+{
+  // 验证 MapClosures 风格纯 C++20 BEV 局部二值特征树（HBST）+ 2 点几何 RANSAC：
+  // 即使两个子图之间存在 ~150° 大航向旋转与 4m 平移，仍能 O(log N) 准确召回并直接解出 SE(2) 初值
+  const auto wh = sim::make_warehouse(0.05);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.0;
+  std::mt19937 rng(31415);
+
+  SubmapConfig sc;
+  sc.resolution = 0.05;
+  SubmapGrid sm_ref(0, Pose2(6.0, 5.0, 0.0), sc);
+  SubmapGrid sm_decoy(1, Pose2(18.0, 18.0, 0.0), sc);
+  SubmapGrid sm_query(10, Pose2(2.0, 1.0, 2.6), sc);
+
+  // 将同一仓库区域分别以原坐标与旋转+平移后的坐标系写入 sm_ref 与 sm_query
+  const Pose2 T_ref_from_query(6.0, 5.0, -2.6);
+  const Pose2 T_query_from_ref = T_ref_from_query.inverse();
+  for (int k = 0; k < 10; ++k) {
+    const Pose2 p_ref(5.5 + 0.4 * k, 4.8 + 0.15 * (k % 3), 0.1 * k);
+    const Scan scan = sim::make_scan(wh, p_ref, scfg, rng);
+    sm_ref.insertScan(p_ref, scan);
+    sm_query.insertScan(T_query_from_ref * p_ref, scan);
+
+    const Pose2 p_decoy(16.0 + 0.3 * k, 16.0, 0.0);
+    sm_decoy.insertScan(p_decoy, sim::make_scan(wh, p_decoy, scfg, rng));
+  }
+  sm_ref.compressOnFreeze();
+  sm_decoy.compressOnFreeze();
+
+  BevFeatureIndex index;
+  index.addSubmap(0, sm_ref);
+  index.addSubmap(1, sm_decoy);
+  EXPECT_EQ(index.numIndexedSubmaps(), 2u);
+  EXPECT_GT(index.numIndexedFeatures(), 8u);
+
+  const auto q_kps = index.extract(sm_query, 10);
+  const auto hits = index.query(q_kps, /*max_candidate_submap_id=*/5, /*max_results=*/2);
+  ASSERT_FALSE(hits.empty());
+  EXPECT_EQ(hits.front().submap_id, 0);
+  EXPECT_GE(hits.front().inliers, 4);
+
+  // 验证 RANSAC 直接恢复的 SE(2) 相对位姿精度（无需 360° B&B 搜索）
+  const Pose2 err = T_ref_from_query.inverse() * hits.front().T_cand_from_query;
+  EXPECT_LT(std::hypot(err.x, err.y), 0.35);
+  EXPECT_LT(std::abs(wrap_angle(err.theta)), 0.12);
+
+  // 验证 Lifelong 淘汰移除子图后索引同步清空
+  index.removeSubmap(0);
+  EXPECT_EQ(index.numIndexedSubmaps(), 1u);
+}
