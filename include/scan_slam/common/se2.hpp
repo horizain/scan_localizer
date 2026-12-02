@@ -18,6 +18,7 @@
 // ============================================================================
 #include <numbers>
 
+#include <algorithm>
 #include <cmath>
 #include <iterator>
 #include <vector>
