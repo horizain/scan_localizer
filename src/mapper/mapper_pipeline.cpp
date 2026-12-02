@@ -36,6 +36,13 @@ MapperPipeline::MapperPipeline(MapperPipelineConfig cfg)
       bb_cfg.role = "mapper";
     }
     blackbox_ = std::make_shared<BlackboxRecorder>(bb_cfg);
+    std::ostringstream coss;
+    coss << "{\"resolution\":" << cfg_.core.submap.resolution
+         << ",\"submap_num_scans\":" << cfg_.core.submap_num_scans
+         << ",\"use_imu\":" << (cfg_.core.use_imu ? "true" : "false")
+         << ",\"enable_loop\":" << (cfg_.core.enable_loop_closure ? "true" : "false")
+         << ",\"rapid_rot_guard\":" << cfg_.core.rapid_rot_write_guard_rad << "}";
+    blackbox_->set_config_json(coss.str());
   }
   if (!cfg_.control_socket_path.empty()) {
     std::string ipc_err;
@@ -67,7 +74,7 @@ void MapperPipeline::push_odom(
     imu_dy = pending_imu_dyaw_;
   }
   if (blackbox_) {
-    blackbox_->record_odom(stamp_s, odom_pose, imu_dy, has_imu);
+    blackbox_->record_odom(stamp_s, odom_pose, imu_dy, has_imu, vx, vy, wz);
   }
 }
 
@@ -79,6 +86,9 @@ bool MapperPipeline::push_imu_gyro(double stamp_s, double wz)
       0.0, FaultSource::kMapper, FaultSeverity::kError,
       FaultCode::kImuNonFinite, 0.0, 0.0, "non-finite IMU stamp or wz"));
     return false;
+  }
+  if (blackbox_) {
+    blackbox_->record_imu(stamp_s, wz);
   }
   double rejected_dt = 0.0;
   bool dt_rejected = false;
@@ -643,9 +653,11 @@ void MapperPipeline::stop_control_ipc()
   control_ipc_.stop();
 }
 
-bool MapperPipeline::start_recording(const std::string & out_path, std::string & err)
+bool MapperPipeline::start_recording(
+  const std::string & out_path, std::string & err,
+  std::size_t max_file_bytes, std::size_t max_rotated_files)
 {
-  if (!recorder_.start(out_path, err)) {
+  if (!recorder_.start(out_path, err, max_file_bytes, max_rotated_files)) {
     return false;
   }
   recorder_.record_meta("role", "mapper");
@@ -743,8 +755,14 @@ std::string MapperPipeline::handle_control_json(const std::string & req_json)
     if (!json_get_string(req_json, "out", out_path)) {
       return "{\"ok\":false,\"error\":\"missing out\"}";
     }
+    double max_mb = 0.0;
+    int max_files = 5;
+    json_get_double(req_json, "max_mb", max_mb);
+    json_get_int(req_json, "max_files", max_files);
+    const std::size_t max_bytes = (max_mb > 0.0) ?
+      static_cast<std::size_t>(max_mb * 1024.0 * 1024.0) : 0u;
     std::string err;
-    if (!start_recording(out_path, err)) {
+    if (!start_recording(out_path, err, max_bytes, static_cast<std::size_t>(std::max(1, max_files)))) {
       return "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}";
     }
     return "{\"ok\":true}";
@@ -775,7 +793,7 @@ void MapperPipeline::trigger_blackbox(BlackboxTrigger reason, const std::string 
   if (!detail.empty()) {
     emit_fault(make_fault(
       stamp_s, FaultSource::kMapper, FaultSeverity::kInfo,
-      FaultCode::kMapMatchFailed, 0.0, 0.0, detail), false);
+      FaultCode::kManualBlackboxTrigger, 0.0, 0.0, detail), false);
   }
   if (blackbox_) {
     blackbox_->trigger(stamp_s, reason);

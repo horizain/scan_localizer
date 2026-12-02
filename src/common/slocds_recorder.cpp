@@ -14,6 +14,11 @@
 
 #include "scan_slam/common/slocds_recorder.hpp"
 
+#ifdef __unix__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -52,6 +57,19 @@ double finite_or_zero(double v)
   return std::isfinite(v) ? v : 0.0;
 }
 
+void fsync_path_best_effort(const std::string & path)
+{
+#ifdef __unix__
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd >= 0) {
+    (void)::fsync(fd);
+    ::close(fd);
+  }
+#else
+  (void)path;
+#endif
+}
+
 }  // namespace
 
 SlocdsRecorder::SlocdsRecorder(std::size_t max_queued_lines)
@@ -64,7 +82,11 @@ SlocdsRecorder::~SlocdsRecorder()
   stop();
 }
 
-bool SlocdsRecorder::start(const std::string & path, std::string & err)
+bool SlocdsRecorder::start(
+  const std::string & path,
+  std::string & err,
+  std::size_t max_file_bytes,
+  std::size_t max_rotated_files)
 {
   if (path.empty()) {
     err = "SlocdsRecorder::start: empty output path";
@@ -77,13 +99,15 @@ bool SlocdsRecorder::start(const std::string & path, std::string & err)
   if (p.has_parent_path()) {
     std::filesystem::create_directories(p.parent_path(), ec);
   }
+  const std::string header = std::string("# SLOCDS_V2 version=") + version_string() + "\n";
   {
     std::ofstream probe(path, std::ios::out | std::ios::trunc);
     if (!probe.is_open()) {
       err = "SlocdsRecorder::start: cannot open output file: " + path;
       return false;
     }
-    probe << "# SLOCDS_V2 version=" << version_string() << "\n";
+    probe.write(header.data(), static_cast<std::streamsize>(header.size()));
+    probe.flush();
     if (!probe.good()) {
       err = "SlocdsRecorder::start: failed writing header to: " + path;
       return false;
@@ -93,6 +117,7 @@ bool SlocdsRecorder::start(const std::string & path, std::string & err)
   {
     std::lock_guard<std::mutex> lk(mtx_);
     queue_.clear();
+    cached_metas_.clear();
     output_path_ = path;
   }
   recorded_scans_.store(0u, std::memory_order_relaxed);
@@ -101,9 +126,13 @@ bool SlocdsRecorder::start(const std::string & path, std::string & err)
   recorded_faults_.store(0u, std::memory_order_relaxed);
   dropped_records_.store(0u, std::memory_order_relaxed);
   write_errors_.store(0u, std::memory_order_relaxed);
+  bytes_written_.store(header.size(), std::memory_order_relaxed);
+  rotations_.store(0u, std::memory_order_relaxed);
   stop_requested_.store(false, std::memory_order_release);
   recording_.store(true, std::memory_order_release);
-  writer_thread_ = std::thread(&SlocdsRecorder::writer_loop, this, path);
+  writer_thread_ = std::thread(
+    &SlocdsRecorder::writer_loop, this, path, max_file_bytes,
+    std::max<std::size_t>(1u, max_rotated_files));
   return true;
 }
 
@@ -141,7 +170,18 @@ void SlocdsRecorder::record_meta(const std::string & key, const std::string & va
   if (!recording_.load(std::memory_order_acquire) || key.empty()) {
     return;
   }
-  enqueue_line("# META " + sanitize_single_line(key) + "=" + sanitize_single_line(value) + "\n");
+  const std::string sk = sanitize_single_line(key);
+  const std::string sv = sanitize_single_line(value);
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    cached_metas_.emplace_back(sk, sv);
+    if (queue_.size() >= max_queued_lines_) {
+      dropped_records_.fetch_add(1u, std::memory_order_relaxed);
+      return;
+    }
+    queue_.push_back("# META " + sk + "=" + sv + "\n");
+  }
+  cv_.notify_one();
 }
 
 void SlocdsRecorder::record_odom(
@@ -300,7 +340,38 @@ void SlocdsRecorder::record_fault(const FaultEvent & ev)
   enqueue_line(oss.str());
 }
 
-void SlocdsRecorder::writer_loop(std::string path)
+bool SlocdsRecorder::rotate_files(
+  const std::string & path,
+  std::size_t max_rotated_files,
+  std::vector<std::pair<std::string, std::string>> & metas)
+{
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fsync_path_best_effort(path);
+  for (std::size_t k = max_rotated_files; k >= 1u; --k) {
+    const fs::path dst(path + "." + std::to_string(k));
+    if (k == max_rotated_files) {
+      fs::remove(dst, ec);
+    }
+    if (k > 1u) {
+      const fs::path src(path + "." + std::to_string(k - 1u));
+      if (fs::exists(src, ec) && !ec) {
+        fs::rename(src, dst, ec);
+      }
+    } else {
+      fs::rename(fs::path(path), dst, ec);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    metas = cached_metas_;
+  }
+  rotations_.fetch_add(1u, std::memory_order_relaxed);
+  return true;
+}
+
+void SlocdsRecorder::writer_loop(
+  std::string path, std::size_t max_file_bytes, std::size_t max_rotated_files)
 {
   const ScopedThreadName scoped_name("sloc_rec");
   std::ofstream ofs(path, std::ios::out | std::ios::app);
@@ -309,6 +380,8 @@ void SlocdsRecorder::writer_loop(std::string path)
     recording_.store(false, std::memory_order_release);
     return;
   }
+  std::size_t cur_file_bytes = static_cast<std::size_t>(
+    bytes_written_.load(std::memory_order_relaxed));
 
   while (true) {
     std::deque<std::string> batch;
@@ -320,7 +393,34 @@ void SlocdsRecorder::writer_loop(std::string path)
       batch.swap(queue_);
     }
     for (const auto & line : batch) {
+      if (max_file_bytes > 0u && cur_file_bytes + line.size() > max_file_bytes &&
+        cur_file_bytes > 0u)
+      {
+        ofs.flush();
+        ofs.close();
+        std::vector<std::pair<std::string, std::string>> metas;
+        rotate_files(path, max_rotated_files, metas);
+        ofs.open(path, std::ios::out | std::ios::trunc);
+        if (!ofs.is_open()) {
+          write_errors_.fetch_add(1u, std::memory_order_relaxed);
+          recording_.store(false, std::memory_order_release);
+          return;
+        }
+        cur_file_bytes = 0u;
+        const std::string hdr = std::string("# SLOCDS_V2 version=") + version_string() + "\n";
+        ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        cur_file_bytes += hdr.size();
+        bytes_written_.fetch_add(hdr.size(), std::memory_order_relaxed);
+        for (const auto & kv : metas) {
+          const std::string ml = "# META " + kv.first + "=" + kv.second + "\n";
+          ofs.write(ml.data(), static_cast<std::streamsize>(ml.size()));
+          cur_file_bytes += ml.size();
+          bytes_written_.fetch_add(ml.size(), std::memory_order_relaxed);
+        }
+      }
       ofs.write(line.data(), static_cast<std::streamsize>(line.size()));
+      cur_file_bytes += line.size();
+      bytes_written_.fetch_add(line.size(), std::memory_order_relaxed);
     }
     if (!batch.empty()) {
       ofs.flush();
@@ -337,6 +437,8 @@ void SlocdsRecorder::writer_loop(std::string path)
     }
   }
   ofs.flush();
+  ofs.close();
+  fsync_path_best_effort(path);
 }
 
 }  // namespace sloc

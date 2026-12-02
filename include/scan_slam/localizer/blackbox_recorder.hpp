@@ -14,15 +14,16 @@
 
 #pragma once
 // ============================================================================
-// BlackboxRecorder —— 低内存环形缓冲黑匣子（ROS 无关，统一服务定位与建图排障）
+// BlackboxRecorder —— 工业量产级低内存环形缓冲黑匣子（ROS 无关，服务定位与建图）
 //
-// 职责：
-// - 启动时一次性预分配固定环形缓冲（激光 + 里程计 + 错误事件），主线程运行期零堆分配；
-// - 接入定位与建图全链路可识别错误事件（门控拒绝、状态降级/丢失、传感器异常、标定告警、
-//   全局搜索超时/失败、建图匹配失败、急转写图保护、PCM/闭环拦截、位姿图未收敛、IO 失败等）；
-// - 后台低优先级线程异步落盘：
-//   1. 紧凑二进制事故包 (.slocbb v2，向下兼容 v1) + 可读摘要 (.json) + 磁盘配额轮转；
-//   2. 全量错误事件流水日志 (fault_events.jsonl，带容量上限轮转，即使处于事故包冷却期也不丢错)。
+// 核心特性：
+// - 启动时一次性预分配固定环形缓冲（2048 点无损激光+强度、高频里程计+速度、
+//   原始 IMU 陀螺流、结构化错误事件），热路径零堆分配；
+// - 最优自描述二进制格式 SLOCBB03：内置软件版本、角色、地图指纹、激活语义区、
+//   运行参数快照、全量传感器原始流、诊断快照、错误事件及尾部 IEEE CRC32 校验；
+// - 多槽异步写盘队列 + 严重度穿透冷却 + 单调序号防覆盖 + POSIX fsync 掉电安全
+//   原子落盘 + 文件数/总字节双配额磁盘保护；
+// - 全量错误事件异步持久化流水日志 (fault_events.jsonl)，任何可识别错误零遗漏。
 // ============================================================================
 #include <array>
 #include <atomic>
@@ -60,8 +61,18 @@ enum class BlackboxTrigger : std::uint8_t
   kIoOrSystemError = 14,
 };
 
+enum class BlackboxRole : std::uint8_t
+{
+  kUnknown = 0,
+  kLocalizer = 1,
+  kMapper = 2,
+};
+
 const char * blackbox_trigger_name(BlackboxTrigger reason);
+const char * blackbox_role_name(BlackboxRole role);
+BlackboxRole parse_blackbox_role(const std::string & role_str);
 BlackboxTrigger default_trigger_for_fault(FaultCode code);
+FaultSeverity default_trigger_severity(BlackboxTrigger reason);
 
 struct BlackboxConfig
 {
@@ -71,20 +82,25 @@ struct BlackboxConfig
   double post_seconds{30.0};
   double scan_hz{10.0};
   double odom_hz{50.0};
+  double imu_hz{100.0};
   double cooldown_s{60.0};
+  double critical_cooldown_s{5.0};  // 严重度升级/CRITICAL 穿透常规冷却的最短间隔
   int reject_streak_trigger{5};
-  std::size_t max_files{20};        // 目录内最多保留的事故包数量（环形淘汰最老文件）
+  std::size_t max_files{20};        // 目录内最多保留的事故包数量
+  std::size_t max_total_bytes{256u * 1024u * 1024u};  // 事故包总字节上限（0=不限制）
+  std::size_t max_pending_jobs{4};  // 异步写盘队列槽位数，防突发故障丢包
   std::size_t fault_ring_capacity{512};
   bool enable_fault_journal{true};  // 始终异步落盘 fault_events.jsonl，冷却期也不丢错误
   std::size_t max_fault_journal_bytes{4u * 1024u * 1024u};
+  bool fsync_on_write{true};        // 落盘后执行 fsync + 目录 fsync，防断电丢包/零字节
   bool trigger_on_degraded{true};
   bool enabled{true};
 };
 
-// 固定尺寸扫描与诊断快照（单帧 ~4.2 KB，消除运行期 vector 动态分配）
+// 固定尺寸无损扫描与诊断快照（支持至 2048 束 + 可选反射强度，零运行期堆分配）
 struct PackedScanRecord
 {
-  static constexpr std::size_t kMaxPoints = 512;
+  static constexpr std::size_t kMaxPoints = 2048;
   double stamp_s{0.0};
   Pose2 out_pose{};
   LocState state{LocState::UNINIT};
@@ -94,31 +110,49 @@ struct PackedScanRecord
   int reject_streak{0};
   FrameDiagnostics diag{};
   std::uint16_t num_points{0};
-  std::array<float, kMaxPoints * 2> xy{};  // 交错存 [x0, y0, x1, y1, ...]
+  bool has_intensities{false};
+  std::array<float, kMaxPoints * 2> xy{};          // 交错存 [x0, y0, x1, y1, ...]
+  std::array<float, kMaxPoints> intensities{};     // 与 xy 一一对应的反射强度
 };
 
 struct PackedOdomRecord
 {
   double stamp_s{0.0};
   Pose2 odom_pose{};
+  float vx{0.0f};
+  float vy{0.0f};
+  float wz{0.0f};
   double imu_yaw{0.0};
   bool has_imu{false};
 };
 
-// 落盘与离线回放使用的完整事故包
+struct PackedImuRecord
+{
+  double stamp_s{0.0};
+  double wz{0.0};
+};
+
+// 自描述、带 CRC32 校验与全量传感器/错误流的完整事故包 (SLOCBB03)
 struct BlackboxBundle
 {
   double trigger_stamp_s{0.0};
   BlackboxTrigger reason{BlackboxTrigger::kNone};
+  BlackboxRole role{BlackboxRole::kLocalizer};
+  std::uint32_t seq_id{0};
+  std::string sw_version;
+  std::string map_hash;
+  std::string active_zones;
+  std::string config_json;
   std::vector<PackedOdomRecord> odoms;
+  std::vector<PackedImuRecord> imus;
   std::vector<PackedScanRecord> scans;
   std::vector<FaultEvent> faults;
 };
 
-// 将 PackedScanRecord 还原为 LocalizerCore::on_scan 可直接回放的 Scan
+// 将 PackedScanRecord 完整还原为含点云与可选反射强度的 Scan
 Scan unpack_scan(const PackedScanRecord & rec);
 
-// 紧凑二进制事故包 (.slocbb) 读写接口（含魔数、版本 v1/v2 与边界校验）
+// 工业级二进制事故包 (SLOCBB03, 含尾部 IEEE CRC32 完整性校验) 读写接口
 bool save_blackbox_bundle(const std::string & path, const BlackboxBundle & bundle);
 bool load_blackbox_bundle(const std::string & path, BlackboxBundle & out_bundle);
 
@@ -130,10 +164,14 @@ public:
   BlackboxRecorder(const BlackboxRecorder &) = delete;
   BlackboxRecorder & operator=(const BlackboxRecorder &) = delete;
 
-  // 实时线程调用：O(1) 写入高频里程计/IMU，零堆分配
+  // 实时线程调用：O(1) 写入高频里程计（含速度）与 IMU 航向，零堆分配
   void record_odom(
     double stamp_s, const Pose2 & odom_pose,
-    double imu_yaw = 0.0, bool has_imu = false);
+    double imu_yaw = 0.0, bool has_imu = false,
+    double vx = 0.0, double vy = 0.0, double wz = 0.0);
+
+  // 实时线程调用：O(1) 写入原始 IMU 陀螺角速度流，零堆分配
+  void record_imu(double stamp_s, double wz);
 
   // 实时线程调用（定位）：写入激光与诊断快照，自动记录全部可识别错误并监测触发条件
   void record_scan(double stamp_s, const Scan & scan, const CoreOutput & out);
@@ -158,10 +196,11 @@ public:
   // This bypasses anomaly cooldown and never waits for disk I/O.
   void checkpoint_global(double stamp_s, bool continue_capture);
 
-  // 设置当前地图内容指纹、激活语义区与角色（写入 .json 摘要便于现场溯源）
+  // 设置自描述上下文元数据（同时嵌入 .slocbb 二进制头与 .json 摘要）
   void set_map_hash(std::string hash);
   void set_active_zones(std::string zones);
   void set_role(std::string role);
+  void set_config_json(std::string config_json);
 
   // 等待后台落盘队列清空；force_finalize=true 时强制提交当前未满后窗的录制
   void flush_and_wait(bool force_finalize = false);
@@ -178,7 +217,9 @@ public:
 
 private:
   void push_fault_locked(const FaultEvent & ev);
-  void start_capture(double stamp_s, BlackboxTrigger reason);
+  void record_scan_faults_locked(
+    double stamp_s, const CoreOutput & out, bool initialized, bool streak_hit);
+  void start_capture(double stamp_s, BlackboxTrigger reason, FaultSeverity severity);
   void dispatch_snapshot();
   void writer_loop();
   bool write_bundle_to_disk(const BlackboxBundle & job);
@@ -189,33 +230,41 @@ private:
   mutable std::mutex ring_mtx_;
   std::vector<PackedScanRecord> scan_ring_;
   std::vector<PackedOdomRecord> odom_ring_;
+  std::vector<PackedImuRecord> imu_ring_;
   std::vector<FaultEvent> fault_ring_;
   std::size_t scan_head_{0};
   std::size_t scan_count_{0};
   std::size_t odom_head_{0};
   std::size_t odom_count_{0};
+  std::size_t imu_head_{0};
+  std::size_t imu_count_{0};
   std::size_t fault_head_{0};
   std::size_t fault_count_in_ring_{0};
 
   // 触发与后窗状态机（在 ring_mtx_ 保护下访问）
   bool capturing_post_{false};
   BlackboxTrigger active_reason_{BlackboxTrigger::kNone};
+  FaultSeverity active_severity_{FaultSeverity::kInfo};
+  FaultSeverity last_dump_severity_{FaultSeverity::kInfo};
   double trigger_stamp_s_{0.0};
   double last_dump_stamp_s_{-1e18};
   double last_scan_stamp_s_{-1e18};
+  std::uint32_t next_seq_id_{1};
   LocState prev_state_{LocState::UNINIT};
+
+  // 自描述元数据（在 job_mtx_ 保护下访问）
   std::string map_hash_;
   std::string active_zones_;
   std::string role_;
+  std::string config_json_;
 
-  // 后台异步写盘线程
+  // 后台异步写盘线程（多槽队列）
   std::mutex job_mtx_;
   std::condition_variable job_cv_;
   std::condition_variable idle_cv_;
   bool stop_writer_{false};
-  bool job_pending_{false};
   bool writer_busy_{false};
-  BlackboxBundle pending_job_;
+  std::deque<BlackboxBundle> pending_jobs_;
   std::vector<FaultEvent> pending_fault_journal_;
   std::atomic<std::size_t> dump_count_{0};
   std::atomic<std::size_t> fault_count_{0};

@@ -794,27 +794,18 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
         const double tn = std::hypot(dx(0), dx(1));
         if (tn > cfg_.max_update_trans) {
           scale_xy = cfg_.max_update_trans / tn;
-          dx(0) *= scale_xy;
-          dx(1) *= scale_xy;
-          out.diag.ekf_update_clamped = true;
+          dx(0) *= scale_xy; dx(1) *= scale_xy; out.diag.ekf_update_clamped = true;
         }
       }
       if (cfg_.max_update_rot > 0.0 && std::abs(dx(2)) > cfg_.max_update_rot) {
         scale_th = cfg_.max_update_rot / std::abs(dx(2));
-        dx(2) *= scale_th;
-        out.diag.ekf_update_clamped = true;
+        dx(2) *= scale_th; out.diag.ekf_update_clamped = true;
       }
-
-      last_pose_ = Pose2(
-        pred.x + dx(0),
-        pred.y + dx(1),
-        wrap_angle(pred.theta + dx(2)));
+      last_pose_ = Pose2(pred.x + dx(0), pred.y + dx(1), wrap_angle(pred.theta + dx(2)));
       const double max_b = std::max(0.0, cfg_.max_gyro_bias);
       const double raw_next_b = gyro_bias_ + dx(3);
       const double next_b = std::clamp(raw_next_b, -max_b, max_b);
-      if (max_b > 0.0 && std::abs(raw_next_b) > max_b + 1e-9) {
-        out.diag.gyro_bias_saturated = true;
-      }
+      out.diag.gyro_bias_saturated = (max_b > 0.0 && std::abs(raw_next_b) > max_b + 1e-9);
       double scale_b = 1.0;
       if (std::abs(dx(3)) > 1e-12) {
         scale_b = std::clamp((next_b - gyro_bias_) / dx(3), 0.0, 1.0);

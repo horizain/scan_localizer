@@ -163,7 +163,9 @@ public:
   MapperPipelineDiagnostics diagnostics() const;
   bool start_control_ipc(const std::string & socket_path, std::string & err);
   void stop_control_ipc();
-  bool start_recording(const std::string & out_path, std::string & err);
+  bool start_recording(
+    const std::string & out_path, std::string & err,
+    std::size_t max_file_bytes = 0u, std::size_t max_rotated_files = 5u);
   void stop_recording();
   void trigger_blackbox(
     BlackboxTrigger reason = BlackboxTrigger::kExternalRequest,

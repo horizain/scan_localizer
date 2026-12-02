@@ -14,22 +14,27 @@
 
 #pragma once
 // ============================================================================
-// SlocdsRecorder —— 零 ROS 依赖异步流式 .slocds 原始数据与错误事件录制器
+// SlocdsRecorder —— 零 ROS 依赖工业级异步流式 .slocds 录制器
 //
 // 设计原则：
 //   · 默认关闭零开销（未开启时仅一次原子读即返回）；
 //   · 开启后在独立低优先级后台线程异步落盘（SCAN + 可选 INTENSITY + IMU +
 //     ODOM + FAULT 错误事件流 + # META 元数据注释），队列满时丢弃新包绝不阻塞
 //     扫描匹配热路径；
+//   · 支持单文件字节上限自动滚动轮转（防止长时录制撑爆嵌入式存储）与停录 fsync
+//     掉电落盘保护；
 //   · 录制文件与 scan_mapper_dataset_eval / tools/eval_lidar_intensity.py 100% 兼容。
 // ============================================================================
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "scan_slam/common/fault_event.hpp"
 #include "scan_slam/common/se2.hpp"
@@ -46,7 +51,11 @@ public:
   SlocdsRecorder(const SlocdsRecorder &) = delete;
   SlocdsRecorder & operator=(const SlocdsRecorder &) = delete;
 
-  bool start(const std::string & path, std::string & err);
+  bool start(
+    const std::string & path,
+    std::string & err,
+    std::size_t max_file_bytes = 0u,
+    std::size_t max_rotated_files = 5u);
   void stop();
 
   bool is_recording() const {return recording_.load(std::memory_order_acquire);}
@@ -56,6 +65,8 @@ public:
   std::uint64_t recorded_faults() const {return recorded_faults_.load(std::memory_order_relaxed);}
   std::uint64_t dropped_records() const {return dropped_records_.load(std::memory_order_relaxed);}
   std::uint64_t write_errors() const {return write_errors_.load(std::memory_order_relaxed);}
+  std::uint64_t bytes_written() const {return bytes_written_.load(std::memory_order_relaxed);}
+  std::uint64_t rotations() const {return rotations_.load(std::memory_order_relaxed);}
   std::string output_path() const;
 
   void record_meta(const std::string & key, const std::string & value);
@@ -68,7 +79,11 @@ public:
 
 private:
   void enqueue_line(std::string line);
-  void writer_loop(std::string path);
+  void writer_loop(std::string path, std::size_t max_file_bytes, std::size_t max_rotated_files);
+  bool rotate_files(
+    const std::string & path,
+    std::size_t max_rotated_files,
+    std::vector<std::pair<std::string, std::string>> & metas);
 
   std::size_t max_queued_lines_{4096u};
   std::atomic<bool> recording_{false};
@@ -79,10 +94,13 @@ private:
   std::atomic<std::uint64_t> recorded_faults_{0};
   std::atomic<std::uint64_t> dropped_records_{0};
   std::atomic<std::uint64_t> write_errors_{0};
+  std::atomic<std::uint64_t> bytes_written_{0};
+  std::atomic<std::uint64_t> rotations_{0};
 
   mutable std::mutex mtx_;
   std::condition_variable cv_;
   std::deque<std::string> queue_;
+  std::vector<std::pair<std::string, std::string>> cached_metas_;
   std::string output_path_;
   std::thread writer_thread_;
 };

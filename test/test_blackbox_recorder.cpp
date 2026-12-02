@@ -66,13 +66,22 @@ TEST(BlackboxRecorderTest, BinaryRoundTripAndCorruptRejection)
   sloc::BlackboxBundle in;
   in.trigger_stamp_s = 123.456;
   in.reason = sloc::BlackboxTrigger::kWallPhysReject;
+  in.role = sloc::BlackboxRole::kLocalizer;
+  in.seq_id = 7u;
+  in.map_hash = "0123456789abcdef";
+  in.active_zones = "dock_1";
+  in.config_json = "{\"min_score\":0.35}";
 
   sloc::PackedOdomRecord od;
   od.stamp_s = 123.40;
   od.odom_pose = sloc::Pose2(1.5, -2.25, 0.75);
+  od.vx = 0.4f;
+  od.vy = -0.05f;
+  od.wz = 0.2f;
   od.imu_yaw = 0.78;
   od.has_imu = true;
   in.odoms.push_back(od);
+  in.imus.push_back({123.41, 0.21});
 
   sloc::PackedScanRecord sc;
   sc.stamp_s = 123.456;
@@ -90,14 +99,23 @@ TEST(BlackboxRecorderTest, BinaryRoundTripAndCorruptRejection)
   sc.diag.short_ratio = 0.08;
   sc.diag.frontier_ratio = 0.03;
   sc.diag.mahal_dist = 1.42;
+  sc.diag.odom_jump = true;
+  sc.diag.ekf_update_clamped = true;
   sc.num_points = 3;
+  sc.has_intensities = true;
   sc.xy[0] = 1.0f;
   sc.xy[1] = 2.0f;
   sc.xy[2] = -3.5f;
   sc.xy[3] = 4.25f;
   sc.xy[4] = 0.0f;
   sc.xy[5] = -1.25f;
+  sc.intensities[0] = 100.0f;
+  sc.intensities[1] = 250.5f;
+  sc.intensities[2] = 42.0f;
   in.scans.push_back(sc);
+  in.faults.push_back(sloc::make_fault(
+    123.456, sloc::FaultSource::kLocalizer, sloc::FaultSeverity::kError,
+    sloc::FaultCode::kLocGateWallPhys, 0.15, 0.12, "wall contradiction"));
 
   ASSERT_TRUE(sloc::save_blackbox_bundle(bin_path.string(), in));
 
@@ -114,10 +132,37 @@ TEST(BlackboxRecorderTest, BinaryRoundTripAndCorruptRejection)
   EXPECT_DOUBLE_EQ(out.scans[0].diag.wall_visibility, 0.15);
   EXPECT_DOUBLE_EQ(out.scans[0].diag.mahal_dist, 1.42);
 
+  EXPECT_EQ(out.role, sloc::BlackboxRole::kLocalizer);
+  EXPECT_EQ(out.seq_id, 7u);
+  EXPECT_EQ(out.map_hash, "0123456789abcdef");
+  EXPECT_EQ(out.config_json, "{\"min_score\":0.35}");
+  EXPECT_FLOAT_EQ(out.odoms[0].vx, 0.4f);
+  ASSERT_EQ(out.imus.size(), 1u);
+  EXPECT_DOUBLE_EQ(out.imus[0].wz, 0.21);
+  EXPECT_TRUE(out.scans[0].diag.odom_jump);
+  EXPECT_TRUE(out.scans[0].diag.ekf_update_clamped);
+  ASSERT_EQ(out.faults.size(), 1u);
+  EXPECT_EQ(out.faults[0].code, sloc::FaultCode::kLocGateWallPhys);
+
   const sloc::Scan unpacked = sloc::unpack_scan(out.scans[0]);
   ASSERT_EQ(unpacked.points.size(), 3u);
+  ASSERT_EQ(unpacked.intensities.size(), 3u);
   EXPECT_NEAR(unpacked.points[1].x(), -3.5, 1e-5);
   EXPECT_NEAR(unpacked.points[1].y(), 4.25, 1e-5);
+  EXPECT_FLOAT_EQ(unpacked.intensities[1], 250.5f);
+
+  // Single-bit flip anywhere in SLOCBB03 must be caught by CRC32
+  {
+    std::fstream fio(bin_path, std::ios::binary | std::ios::in | std::ios::out);
+    ASSERT_TRUE(fio.is_open());
+    fio.seekg(32);
+    char b = 0;
+    fio.read(&b, 1);
+    b ^= 0x01;
+    fio.seekp(32);
+    fio.write(&b, 1);
+  }
+  EXPECT_FALSE(sloc::load_blackbox_bundle(bin_path.string(), out));
 
   // Corrupt magic must fail cleanly
   const fs::path bad_path = tmp.path / "bad.slocbb";
@@ -141,8 +186,8 @@ TEST(BlackboxRecorderTest, CapturesPrePostWindowAndDownsamplesLargeScans)
   cfg.reject_streak_trigger = 5;
 
   sloc::BlackboxRecorder rec(cfg);
-  // 720-beam scan exercises uniform downsampling to <= kMaxPoints (512)
-  const sloc::Scan big_scan = make_ring_scan(720, 4.0);
+  // 1080-beam scan is stored losslessly (<= kMaxPoints=2048)
+  const sloc::Scan big_scan = make_ring_scan(1080, 4.0);
 
   for (int i = 0; i <= 40; ++i) {
     const double t = 10.0 + 0.1 * i;
@@ -180,7 +225,7 @@ TEST(BlackboxRecorderTest, CapturesPrePostWindowAndDownsamplesLargeScans)
   EXPECT_LE(loaded.scans.size(), 22u);
   EXPECT_GE(loaded.odoms.size(), 19u);
   EXPECT_LE(loaded.scans[0].num_points, sloc::PackedScanRecord::kMaxPoints);
-  EXPECT_GT(loaded.scans[0].num_points, 300u);
+  EXPECT_EQ(loaded.scans[0].num_points, 1080u);
   // Chronological order check
   for (std::size_t k = 1; k < loaded.scans.size(); ++k) {
     EXPECT_GT(loaded.scans[k].stamp_s, loaded.scans[k - 1].stamp_s);
@@ -814,6 +859,47 @@ TEST(BlackboxRecorderTest, MapperPipelineRecordsAllIdentifiableFaultsToBlackboxA
   EXPECT_NE(rtxt.find("ODOM "), std::string::npos);
   EXPECT_NE(rtxt.find("FAULT "), std::string::npos);
   EXPECT_NE(rtxt.find("MAP_LOAD_SESSION_FAILED"), std::string::npos);
+}
+
+
+TEST(BlackboxRecorderTest, SeverityEscalationBypassesNormalCooldown)
+{
+  ScopedTempDir tmp("severity_escalate");
+  sloc::BlackboxConfig cfg;
+  cfg.output_dir = tmp.path.string();
+  cfg.pre_seconds = 0.5;
+  cfg.post_seconds = 0.2;
+  cfg.cooldown_s = 60.0;
+  cfg.critical_cooldown_s = 2.0;
+
+  sloc::BlackboxRecorder rec(cfg);
+  const sloc::Scan scan = make_ring_scan(36, 3.0);
+  sloc::CoreOutput ok_out;
+  ok_out.state = sloc::LocState::TRACKING;
+  ok_out.accepted = true;
+  ok_out.score = 0.90;
+
+  // 1) WARN triggers dump #1 at t=10.0
+  rec.record_scan(10.0, scan, ok_out);
+  rec.record_fault(
+    sloc::make_fault(
+      10.0, sloc::FaultSource::kLocalizer, sloc::FaultSeverity::kWarn,
+      sloc::FaultCode::kOdomStale, 1.2, 1.0, "warn stale"),
+    true);
+  rec.record_scan(10.3, scan, ok_out);
+  rec.flush_and_wait();
+  EXPECT_EQ(rec.dump_count(), 1u);
+
+  // 2) CRITICAL at t=13.0 (within 60s normal cooldown, > 2s critical cooldown) must escalate!
+  rec.record_fault(
+    sloc::make_fault(
+      13.0, sloc::FaultSource::kLocalizer, sloc::FaultSeverity::kCritical,
+      sloc::FaultCode::kLocEnterLost, 10.0, 0.1, "critical lost"),
+    true);
+  EXPECT_TRUE(rec.is_capturing_post());
+  rec.record_scan(13.3, scan, ok_out);
+  rec.flush_and_wait();
+  EXPECT_EQ(rec.dump_count(), 2u);
 }
 
 }  // namespace

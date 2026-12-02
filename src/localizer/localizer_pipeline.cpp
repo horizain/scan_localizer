@@ -76,6 +76,14 @@ LocalizerPipeline::LocalizerPipeline(PipelineConfig cfg)
     BlackboxConfig bb_cfg = cfg_.blackbox;
     if (bb_cfg.role.empty()) {bb_cfg.role = "localizer";}
     blackbox_ = std::make_shared<BlackboxRecorder>(bb_cfg);
+    std::ostringstream coss;
+    coss << "{\"matcher\":\"" << cfg_.matcher_name
+         << "\",\"min_score\":" << cfg_.core.min_score
+         << ",\"min_inlier\":" << cfg_.core.min_inlier_ratio
+         << ",\"use_imu\":" << (cfg_.core.use_imu_yaw ? "true" : "false")
+         << ",\"use_intensity\":" << (cfg_.core.use_intensity_frontend ? "true" : "false")
+         << ",\"odom_timeout_s\":" << cfg_.odom_timeout_s << "}";
+    blackbox_->set_config_json(coss.str());
   }
   if (!cfg_.control_socket_path.empty()) {
     std::string ipc_err;
@@ -475,7 +483,7 @@ void LocalizerPipeline::push_odom(
     bb = blackbox_;
   }
   if (bb) {
-    bb->record_odom(stamp_s, odom_pose, iy, ist);
+    bb->record_odom(stamp_s, odom_pose, iy, ist, vx, vy, wz);
   }
 }
 
@@ -488,6 +496,9 @@ bool LocalizerPipeline::push_imu_gyro(
       0.0, FaultSource::kLocalizer, FaultSeverity::kError,
       FaultCode::kImuNonFinite, 0.0, 0.0, "non-finite IMU stamp or wz"));
     return true;
+  }
+  if (blackbox_) {
+    blackbox_->record_imu(stamp_s, wz);
   }
   double rejected_dt = 0.0;
   bool dt_rejected = false;
@@ -946,6 +957,8 @@ bool LocalizerPipeline::nomotion_update(
   if (scan_ms_out != nullptr) {
     *scan_ms_out = scan_ms;
   }
+  record_core_output_faults(stamp_s, out, last_reported_state_);
+  last_reported_state_ = out.state;
   if (blackbox_) {
     blackbox_->record_scan(stamp_s, last_scan_, out);
   }
@@ -1276,9 +1289,11 @@ void LocalizerPipeline::stop_control_ipc()
   control_ipc_.stop();
 }
 
-bool LocalizerPipeline::start_recording(const std::string & out_path, std::string & err)
+bool LocalizerPipeline::start_recording(
+  const std::string & out_path, std::string & err,
+  std::size_t max_file_bytes, std::size_t max_rotated_files)
 {
-  if (!recorder_.start(out_path, err)) {
+  if (!recorder_.start(out_path, err, max_file_bytes, max_rotated_files)) {
     return false;
   }
   recorder_.record_meta("role", "localizer");
@@ -1383,8 +1398,14 @@ std::string LocalizerPipeline::handle_control_json(const std::string & req_json)
     if (!json_get_string(req_json, "out", out_path)) {
       return "{\"ok\":false,\"error\":\"missing out\"}";
     }
+    double max_mb = 0.0;
+    int max_files = 5;
+    json_get_double(req_json, "max_mb", max_mb);
+    json_get_int(req_json, "max_files", max_files);
+    const std::size_t max_bytes = (max_mb > 0.0) ?
+      static_cast<std::size_t>(max_mb * 1024.0 * 1024.0) : 0u;
     std::string err;
-    if (!start_recording(out_path, err)) {
+    if (!start_recording(out_path, err, max_bytes, static_cast<std::size_t>(std::max(1, max_files)))) {
       return "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}";
     }
     return "{\"ok\":true}";
@@ -1417,7 +1438,7 @@ void LocalizerPipeline::trigger_blackbox(BlackboxTrigger reason, const std::stri
   if (!detail.empty()) {
     emit_fault(make_fault(
       stamp_s, FaultSource::kLocalizer, FaultSeverity::kInfo,
-      FaultCode::kLocEnterGlobal, 0.0, 0.0, detail), false, BlackboxTrigger::kNone, false);
+      FaultCode::kManualBlackboxTrigger, 0.0, 0.0, detail), false, BlackboxTrigger::kNone, true);
   }
   if (bb) {
     bb->trigger(stamp_s, reason);

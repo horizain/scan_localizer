@@ -12,25 +12,28 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Offline diagnostic inspector and visualizer for scan_localizer .slocbb blackbox bundles."""
+"""Offline inspector, CRC32 verifier, visualizer, and .slocds exporter for SLOCBB03 bundles."""
 
 import argparse
+from bisect import bisect_left
 from collections import Counter
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import os
 import struct
 import sys
 from typing import List, Optional, Tuple
+import zlib
 
-MAGIC = b'SLOCBB01'
-FORMAT_VERSION = 1
-SUPPORTED_VERSIONS = (1, 2)
+MAGIC = b'SLOCBB03'
+FORMAT_VERSION = 3
 MAX_BUNDLE_ODOMS = 200000
+MAX_BUNDLE_IMUS = 400000
 MAX_BUNDLE_SCANS = 50000
 MAX_BUNDLE_FAULTS = 10000
-MAX_SCAN_POINTS = 512
+MAX_SCAN_POINTS = 2048
+MAX_META_STR_LEN = 8192
 
 TRIGGER_NAMES = {
     0: 'NONE',
@@ -49,6 +52,39 @@ TRIGGER_NAMES = {
     13: 'MAP_LOOP_ANOMALY',
     14: 'IO_OR_SYSTEM_ERROR',
 }
+
+ROLE_NAMES = {
+    0: 'unknown',
+    1: 'localizer',
+    2: 'mapper',
+}
+
+STATE_NAMES = {
+    0: 'UNINIT',
+    1: 'TRACKING',
+    2: 'DEGRADED',
+    3: 'LOST',
+    4: 'GLOBAL',
+}
+
+GATE_FLAGS = [
+    (1 << 0, 'kInvalid'),
+    (1 << 1, 'kInlier'),
+    (1 << 2, 'kScore'),
+    (1 << 3, 'kWallPhys'),
+    (1 << 4, 'kCov'),
+    (1 << 5, 'kMahal'),
+]
+
+DIAG_EXTRA_FLAGS = [
+    (1 << 0, 'odom_jump'),
+    (1 << 1, 'odom_jump_fallback'),
+    (1 << 2, 'kidnap_triggered'),
+    (1 << 3, 'ekf_solve_failed'),
+    (1 << 4, 'ekf_update_clamped'),
+    (1 << 5, 'gyro_bias_saturated'),
+    (1 << 6, 'global_timeout_lost'),
+]
 
 FAULT_SOURCE_NAMES = {
     0: 'SYSTEM',
@@ -79,6 +115,7 @@ FAULT_CODE_NAMES = {
     12: 'RECORDER_WRITE_FAILED',
     13: 'BLACKBOX_SNAPSHOT_DROPPED',
     14: 'BLACKBOX_WRITE_FAILED',
+    15: 'MANUAL_BLACKBOX_TRIGGER',
     100: 'LOC_NO_MAP',
     101: 'LOC_MAP_LOAD_FAILED',
     102: 'LOC_SEMANTIC_ZONE_LOAD_FAILED',
@@ -126,39 +163,33 @@ FAULT_CODE_NAMES = {
     220: 'MAP_CONTINUOUS_TIME_FAILED',
 }
 
-STATE_NAMES = {
-    0: 'UNINIT',
-    1: 'TRACKING',
-    2: 'DEGRADED',
-    3: 'LOST',
-    4: 'GLOBAL',
-}
-
-GATE_FLAGS = [
-    (1 << 0, 'kInvalid'),
-    (1 << 1, 'kInlier'),
-    (1 << 2, 'kScore'),
-    (1 << 3, 'kWallPhys'),
-    (1 << 4, 'kCov'),
-    (1 << 5, 'kMahal'),
-]
-
 
 @dataclass
 class OdomRecord:
-    """Single odom/IMU sample stored in a .slocbb bundle."""
+    """Single odom/twist/IMU sample stored in a SLOCBB03 bundle."""
 
     stamp_s: float
     x: float
     y: float
     theta: float
+    vx: float
+    vy: float
+    wz: float
     imu_yaw: float
     has_imu: bool
 
 
 @dataclass
+class ImuRecord:
+    """Single raw IMU gyro sample stored in a SLOCBB03 bundle."""
+
+    stamp_s: float
+    wz: float
+
+
+@dataclass
 class ScanRecord:
-    """Single scan + LocalizerCore diagnostic snapshot stored in a .slocbb bundle."""
+    """Single scan + diagnostic snapshot stored in a SLOCBB03 bundle."""
 
     stamp_s: float
     x: float
@@ -177,12 +208,14 @@ class ScanRecord:
     short_ratio: float
     frontier_ratio: float
     mahal_dist: float
+    diag_extra_flags: int
     points: List[Tuple[float, float]]
+    intensities: List[float] = field(default_factory=list)
 
 
 @dataclass
 class FaultRecord:
-    """Single structured fault event stored in a v2 .slocbb bundle."""
+    """Single structured fault event stored in a SLOCBB03 bundle."""
 
     stamp_s: float
     source: int
@@ -194,34 +227,46 @@ class FaultRecord:
 
     @property
     def source_name(self) -> str:
+        """Return human-readable fault source name."""
         return FAULT_SOURCE_NAMES.get(self.source, f'SRC({self.source})')
 
     @property
     def severity_name(self) -> str:
+        """Return human-readable fault severity name."""
         return FAULT_SEVERITY_NAMES.get(self.severity, f'SEV({self.severity})')
 
     @property
     def code_name(self) -> str:
+        """Return human-readable fault code name."""
         return FAULT_CODE_NAMES.get(self.code, f'CODE({self.code})')
 
 
 @dataclass
 class BlackboxBundle:
-    """Parsed .slocbb accident/fault blackbox bundle."""
+    """Parsed SLOCBB03 self-describing blackbox accident bundle."""
 
     trigger_stamp_s: float
     reason: int
-    odoms: List[OdomRecord]
-    scans: List[ScanRecord]
-    faults: Optional[List[FaultRecord]] = None
-
-    def __post_init__(self) -> None:
-        if self.faults is None:
-            self.faults = []
+    role: int = 1
+    seq_id: int = 0
+    sw_version: str = ''
+    map_hash: str = ''
+    active_zones: str = ''
+    config_json: str = ''
+    odoms: List[OdomRecord] = field(default_factory=list)
+    imus: List[ImuRecord] = field(default_factory=list)
+    scans: List[ScanRecord] = field(default_factory=list)
+    faults: List[FaultRecord] = field(default_factory=list)
 
     @property
     def reason_name(self) -> str:
+        """Return human-readable trigger reason."""
         return TRIGGER_NAMES.get(self.reason, f'UNKNOWN({self.reason})')
+
+    @property
+    def role_name(self) -> str:
+        """Return human-readable recorder role."""
+        return ROLE_NAMES.get(self.role, f'UNKNOWN({self.role})')
 
 
 def decode_gate_flags(flags: int) -> str:
@@ -232,109 +277,141 @@ def decode_gate_flags(flags: int) -> str:
     return '|'.join(names) if names else f'0x{flags:x}'
 
 
+def _read_str16(data: bytes, offset: int, limit: int, max_len: int) -> Tuple[str, int]:
+    if offset + 2 > limit:
+        raise ValueError('Truncated SLOCBB03 string length')
+    (slen,) = struct.unpack_from('<H', data, offset)
+    offset += 2
+    if slen > max_len or offset + slen > limit:
+        raise ValueError(f'Invalid SLOCBB03 string length {slen}')
+    text = data[offset:offset + slen].decode('utf-8', errors='replace')
+    return text, offset + slen
+
+
 def load_slocbb(path: str) -> BlackboxBundle:
-    """Parse a binary .slocbb bundle produced by sloc::BlackboxRecorder."""
+    """Parse and CRC32-verify a SLOCBB03 binary bundle produced by BlackboxRecorder."""
     with open(path, 'rb') as f:
         data = f.read()
 
-    header_fmt = '<8sIdBII'
-    header_size = struct.calcsize(header_fmt)
-    if len(data) < header_size:
-        raise ValueError(f'File too small to be a valid .slocbb bundle: {path}')
+    if len(data) < 16:
+        raise ValueError(f'File too small to be a valid SLOCBB03 bundle: {path}')
 
-    magic, version, trig_s, reason, n_odoms, n_scans = struct.unpack_from(header_fmt, data, 0)
+    payload_len = len(data) - 4
+    (stored_crc,) = struct.unpack_from('<I', data, payload_len)
+    actual_crc = zlib.crc32(data[:payload_len]) & 0xFFFFFFFF
+    if stored_crc != actual_crc:
+        raise ValueError(
+            f'CRC32 mismatch in {path}: stored=0x{stored_crc:08x}, actual=0x{actual_crc:08x}'
+        )
+
+    header_fmt = '<8sIIdBBIIIII'
+    header_size = struct.calcsize(header_fmt)
+    if payload_len < header_size:
+        raise ValueError(f'Truncated SLOCBB03 header: {path}')
+
+    (
+        magic, version, _flags, trig_s, reason, role, seq_id,
+        n_odoms, n_imus, n_scans, n_faults,
+    ) = struct.unpack_from(header_fmt, data, 0)
     if magic != MAGIC:
         raise ValueError(f'Invalid magic {magic!r}, expected {MAGIC!r}')
-    if version not in SUPPORTED_VERSIONS:
+    if version != FORMAT_VERSION:
         raise ValueError(f'Unsupported .slocbb format version {version}')
-    if n_odoms > MAX_BUNDLE_ODOMS or n_scans > MAX_BUNDLE_SCANS:
-        raise ValueError(f'Bundle record counts out of bounds: odoms={n_odoms}, scans={n_scans}')
+    if (
+        n_odoms > MAX_BUNDLE_ODOMS
+        or n_imus > MAX_BUNDLE_IMUS
+        or n_scans > MAX_BUNDLE_SCANS
+        or n_faults > MAX_BUNDLE_FAULTS
+    ):
+        raise ValueError('SLOCBB03 record counts out of bounds')
 
     offset = header_size
-    odom_fmt = '<dddddB'
+    sw_version, offset = _read_str16(data, offset, payload_len, MAX_META_STR_LEN)
+    map_hash, offset = _read_str16(data, offset, payload_len, MAX_META_STR_LEN)
+    active_zones, offset = _read_str16(data, offset, payload_len, MAX_META_STR_LEN)
+    config_json, offset = _read_str16(data, offset, payload_len, MAX_META_STR_LEN)
+
+    odom_fmt = '<ddddfffdB'
     odom_size = struct.calcsize(odom_fmt)
     odoms: List[OdomRecord] = []
     for _ in range(n_odoms):
-        if offset + odom_size > len(data):
-            raise ValueError('Truncated .slocbb file while reading odom records')
-        st, ox, oy, oth, iyaw, himu = struct.unpack_from(odom_fmt, data, offset)
+        if offset + odom_size > payload_len:
+            raise ValueError('Truncated SLOCBB03 while reading odom records')
+        vals = struct.unpack_from(odom_fmt, data, offset)
         offset += odom_size
-        odoms.append(OdomRecord(st, ox, oy, oth, iyaw, bool(himu)))
+        odoms.append(OdomRecord(
+            stamp_s=vals[0], x=vals[1], y=vals[2], theta=vals[3],
+            vx=vals[4], vy=vals[5], wz=vals[6], imu_yaw=vals[7], has_imu=bool(vals[8]),
+        ))
 
-    scan_fmt = '<ddddBBddiIdddddddH'
+    imu_fmt = '<dd'
+    imu_size = struct.calcsize(imu_fmt)
+    imus: List[ImuRecord] = []
+    for _ in range(n_imus):
+        if offset + imu_size > payload_len:
+            raise ValueError('Truncated SLOCBB03 while reading IMU records')
+        st, wz = struct.unpack_from(imu_fmt, data, offset)
+        offset += imu_size
+        imus.append(ImuRecord(stamp_s=st, wz=wz))
+
+    scan_fmt = '<ddddBBddiIdddddddHHB'
     scan_size = struct.calcsize(scan_fmt)
     scans: List[ScanRecord] = []
     for _ in range(n_scans):
-        if offset + scan_size > len(data):
-            raise ValueError('Truncated .slocbb file while reading scan header')
+        if offset + scan_size > payload_len:
+            raise ValueError('Truncated SLOCBB03 while reading scan header')
         vals = struct.unpack_from(scan_fmt, data, offset)
         offset += scan_size
-        npts = vals[17]
+        extra_flags = vals[17]
+        npts = vals[18]
+        has_int = bool(vals[19])
         if npts > MAX_SCAN_POINTS:
             raise ValueError(f'Scan point count {npts} exceeds limit {MAX_SCAN_POINTS}')
         pts_bytes = npts * 2 * 4
-        if offset + pts_bytes > len(data):
-            raise ValueError('Truncated .slocbb file while reading scan points')
+        if offset + pts_bytes > payload_len:
+            raise ValueError('Truncated SLOCBB03 while reading scan points')
         pts: List[Tuple[float, float]] = []
         if npts > 0:
             floats = struct.unpack_from(f'<{npts * 2}f', data, offset)
             offset += pts_bytes
             pts = [(floats[2 * i], floats[2 * i + 1]) for i in range(npts)]
-        scans.append(
-            ScanRecord(
-                stamp_s=vals[0],
-                x=vals[1],
-                y=vals[2],
-                theta=vals[3],
-                state=vals[4],
-                accepted=bool(vals[5]),
-                score=vals[6],
-                inlier_ratio=vals[7],
-                reject_streak=vals[8],
-                reject_flags=vals[9],
-                raw_score=vals[10],
-                raw_inlier=vals[11],
-                wall_visibility=vals[12],
-                frontier_visibility=vals[13],
-                short_ratio=vals[14],
-                frontier_ratio=vals[15],
-                mahal_dist=vals[16],
-                points=pts,
-            )
-        )
+        intens: List[float] = []
+        if has_int and npts > 0:
+            int_bytes = npts * 4
+            if offset + int_bytes > payload_len:
+                raise ValueError('Truncated SLOCBB03 while reading scan intensities')
+            intens = list(struct.unpack_from(f'<{npts}f', data, offset))
+            offset += int_bytes
+        scans.append(ScanRecord(
+            stamp_s=vals[0], x=vals[1], y=vals[2], theta=vals[3],
+            state=vals[4], accepted=bool(vals[5]), score=vals[6], inlier_ratio=vals[7],
+            reject_streak=vals[8], reject_flags=vals[9], raw_score=vals[10],
+            raw_inlier=vals[11], wall_visibility=vals[12], frontier_visibility=vals[13],
+            short_ratio=vals[14], frontier_ratio=vals[15], mahal_dist=vals[16],
+            diag_extra_flags=extra_flags, points=pts, intensities=intens,
+        ))
+
+    fault_fmt = '<dBBHdd'
+    fault_size = struct.calcsize(fault_fmt)
     faults: List[FaultRecord] = []
-    if version >= 2:
-        if offset + 4 > len(data):
-            raise ValueError('Truncated .slocbb v2 file while reading fault count')
-        (n_faults,) = struct.unpack_from('<I', data, offset)
-        offset += 4
-        if n_faults > MAX_BUNDLE_FAULTS:
-            raise ValueError(f'Fault count {n_faults} exceeds limit {MAX_BUNDLE_FAULTS}')
-        fault_fmt = '<dBBHddH'
-        fault_size = struct.calcsize(fault_fmt)
-        for _ in range(n_faults):
-            if offset + fault_size > len(data):
-                raise ValueError('Truncated .slocbb v2 file while reading fault header')
-            fvals = struct.unpack_from(fault_fmt, data, offset)
-            offset += fault_size
-            dlen = fvals[6]
-            if offset + dlen > len(data):
-                raise ValueError('Truncated .slocbb v2 file while reading fault detail')
-            detail = data[offset:offset + dlen].decode('utf-8', errors='replace')
-            offset += dlen
-            faults.append(
-                FaultRecord(
-                    stamp_s=fvals[0],
-                    source=fvals[1],
-                    severity=fvals[2],
-                    code=fvals[3],
-                    value1=fvals[4],
-                    value2=fvals[5],
-                    detail=detail,
-                )
-            )
+    for _ in range(n_faults):
+        if offset + fault_size > payload_len:
+            raise ValueError('Truncated SLOCBB03 while reading fault header')
+        fvals = struct.unpack_from(fault_fmt, data, offset)
+        offset += fault_size
+        detail, offset = _read_str16(data, offset, payload_len, 256)
+        faults.append(FaultRecord(
+            stamp_s=fvals[0], source=fvals[1], severity=fvals[2], code=fvals[3],
+            value1=fvals[4], value2=fvals[5], detail=detail,
+        ))
+
+    if offset != payload_len:
+        raise ValueError(f'Unexpected trailing bytes in SLOCBB03 ({payload_len - offset} bytes)')
+
     return BlackboxBundle(
-        trigger_stamp_s=trig_s, reason=reason, odoms=odoms, scans=scans, faults=faults
+        trigger_stamp_s=trig_s, reason=reason, role=role, seq_id=seq_id,
+        sw_version=sw_version, map_hash=map_hash, active_zones=active_zones,
+        config_json=config_json, odoms=odoms, imus=imus, scans=scans, faults=faults,
     )
 
 
@@ -353,15 +430,23 @@ def format_summary(bundle: BlackboxBundle, window_frames: int = 8) -> str:
     lines: List[str] = []
     n_sc = len(bundle.scans)
     n_od = len(bundle.odoms)
+    n_im = len(bundle.imus)
     n_acc = sum(1 for s in bundle.scans if s.accepted)
     n_rej = n_sc - n_acc
     dur = (bundle.scans[-1].stamp_s - bundle.scans[0].stamp_s) if n_sc >= 2 else 0.0
     acc_pct = (100.0 * n_acc / n_sc) if n_sc > 0 else 0.0
 
-    lines.append('=== scan_localizer Blackbox Diagnostic Summary ===')
+    lines.append('=== scan_slam Blackbox Diagnostic Summary (SLOCBB03) ===')
+    lines.append(
+        f'Role / Seq     : {bundle.role_name} (seq={bundle.seq_id}, version={bundle.sw_version})'
+    )
+    if bundle.map_hash:
+        lines.append(f'Map Hash       : {bundle.map_hash}')
+    if bundle.active_zones:
+        lines.append(f'Active Zones   : {bundle.active_zones}')
     lines.append(f'Trigger Reason : {bundle.reason_name}')
     lines.append(f'Trigger Stamp  : {bundle.trigger_stamp_s:.3f} s')
-    lines.append(f'Window Span    : {dur:.2f} s ({n_sc} scans, {n_od} odoms)')
+    lines.append(f'Window Span    : {dur:.2f} s ({n_sc} scans, {n_od} odoms, {n_im} imus)')
     lines.append(f'Acceptance     : {n_acc}/{n_sc} ({acc_pct:.1f}%), rejected={n_rej}')
 
     flag_counts: Counter = Counter()
@@ -418,7 +503,7 @@ def export_csv(bundle: BlackboxBundle, csv_path: str) -> None:
             'idx', 'stamp_s', 'dt_trigger_s', 'x', 'y', 'theta', 'state', 'accepted',
             'reject_streak', 'reject_flags', 'reject_flags_str', 'score', 'inlier_ratio',
             'raw_score', 'raw_inlier', 'wall_visibility', 'frontier_visibility',
-            'short_ratio', 'frontier_ratio', 'mahal_dist', 'num_points',
+            'short_ratio', 'frontier_ratio', 'mahal_dist', 'diag_extra_flags', 'num_points',
         ])
         for i, s in enumerate(bundle.scans):
             writer.writerow([
@@ -430,8 +515,122 @@ def export_csv(bundle: BlackboxBundle, csv_path: str) -> None:
                 f'{s.raw_score:.5f}', f'{s.raw_inlier:.5f}',
                 f'{s.wall_visibility:.5f}', f'{s.frontier_visibility:.5f}',
                 f'{s.short_ratio:.5f}', f'{s.frontier_ratio:.5f}',
-                f'{s.mahal_dist:.4f}', len(s.points),
+                f'{s.mahal_dist:.4f}', s.diag_extra_flags, len(s.points),
             ])
+
+
+def export_faults_csv(bundle: BlackboxBundle, csv_path: str) -> None:
+    """Export all structured fault events in a SLOCBB03 bundle to CSV."""
+    with open(csv_path, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            'idx', 'stamp_s', 'dt_trigger_s', 'source', 'severity',
+            'code_id', 'code_name', 'v1', 'v2', 'detail',
+        ])
+        for i, ev in enumerate(bundle.faults):
+            writer.writerow([
+                i, f'{ev.stamp_s:.6f}', f'{ev.stamp_s - bundle.trigger_stamp_s:.6f}',
+                ev.source_name, ev.severity_name, ev.code, ev.code_name,
+                f'{ev.value1:.4f}', f'{ev.value2:.4f}', ev.detail,
+            ])
+
+
+def _nearest_odom(
+    odoms: List[OdomRecord], stamps: List[float], t: float
+) -> Tuple[float, float, float]:
+    if not odoms:
+        return 0.0, 0.0, 0.0
+    pos = bisect_left(stamps, t)
+    if pos <= 0:
+        od = odoms[0]
+        return od.x, od.y, od.theta
+    if pos >= len(odoms):
+        od = odoms[-1]
+        return od.x, od.y, od.theta
+    before = odoms[pos - 1]
+    after = odoms[pos]
+    od = before if abs(t - before.stamp_s) <= abs(after.stamp_s - t) else after
+    return od.x, od.y, od.theta
+
+
+def export_slocds(bundle: BlackboxBundle, slocds_path: str) -> None:
+    """Convert a SLOCBB03 bundle into a replayable .slocds file for offline debugging."""
+    odom_stamps = [od.stamp_s for od in bundle.odoms]
+    with open(slocds_path, 'w', encoding='utf-8') as f:
+        f.write(f'# SLOCDS_V2 version={bundle.sw_version}\n')
+        f.write(f'# META role={bundle.role_name}\n')
+        f.write(f'# META trigger={bundle.reason_name}\n')
+        if bundle.map_hash:
+            f.write(f'# META map_hash={bundle.map_hash}\n')
+        if bundle.config_json:
+            f.write(f'# META config_json={bundle.config_json}\n')
+
+        events: List[Tuple[float, int, str]] = []
+        for od in bundle.odoms:
+            events.append((
+                od.stamp_s, 0,
+                f'ODOM {od.stamp_s:.6f} {od.x:.6f} {od.y:.6f} {od.theta:.6f} '
+                f'{od.vx:.4f} {od.vy:.4f} {od.wz:.4f}\n',
+            ))
+        for im in bundle.imus:
+            events.append((im.stamp_s, 1, f'IMU {im.stamp_s:.6f} {im.wz:.6f}\n'))
+        for sc in bundle.scans:
+            has_int = len(sc.intensities) == len(sc.points) and len(sc.points) > 0
+            beams = []
+            rmax = 1.0
+            for idx, (px, py) in enumerate(sc.points):
+                if not (math.isfinite(px) and math.isfinite(py)):
+                    continue
+                r = math.hypot(px, py)
+                if r < 0.02:
+                    continue
+                rmax = max(rmax, r + 0.5)
+                iv = sc.intensities[idx] if has_int else 0.0
+                beams.append((math.atan2(py, px), r, iv if math.isfinite(iv) else 0.0))
+            if len(beams) < 2:
+                continue
+            beams.sort(key=lambda b: b[0])
+            amin, amax = beams[0][0], beams[-1][0]
+            span = amax - amin
+            if span < 1e-4:
+                continue
+            d_angs = sorted(
+                beams[i][0] - beams[i - 1][0]
+                for i in range(1, len(beams))
+                if (beams[i][0] - beams[i - 1][0]) > 1e-4
+            )
+            ainc = 0.0043633
+            if d_angs:
+                ainc = max(0.001, min(0.25, d_angs[len(d_angs) // 4]))
+            num_bins = max(2, min(4096, int(round(span / ainc)) + 1))
+            ainc = span / float(num_bins - 1)
+            grid_r = [0.0] * num_bins
+            grid_i = [0.0] * num_bins
+            for ang, r, iv in beams:
+                bi = max(0, min(num_bins - 1, int(round((ang - amin) / ainc))))
+                if grid_r[bi] <= 0.0 or r < grid_r[bi]:
+                    grid_r[bi] = r
+                    grid_i[bi] = iv
+            ox, oy, oth = _nearest_odom(bundle.odoms, odom_stamps, sc.stamp_s)
+            r_str = ' '.join(f'{rv:.4f}' for rv in grid_r)
+            line = (
+                f'SCAN {sc.stamp_s:.6f} {ox:.6f} {oy:.6f} {oth:.6f} '
+                f'{amin:.7f} {ainc:.7f} {rmax:.3f} {num_bins} {r_str}\n'
+            )
+            if has_int:
+                i_str = ' '.join(f'{iv:.3f}' for iv in grid_i)
+                line += f'INTENSITY {sc.stamp_s:.6f} {num_bins} {i_str}\n'
+            events.append((sc.stamp_s, 2, line))
+        for ev in bundle.faults:
+            det = f' {ev.detail}' if ev.detail else ''
+            events.append((
+                ev.stamp_s, 3,
+                f'FAULT {ev.stamp_s:.6f} {ev.source_name} {ev.severity_name} '
+                f'{ev.code} {ev.code_name} {ev.value1:.4f} {ev.value2:.4f}{det}\n',
+            ))
+        events.sort(key=lambda item: (item[0], item[1]))
+        for _, _, line in events:
+            f.write(line)
 
 
 def _load_map_yaml_simple(yaml_path: str) -> Tuple[str, float, float, float]:
@@ -489,12 +688,12 @@ def render_diagnostic_plot(
     fig, axes = plt.subplots(2, 2, figsize=(15, 10), dpi=160)
     fig.patch.set_facecolor('#ffffff')
     fig.suptitle(
-        f'scan_localizer Blackbox Inspector | Trigger: {bundle.reason_name} '
-        f'@ t={bundle.trigger_stamp_s:.2f}s ({len(bundle.scans)} scans)',
+        f'scan_slam Blackbox ({bundle.role_name}) | Trigger: {bundle.reason_name} '
+        f'@ t={bundle.trigger_stamp_s:.2f}s ({len(bundle.scans)} scans, '
+        f'{len(bundle.faults)} faults)',
         fontsize=13.5, fontweight='bold', y=0.98, color='#0f172a',
     )
 
-    # Panel A: Match Score & Inlier Ratio
     ax = axes[0, 0]
     ax.plot(t, scores, color='#0284c7', lw=1.6, label='track_score')
     ax.plot(t, inliers, color='#16a34a', lw=1.5, label='static_inlier')
@@ -507,7 +706,6 @@ def render_diagnostic_plot(
     ax.legend(loc='lower left', fontsize=8.5, framealpha=0.9)
     ax.grid(True, alpha=0.5)
 
-    # Panel B: Beam Physics & Mahalanobis Distance
     ax = axes[0, 1]
     ax.plot(t, wall_vis, color='#0f766e', lw=1.6, label='wall_visibility')
     ax.plot(t, short_r, color='#ea580c', lw=1.4, label='short_ratio (dynamic)')
@@ -524,7 +722,6 @@ def render_diagnostic_plot(
     ax.legend(lines1 + lines2, labels1 + labels2, loc='upper left', fontsize=8.2, framealpha=0.9)
     ax.grid(True, alpha=0.5)
 
-    # Panel C: State & GateFlag Timeline
     ax = axes[1, 0]
     ax.step(t, states, where='post', color='#1e293b', lw=1.8, label='LocState')
     flag_colors = {
@@ -551,7 +748,6 @@ def render_diagnostic_plot(
     ax.legend(loc='lower right', fontsize=8.0, ncol=2, framealpha=0.9)
     ax.grid(True, alpha=0.5)
 
-    # Panel D: Trigger Scan Overlay on Map (or local frame)
     ax = axes[1, 1]
     if map_yaml is not None:
         from PIL import Image
@@ -592,13 +788,26 @@ def render_diagnostic_plot(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """CLI entry point for inspecting, verifying, and exporting SLOCBB03 bundles."""
     parser = argparse.ArgumentParser(
-        description='Inspect and visualize scan_localizer .slocbb blackbox bundles offline.'
+        description='Inspect, CRC32-verify, visualize, and export SLOCBB03 blackbox bundles.'
     )
     parser.add_argument('bundle', help='Path to .slocbb binary blackbox file')
     parser.add_argument('--map', dest='map_yaml', default=None, help='Optional ROS map.yaml path')
     parser.add_argument('--csv', dest='csv_out', default=None, help='Export per-frame CSV path')
+    parser.add_argument(
+        '--export-faults', dest='faults_csv_out', default=None,
+        help='Export structured fault events CSV path',
+    )
+    parser.add_argument(
+        '--export-slocds', dest='slocds_out', default=None,
+        help='Export replayable .slocds dataset file for offline debugging/verification',
+    )
     parser.add_argument('--plot', dest='plot_out', default=None, help='Render 2x2 diagnostic PNG')
+    parser.add_argument(
+        '--verify-only', action='store_true',
+        help='Verify CRC32 integrity and structure only',
+    )
     parser.add_argument(
         '--frame-idx', type=int, default=None,
         help='Focus scan frame index for Panel D (default: frame closest to trigger)',
@@ -610,10 +819,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     bundle = load_slocbb(args.bundle)
+    if args.verify_only:
+        print(
+            f'OK: {args.bundle} (SLOCBB03 CRC32 valid, role={bundle.role_name}, '
+            f'scans={len(bundle.scans)}, odoms={len(bundle.odoms)}, '
+            f'imus={len(bundle.imus)}, faults={len(bundle.faults)})'
+        )
+        return 0
+
     print(format_summary(bundle, window_frames=args.window))
     if args.csv_out:
         export_csv(bundle, args.csv_out)
         print(f'\nExported CSV -> {args.csv_out}')
+    if args.faults_csv_out:
+        export_faults_csv(bundle, args.faults_csv_out)
+        print(f'Exported Faults CSV -> {args.faults_csv_out}')
+    if args.slocds_out:
+        export_slocds(bundle, args.slocds_out)
+        print(f'Exported Replayable .slocds -> {args.slocds_out}')
     if args.plot_out:
         render_diagnostic_plot(
             bundle, args.plot_out, map_yaml=args.map_yaml, frame_idx=args.frame_idx

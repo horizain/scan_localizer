@@ -117,6 +117,22 @@ double descriptorCosineSim(
   return std::clamp(dot, 0.0, 1.0);
 }
 
+
+std::uint32_t compute_match_fault_flags(
+  const MatchResult & mr, double known_overlap, bool match_ok,
+  bool rapid_turn_guard_trip, bool allow_map_write, const MapperConfig & cfg)
+{
+  std::uint32_t f = MapFaultFlag::kNone;
+  if (!match_ok) {
+    f |= MapFaultFlag::kMatchFailed;
+    if (!mr.valid || mr.score < cfg.min_match_score) {f |= MapFaultFlag::kLowScore;}
+    if (!mr.valid || mr.inlier_ratio < cfg.min_match_inlier_ratio) {f |= MapFaultFlag::kLowInlier;}
+    if (known_overlap < cfg.min_write_overlap_ratio) {f |= MapFaultFlag::kLowOverlap;}
+  }
+  if (rapid_turn_guard_trip) {f |= MapFaultFlag::kRapidTurnWriteGuard;}
+  if (!allow_map_write) {f |= MapFaultFlag::kWriteBlocked;}
+  return f;
+}
 }  // namespace
 
 MapperCore::MapperCore(const MapperConfig & cfg)
@@ -723,9 +739,7 @@ MapperUpdate MapperCore::processScanWithDelta(
             const double raw_b = gyro_bias_ + dx(3);
             const double next_b = std::clamp(
               raw_b, -cfg_.max_gyro_bias, cfg_.max_gyro_bias);
-            if (std::abs(raw_b) > cfg_.max_gyro_bias + 1e-9) {
-              out.fault_flags |= MapFaultFlag::kGyroBiasSaturated;
-            }
+            if (std::abs(raw_b) > cfg_.max_gyro_bias + 1e-9) {out.fault_flags |= MapFaultFlag::kGyroBiasSaturated;}
             if (std::abs(dx(3)) > 1e-12) {
               scale_b = std::clamp((next_b - gyro_bias_) / dx(3), 0.0, 1.0);
             }
@@ -739,9 +753,7 @@ MapperUpdate MapperCore::processScanWithDelta(
             const double s_b = h_b * h_b * bg_var_pred + R_world(2, 2) + cfg_.imu_rot_var_floor;
             const double k_b = (bg_var_pred * h_b) / std::max(1e-9, s_b);
             const double raw_b = gyro_bias_ + k_b * imu_innov;
-            if (std::abs(raw_b) > cfg_.max_gyro_bias + 1e-9) {
-              out.fault_flags |= MapFaultFlag::kGyroBiasSaturated;
-            }
+            if (std::abs(raw_b) > cfg_.max_gyro_bias + 1e-9) {out.fault_flags |= MapFaultFlag::kGyroBiasSaturated;}
             gyro_bias_ = std::clamp(raw_b, -cfg_.max_gyro_bias, cfg_.max_gyro_bias);
             warmup_bg_var = std::clamp((1.0 - k_b * h_b) * bg_var_pred, 1e-7, 4.0);
           } else {
@@ -774,18 +786,6 @@ MapperUpdate MapperCore::processScanWithDelta(
   } else {
     P4_ = P4_pred;
   }
-  if (!match_ok) {
-    out.fault_flags |= MapFaultFlag::kMatchFailed;
-    if (!mr.valid || mr.score < cfg_.min_match_score) {
-      out.fault_flags |= MapFaultFlag::kLowScore;
-    }
-    if (!mr.valid || mr.inlier_ratio < cfg_.min_match_inlier_ratio) {
-      out.fault_flags |= MapFaultFlag::kLowInlier;
-    }
-    if (known_overlap < cfg_.min_write_overlap_ratio) {
-      out.fault_flags |= MapFaultFlag::kLowOverlap;
-    }
-  }
   out.match_score = mr.score;
   out.match_inlier_ratio = mr.inlier_ratio;
   out.known_overlap_ratio = known_overlap;
@@ -812,12 +812,8 @@ MapperUpdate MapperCore::processScanWithDelta(
     match_ok &&
     (known_overlap >= cfg_.min_write_overlap_ratio) &&
     !rapid_turn_guard_trip;
-  if (rapid_turn_guard_trip) {
-    out.fault_flags |= MapFaultFlag::kRapidTurnWriteGuard;
-  }
-  if (!allow_map_write) {
-    out.fault_flags |= MapFaultFlag::kWriteBlocked;
-  }
+  out.fault_flags |= compute_match_fault_flags(
+    mr, known_overlap, match_ok, rapid_turn_guard_trip, allow_map_write, cfg_);
   out.map_write_allowed = allow_map_write;
   if (!allow_map_write || !shouldInsertKeyframe(current_pose_)) {
     out.total_loop_closures = static_cast<int>(graph_.numLoopEdges());

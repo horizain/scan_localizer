@@ -278,4 +278,33 @@ TEST(ControlIpcTest, LocalizerAndMapperSidecarUdsControlPlaneEndToEnd)
   std::filesystem::remove(patch_base + ".pgm");
 }
 
+
+TEST(ControlIpcTest, SlocdsRecorderRotatesFilesOnByteLimitAndPreservesMeta)
+{
+  const std::string base = "/tmp/test_slocds_rot.slocds";
+  std::filesystem::remove(base);
+  std::filesystem::remove(base + ".1");
+  std::filesystem::remove(base + ".2");
+
+  sloc::SlocdsRecorder rec;
+  std::string err;
+  ASSERT_TRUE(rec.start(base, err, 256u, 2u)) << err;
+  rec.record_meta("role", "mapper");
+  for (int i = 0; i < 20; ++i) {
+    rec.record_odom(1.0 + 0.1 * i, sloc::Pose2(0.1 * i, 0.0, 0.0), 0.5, 0.0, 0.0);
+  }
+  rec.stop();
+
+  EXPECT_GE(rec.rotations(), 1u);
+  EXPECT_TRUE(std::filesystem::exists(base));
+  EXPECT_TRUE(std::filesystem::exists(base + ".1"));
+  std::ifstream ifs(base);
+  const std::string cur((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  EXPECT_NE(cur.find("# META role=mapper"), std::string::npos);
+
+  std::filesystem::remove(base);
+  std::filesystem::remove(base + ".1");
+  std::filesystem::remove(base + ".2");
+}
+
 }  // namespace

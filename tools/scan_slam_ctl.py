@@ -89,6 +89,10 @@ def build_parser():
 
     sp_rs = sub.add_parser('record-start', help='Start async zero-ROS .slocds recording')
     sp_rs.add_argument('--out', required=True, help='Output .slocds file path')
+    sp_rs.add_argument(
+        '--max-mb', type=float, default=0.0, help='Max file size in MB before rotate')
+    sp_rs.add_argument(
+        '--max-files', type=int, default=5, help='Max rotated .slocds files to keep')
 
     sub.add_parser('record-stop', help='Stop active .slocds recording')
     sub.add_parser('faults', help='Query recent localization/mapping fault events JSON')
@@ -139,7 +143,12 @@ def main(argv=None):
     elif args.action == 'save-session':
         payload = {'cmd': 'save_session', 'out': args.out}
     elif args.action == 'record-start':
-        payload = {'cmd': 'record_start', 'out': args.out}
+        payload = {
+            'cmd': 'record_start',
+            'out': args.out,
+            'max_mb': args.max_mb,
+            'max_files': args.max_files,
+        }
     elif args.action == 'record-stop':
         payload = {'cmd': 'record_stop'}
     elif args.action == 'faults':
