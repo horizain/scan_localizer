@@ -114,6 +114,10 @@ struct MapperConfig
   double global_loop_search_radius_m{20.0};  // <=0 表示检查全部符合间隔的历史子图
   int global_loop_every_n_checks{4};         // 兼容旧配置：未设关键帧间隔时每 N 次检查触发
   int global_loop_every_n_keyframes{0};      // >0 时按关键帧固定间隔触发全局 B&B（与局部解耦）
+  bool require_local_loop_consistency{true};  // 局部回环成对几何一致性门控 (PCM)
+  double local_loop_pcm_trans_m{0.35};        // 局部回环成对平移一致性阈值 (m)
+  double local_loop_pcm_rot_rad{0.12};        // 局部回环成对航向一致性阈值 (rad)
+  int local_loop_pcm_kf_window{30};           // 局部回环一致性比对的关键帧邻域窗口
   int global_loop_beams_subsample{3};
   double global_loop_max_time_ms{60.0};      // 单子图 B&B 墙钟预算 (ms)
   double global_loop_min_score{0.70};
@@ -249,6 +253,9 @@ public:
 
   // 应用后台异步闭环线程返回的闭环约束并触发位姿图优化
   int applyLoopClosureEdges(const std::vector<PoseEdge2D> & edges);
+  bool verifyLocalLoopConsistency(
+    const PoseEdge2D & edge, int submap_id,
+    std::vector<PoseEdge2D> & out_confirmed_edges);
 
   // 应用后台异步闭环线程返回的预构建 MapField 与后台已求解位姿（前端 O(N) 零求解阻塞）
   int applyAsyncLoopResults(const std::vector<LoopWorkerResult> & results);
@@ -391,6 +398,8 @@ private:
   IntensityDiagnostics intensity_diag_{};
   Pose2 calib_odom_accum_{};
   std::deque<PendingGlobalLoop> pending_global_loops_;
+  struct PendingLocalLoop { int submap_id{-1}; PoseEdge2D edge{}; };
+  std::deque<PendingLocalLoop> pending_local_loops_;
   std::deque<SubmapRecord> active_submaps_;
   std::vector<SubmapRecord> finished_submaps_;
   std::deque<int> field_lru_order_;

@@ -1021,6 +1021,63 @@ TEST(MapperCoreTest, AnisotropicOdomInfoAndRapidTurnWriteGuardBehavior)
   EXPECT_NEAR(u2.pose.theta, 0.78, 0.12);
 }
 
+TEST(MapperCoreTest, LocalLoopPairwiseConsistencyRejectsIsolatedOutlierAndAdmitsConfirmedPair)
+{
+  MapperConfig cfg;
+  cfg.enable_loop_closure = false;
+  cfg.require_local_loop_consistency = true;
+  cfg.local_loop_pcm_trans_m = 0.25;
+  cfg.local_loop_pcm_rot_rad = 0.10;
+  cfg.local_loop_pcm_kf_window = 20;
+
+  const auto wh = sloc::sim::make_warehouse(0.05);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.005;
+  std::mt19937 rng(99);
+  MapperCore mapper(cfg);
+  for (int i = 0; i < 12; ++i) {
+    const Pose2 gt(1.5 + 0.35 * static_cast<double>(i), 2.0, 0.0);
+    const Scan sc = sloc::sim::make_scan(wh, gt, scfg, rng);
+    (void)mapper.processScan(0.1 * static_cast<double>(i), sc, gt);
+  }
+  ASSERT_GE(mapper.numKeyframes(), 10u);
+
+  // 1) 构造 1 条孤立局部回环边：首条应先挂起确认，不直接入图
+  PoseEdge2D e1{};
+  e1.from_id = 0;
+  e1.to_id = 8;
+  e1.measurement = mapper.keyframePose(0).inverse() * mapper.keyframePose(8);
+  e1.information = Eigen::Matrix3d::Identity() * 50.0;
+  e1.is_loop_closure = true;
+  std::vector<PoseEdge2D> out_edges;
+  EXPECT_FALSE(mapper.verifyLocalLoopConsistency(e1, 0, out_edges));
+  EXPECT_TRUE(out_edges.empty());
+
+  // 2) 构造第 2 条与 e1 几何一致的邻域局部回环边：两条应一起放行入图
+  PoseEdge2D e2{};
+  e2.from_id = 1;
+  e2.to_id = 9;
+  e2.measurement = mapper.keyframePose(1).inverse() * mapper.keyframePose(9);
+  e2.information = Eigen::Matrix3d::Identity() * 50.0;
+  e2.is_loop_closure = true;
+  EXPECT_TRUE(mapper.verifyLocalLoopConsistency(e2, 0, out_edges));
+  EXPECT_EQ(out_edges.size(), 2u);
+  ASSERT_EQ(mapper.applyLoopClosureEdges(out_edges), 2);
+
+  // 3) 构造 1 条在邻域内偏了 15° (0.26 rad) 的离群假回环边：应被拦截
+  PoseEdge2D outlier{};
+  outlier.from_id = 1;
+  outlier.to_id = 10;
+  outlier.measurement =
+    mapper.keyframePose(1).inverse() * mapper.keyframePose(10) * Pose2(0.0, 0.0, 0.26);
+  outlier.information = Eigen::Matrix3d::Identity() * 50.0;
+  outlier.is_loop_closure = true;
+  EXPECT_FALSE(mapper.verifyLocalLoopConsistency(outlier, 0, out_edges));
+  EXPECT_TRUE(out_edges.empty());
+}
+
 TEST(MapperCoreTest, ExportRoiFinePatchMapPreservesGlobalCoordsAndResolution)
 {
   const auto wh = sim::make_warehouse(0.05);
