@@ -91,6 +91,10 @@ def build_parser():
     sp_rs.add_argument('--out', required=True, help='Output .slocds file path')
 
     sub.add_parser('record-stop', help='Stop active .slocds recording')
+    sub.add_parser('faults', help='Query recent localization/mapping fault events JSON')
+
+    sp_bb = sub.add_parser('blackbox-trigger', help='Manually trigger a blackbox snapshot')
+    sp_bb.add_argument('--detail', default='', help='Optional reason detail text')
 
     sp_raw = sub.add_parser('raw', help='Send raw JSON object directly to UDS')
     sp_raw.add_argument('raw_json', help='Raw JSON request object')
@@ -138,6 +142,10 @@ def main(argv=None):
         payload = {'cmd': 'record_start', 'out': args.out}
     elif args.action == 'record-stop':
         payload = {'cmd': 'record_stop'}
+    elif args.action == 'faults':
+        payload = {'cmd': 'faults'}
+    elif args.action == 'blackbox-trigger':
+        payload = {'cmd': 'blackbox_trigger', 'detail': args.detail}
     else:
         payload = json.loads(args.raw_json)
 

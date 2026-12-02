@@ -260,6 +260,19 @@ TEST(ControlIpcTest, LocalizerAndMapperSidecarUdsControlPlaneEndToEnd)
   const std::string r_clr = send_uds_line(loc_sock, "{\"cmd\":\"clear_patches\"}");
   EXPECT_NE(r_clr.find("\"ok\":true"), std::string::npos) << r_clr;
 
+  // 触发一次定位错误并校验 UDS faults / blackbox_trigger / status 错误计数
+  EXPECT_FALSE(lpipe.register_zone_patch_yaml("bad_zone", "/nonexistent/patch.yaml", 0.08));
+  const std::string r_lfaults = send_uds_line(loc_sock, "{\"cmd\":\"faults\"}");
+  EXPECT_NE(r_lfaults.find("\"ok\":true"), std::string::npos) << r_lfaults;
+  EXPECT_NE(r_lfaults.find("LOC_ZONE_PATCH_FAILED"), std::string::npos) << r_lfaults;
+
+  const std::string r_bb = send_uds_line(
+    loc_sock, "{\"cmd\":\"blackbox_trigger\",\"detail\":\"manual_drill\"}");
+  EXPECT_NE(r_bb.find("\"ok\":true"), std::string::npos) << r_bb;
+
+  const std::string r_mfaults = send_uds_line(map_sock, "{\"cmd\":\"faults\"}");
+  EXPECT_NE(r_mfaults.find("\"ok\":true"), std::string::npos) << r_mfaults;
+
   std::filesystem::remove(rec_path);
   std::filesystem::remove(patch_base + ".yaml");
   std::filesystem::remove(patch_base + ".pgm");

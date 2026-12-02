@@ -25,9 +25,34 @@
 #include <vector>
 
 #include "scan_slam/common/thread_utils.hpp"
+#include "scan_slam/common/version.hpp"
 
 namespace sloc
 {
+namespace
+{
+
+std::string sanitize_single_line(const std::string & in)
+{
+  std::string out;
+  out.reserve(in.size());
+  for (char c : in) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    if (u == '\r' || u == '\n' || u == '\t') {
+      out.push_back(' ');
+    } else if (u >= 0x20u) {
+      out.push_back(c);
+    }
+  }
+  return out;
+}
+
+double finite_or_zero(double v)
+{
+  return std::isfinite(v) ? v : 0.0;
+}
+
+}  // namespace
 
 SlocdsRecorder::SlocdsRecorder(std::size_t max_queued_lines)
 : max_queued_lines_(std::max<std::size_t>(64u, max_queued_lines))
@@ -58,6 +83,11 @@ bool SlocdsRecorder::start(const std::string & path, std::string & err)
       err = "SlocdsRecorder::start: cannot open output file: " + path;
       return false;
     }
+    probe << "# SLOCDS_V2 version=" << version_string() << "\n";
+    if (!probe.good()) {
+      err = "SlocdsRecorder::start: failed writing header to: " + path;
+      return false;
+    }
   }
 
   {
@@ -66,7 +96,11 @@ bool SlocdsRecorder::start(const std::string & path, std::string & err)
     output_path_ = path;
   }
   recorded_scans_.store(0u, std::memory_order_relaxed);
+  recorded_imus_.store(0u, std::memory_order_relaxed);
+  recorded_odoms_.store(0u, std::memory_order_relaxed);
+  recorded_faults_.store(0u, std::memory_order_relaxed);
   dropped_records_.store(0u, std::memory_order_relaxed);
+  write_errors_.store(0u, std::memory_order_relaxed);
   stop_requested_.store(false, std::memory_order_release);
   recording_.store(true, std::memory_order_release);
   writer_thread_ = std::thread(&SlocdsRecorder::writer_loop, this, path);
@@ -100,6 +134,30 @@ void SlocdsRecorder::enqueue_line(std::string line)
   }
   queue_.push_back(std::move(line));
   cv_.notify_one();
+}
+
+void SlocdsRecorder::record_meta(const std::string & key, const std::string & value)
+{
+  if (!recording_.load(std::memory_order_acquire) || key.empty()) {
+    return;
+  }
+  enqueue_line("# META " + sanitize_single_line(key) + "=" + sanitize_single_line(value) + "\n");
+}
+
+void SlocdsRecorder::record_odom(
+  double stamp_s, const Pose2 & odom_pose, double vx, double vy, double wz)
+{
+  if (!recording_.load(std::memory_order_acquire)) {
+    return;
+  }
+  char buf[192];
+  std::snprintf(
+    buf, sizeof(buf), "ODOM %.6f %.6f %.6f %.6f %.4f %.4f %.4f\n",
+    finite_or_zero(stamp_s), finite_or_zero(odom_pose.x),
+    finite_or_zero(odom_pose.y), finite_or_zero(odom_pose.theta),
+    finite_or_zero(vx), finite_or_zero(vy), finite_or_zero(wz));
+  recorded_odoms_.fetch_add(1u, std::memory_order_relaxed);
+  enqueue_line(std::string(buf));
 }
 
 void SlocdsRecorder::record_scan(double stamp_s, const Pose2 & odom_pose, const Scan & scan)
@@ -156,7 +214,8 @@ void SlocdsRecorder::record_scan(double stamp_s, const Pose2 & odom_pose, const 
   double ainc = 0.0043633;  // 默认 ~0.25 deg
   if (!d_angs.empty()) {
     const std::size_t q_idx = d_angs.size() / 4u;
-    std::nth_element(d_angs.begin(), d_angs.begin() + static_cast<std::ptrdiff_t>(q_idx),
+    std::nth_element(
+      d_angs.begin(), d_angs.begin() + static_cast<std::ptrdiff_t>(q_idx),
       d_angs.end());
     ainc = std::clamp(d_angs[q_idx], 0.001, 0.25);
   }
@@ -185,8 +244,9 @@ void SlocdsRecorder::record_scan(double stamp_s, const Pose2 & odom_pose, const 
 
   std::ostringstream oss;
   oss << std::fixed << std::setprecision(6)
-      << "SCAN " << stamp_s << " "
-      << odom_pose.x << " " << odom_pose.y << " " << odom_pose.theta << " "
+      << "SCAN " << finite_or_zero(stamp_s) << " "
+      << finite_or_zero(odom_pose.x) << " " << finite_or_zero(odom_pose.y) << " "
+      << finite_or_zero(odom_pose.theta) << " "
       << std::setprecision(7) << amin << " " << ainc << " "
       << std::setprecision(3) << rmax << " " << num_bins;
   oss << std::setprecision(4);
@@ -195,7 +255,7 @@ void SlocdsRecorder::record_scan(double stamp_s, const Pose2 & odom_pose, const 
   }
   oss << "\n";
   if (has_int) {
-    oss << std::setprecision(6) << "INTENSITY " << stamp_s << " " << num_bins
+    oss << std::setprecision(6) << "INTENSITY " << finite_or_zero(stamp_s) << " " << num_bins
         << std::setprecision(3);
     for (const float iv : grid_i) {
       oss << " " << iv;
@@ -212,8 +272,32 @@ void SlocdsRecorder::record_imu(double stamp_s, double wz)
     return;
   }
   char buf[96];
-  std::snprintf(buf, sizeof(buf), "IMU %.6f %.6f\n", stamp_s, wz);
+  std::snprintf(buf, sizeof(buf), "IMU %.6f %.6f\n", finite_or_zero(stamp_s), wz);
+  recorded_imus_.fetch_add(1u, std::memory_order_relaxed);
   enqueue_line(std::string(buf));
+}
+
+void SlocdsRecorder::record_fault(const FaultEvent & ev)
+{
+  if (!recording_.load(std::memory_order_acquire) || ev.code == FaultCode::kNone) {
+    return;
+  }
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(6)
+      << "FAULT " << finite_or_zero(ev.stamp_s) << " "
+      << fault_source_name(ev.source) << " "
+      << fault_severity_name(ev.severity) << " "
+      << static_cast<std::uint16_t>(ev.code) << " "
+      << fault_code_name(ev.code) << " "
+      << std::setprecision(4) << finite_or_zero(ev.value1) << " "
+      << finite_or_zero(ev.value2);
+  const std::string det = sanitize_single_line(ev.detail_str());
+  if (!det.empty()) {
+    oss << " " << det;
+  }
+  oss << "\n";
+  recorded_faults_.fetch_add(1u, std::memory_order_relaxed);
+  enqueue_line(oss.str());
 }
 
 void SlocdsRecorder::writer_loop(std::string path)
@@ -221,6 +305,7 @@ void SlocdsRecorder::writer_loop(std::string path)
   const ScopedThreadName scoped_name("sloc_rec");
   std::ofstream ofs(path, std::ios::out | std::ios::app);
   if (!ofs.is_open()) {
+    write_errors_.fetch_add(1u, std::memory_order_relaxed);
     recording_.store(false, std::memory_order_release);
     return;
   }
@@ -239,6 +324,10 @@ void SlocdsRecorder::writer_loop(std::string path)
     }
     if (!batch.empty()) {
       ofs.flush();
+      if (!ofs.good()) {
+        write_errors_.fetch_add(1u, std::memory_order_relaxed);
+        ofs.clear();
+      }
     }
     if (stop_requested_.load(std::memory_order_acquire)) {
       std::lock_guard<std::mutex> lk(mtx_);

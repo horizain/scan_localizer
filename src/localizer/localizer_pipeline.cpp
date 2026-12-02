@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <iomanip>
 #include <sstream>
 #include <utility>
 
@@ -72,7 +73,9 @@ LocalizerPipeline::LocalizerPipeline(PipelineConfig cfg)
     global_worker_ = std::make_unique<AsyncGlobalWorker>(cfg_.global_worker);
   }
   if (cfg_.blackbox.enabled) {
-    blackbox_ = std::make_shared<BlackboxRecorder>(cfg_.blackbox);
+    BlackboxConfig bb_cfg = cfg_.blackbox;
+    if (bb_cfg.role.empty()) {bb_cfg.role = "localizer";}
+    blackbox_ = std::make_shared<BlackboxRecorder>(bb_cfg);
   }
   if (!cfg_.control_socket_path.empty()) {
     std::string ipc_err;
@@ -104,12 +107,19 @@ bool LocalizerPipeline::load_map(
   if (!grid || grid->width <= 0 || grid->height <= 0 ||
     !is_finite_positive(grid->resolution))
   {
+    emit_fault(make_fault(
+      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kCritical,
+      FaultCode::kLocMapLoadFailed, 0.0, 0.0, "invalid map dimensions or resolution"), true);
     return false;
   }
   const std::size_t expected_cells =
     static_cast<std::size_t>(grid->width) *
     static_cast<std::size_t>(grid->height);
   if (grid->cells.size() != expected_cells) {
+    emit_fault(make_fault(
+      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kCritical,
+      FaultCode::kLocMapLoadFailed, static_cast<double>(grid->cells.size()),
+      static_cast<double>(expected_cells), "map cell buffer size mismatch"), true);
     return false;
   }
 
@@ -145,14 +155,23 @@ bool LocalizerPipeline::load_map(
   if (!field->build(
       grid, sigma, 65, 25, pool_levels, true, max_mem_mb))
   {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    last_map_load_ok_ = false;
-    last_map_load_error_ =
-      "MapField::build failed (invalid map or memory limit exceeded)";
+    {
+      std::lock_guard<std::mutex> lk(state_mtx_);
+      last_map_load_ok_ = false;
+      last_map_load_error_ =
+        "MapField::build failed (invalid map or memory limit exceeded)";
+    }
+    emit_fault(make_fault(
+      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kCritical,
+      FaultCode::kLocMapLoadFailed, static_cast<double>(max_mem_mb), 0.0,
+      "MapField::build failed"), true);
     return false;
   }
   auto matcher = make_matcher(matcher_name, grid.get(), ndt_voxel);
   if (!matcher) {
+    emit_fault(make_fault(
+      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kCritical,
+      FaultCode::kLocMapLoadFailed, 0.0, 0.0, "make_matcher failed: " + matcher_name), true);
     return false;
   }
   const double mapbuild_cpu_ms = mapbuild_cpu.elapsed_ms();
@@ -179,7 +198,17 @@ bool LocalizerPipeline::load_map(
         hm == ZoneHashMatch::kMetaOnly)
       {
         loaded_zones = std::move(zm);
+      } else {
+        emit_fault(make_fault(
+          active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kError,
+          FaultCode::kLocSemanticZoneLoadFailed, static_cast<double>(hm), 0.0,
+          "semantic zones hash validation failed: " + eff_zones_path));
       }
+    } else {
+      emit_fault(make_fault(
+        active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kError,
+        FaultCode::kLocSemanticZoneLoadFailed, 0.0, 0.0,
+        "load_semantic_zones_file failed: " + zerr));
     }
   }
 
@@ -217,6 +246,14 @@ bool LocalizerPipeline::load_map(
     PersistedPose saved;
     if (load_persisted_pose(cfg_.pose_persist_path, field_->map_hash(), saved)) {
       pending_hypotheses_.push_back(saved.pose);
+    } else {
+      std::error_code pec;
+      if (std::filesystem::exists(cfg_.pose_persist_path, pec) && !pec) {
+        emit_fault(make_fault(
+          active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kWarn,
+          FaultCode::kLocPosePersistLoadFailed, 0.0, 0.0,
+          "persisted pose load or hash check failed"));
+      }
     }
   }
   if (!first && !keep_pose) {
@@ -234,11 +271,17 @@ bool LocalizerPipeline::register_zone_patch(
   if (zone_id.empty() || patch_grid.width <= 0 || patch_grid.height <= 0 ||
     patch_grid.resolution <= 0.0)
   {
+    emit_fault(make_fault(
+      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kError,
+      FaultCode::kLocZonePatchFailed, 0.0, 0.0, "invalid zone patch grid: " + zone_id));
     return false;
   }
   auto f = std::make_shared<MapField>();
   const double sigma = std::clamp(likelihood_sigma, 0.03, 0.50);
   if (!f->build(patch_grid, sigma, cfg_.map_max_pool_levels, cfg_.map_max_memory_mb)) {
+    emit_fault(make_fault(
+      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kError,
+      FaultCode::kLocZonePatchFailed, sigma, 0.0, "zone patch MapField::build failed: " + zone_id));
     return false;
   }
   std::lock_guard<std::mutex> lk(state_mtx_);
@@ -257,6 +300,9 @@ bool LocalizerPipeline::register_zone_patch_yaml(
   OccupancyGrid g;
   std::string err;
   if (!sloc::load_map_yaml(yaml_path, g, err)) {
+    emit_fault(make_fault(
+      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kError,
+      FaultCode::kLocZonePatchFailed, 0.0, 0.0, "zone patch yaml load failed: " + err));
     return false;
   }
   return register_zone_patch(zone_id, g, likelihood_sigma);
@@ -281,9 +327,14 @@ bool LocalizerPipeline::load_map_yaml(
   auto grid = std::make_shared<OccupancyGrid>();
   std::string err;
   if (!sloc::load_map_yaml(yaml_path, *grid, err)) {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    last_map_load_ok_ = false;
-    last_map_load_error_ = err;
+    {
+      std::lock_guard<std::mutex> lk(state_mtx_);
+      last_map_load_ok_ = false;
+      last_map_load_error_ = err;
+    }
+    emit_fault(make_fault(
+      active_scan_stamp_s_, FaultSource::kLocalizer, FaultSeverity::kCritical,
+      FaultCode::kLocMapLoadFailed, 0.0, 0.0, "load_map_yaml failed: " + err), true);
     return false;
   }
   return load_map(std::move(grid), keep_pose, zones_json_path, yaml_path);
@@ -412,9 +463,13 @@ void LocalizerPipeline::push_odom(
   double iy = 0.0;
   bool ist = false;
   std::shared_ptr<BlackboxRecorder> bb;
+  if (recorder_.is_recording()) {
+    recorder_.record_odom(stamp_s, odom_pose, vx, vy, wz);
+  }
   {
     std::lock_guard<std::mutex> slk(sensor_mtx_);
     odom_sync_.push(stamp_s, odom_pose, vx, vy, wz);
+    odom_ever_received_ = true;
     iy = imu_yaw_;
     ist = imu_started_;
     bb = blackbox_;
@@ -428,29 +483,46 @@ bool LocalizerPipeline::push_imu_gyro(
   double stamp_s, double wz, double max_dt_s, double * rejected_dt_out)
 {
   recorder_.record_imu(stamp_s, wz);
-  if (!std::isfinite(stamp_s) || !std::isfinite(wz)) {return true;}
-  std::lock_guard<std::mutex> slk(sensor_mtx_);
-  if (!imu_started_) {
-    imu_started_ = true;
-    last_imu_stamp_s_ = stamp_s;
-    last_imu_wz_ = wz;
+  if (!std::isfinite(stamp_s) || !std::isfinite(wz)) {
+    emit_fault(make_fault(
+      0.0, FaultSource::kLocalizer, FaultSeverity::kError,
+      FaultCode::kImuNonFinite, 0.0, 0.0, "non-finite IMU stamp or wz"));
     return true;
   }
-  const double dt = stamp_s - last_imu_stamp_s_;
-  if (dt <= 0.0 || (max_dt_s > 0.0 && dt > max_dt_s)) {
-    last_imu_stamp_s_ = stamp_s;
-    last_imu_wz_ = wz;
-    if (rejected_dt_out != nullptr) {
-      *rejected_dt_out = dt;
+  double rejected_dt = 0.0;
+  bool dt_rejected = false;
+  {
+    std::lock_guard<std::mutex> slk(sensor_mtx_);
+    if (!imu_started_) {
+      imu_started_ = true;
+      last_imu_stamp_s_ = stamp_s;
+      last_imu_wz_ = wz;
+      return true;
     }
+    const double dt = stamp_s - last_imu_stamp_s_;
+    if (dt <= 0.0 || (max_dt_s > 0.0 && dt > max_dt_s)) {
+      last_imu_stamp_s_ = stamp_s;
+      last_imu_wz_ = wz;
+      if (rejected_dt_out != nullptr) {
+        *rejected_dt_out = dt;
+      }
+      rejected_dt = dt;
+      dt_rejected = true;
+    } else {
+      const double prev_wz = last_imu_wz_;
+      last_imu_stamp_s_ = stamp_s;
+      last_imu_wz_ = wz;
+      imu_yaw_ += 0.5 * (prev_wz + wz) * dt;
+      pending_imu_dt_ += dt;
+      has_pending_imu_ = true;
+    }
+  }
+  if (dt_rejected) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+      FaultCode::kImuDtRejected, rejected_dt, max_dt_s, "IMU dt out of valid range"));
     return false;
   }
-  const double prev_wz = last_imu_wz_;
-  last_imu_stamp_s_ = stamp_s;
-  last_imu_wz_ = wz;
-  imu_yaw_ += 0.5 * (prev_wz + wz) * dt;
-  pending_imu_dt_ += dt;
-  has_pending_imu_ = true;
   return true;
 }
 
@@ -501,11 +573,23 @@ CoreOutput LocalizerPipeline::process_scan(
   bool odom_stale = false;
   double stale_age_s = 0.0;
   bool have_odom = false;
+  bool found = false;
+  bool ever_odom = false;
   {
     std::lock_guard<std::mutex> slk(sensor_mtx_);
-    const bool found = odom_sync_.lookup(
+    found = odom_sync_.lookup(
       stamp_s, odom_at_scan, cfg_.odom_timeout_s, odom_stale, stale_age_s);
+    ever_odom = odom_ever_received_;
     have_odom = found && !odom_stale;
+  }
+  if (odom_stale) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+      FaultCode::kOdomStale, stale_age_s, cfg_.odom_timeout_s, "odom lookup stale"), true);
+  } else if (!found && ever_odom) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+      FaultCode::kOdomUnavailable, 0.0, 0.0, "odom unavailable at scan stamp"));
   }
   return process_scan_with_odom(
     stamp_s, active_scan, have_odom, odom_at_scan, false, nullptr);
@@ -613,7 +697,24 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
   Pose2 persist_pose{};
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
-    if (!field_) {return out;}
+    if (!field_) {
+      emit_fault(make_fault(
+        stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
+        FaultCode::kLocNoMap, 0.0, 0.0, "scan received before map loaded"));
+      return out;
+    }
+    if (last_scan_stamp_s_ > -1e17 && stamp_s < last_scan_stamp_s_) {
+      emit_fault(make_fault(
+        stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+        FaultCode::kTimestampRollback, stamp_s, last_scan_stamp_s_,
+        "scan timestamp rolled back"), false, BlackboxTrigger::kNone, false);
+    }
+    last_scan_stamp_s_ = stamp_s;
+    if (scan.points.empty()) {
+      emit_fault(make_fault(
+        stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
+        FaultCode::kEmptyOrInvalidScan, 0.0, 0.0, "empty input scan"), true);
+    }
     active_scan_stamp_s_ = stamp_s;
     if (have_odom) {
       core_->on_odom(odom_at_scan);
@@ -731,6 +832,53 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
       out.pose, odom_at_scan,
       have_odom && out.state == LocState::TRACKING && out.accepted,
       out.score, out.inlier_ratio);
+    const auto cstat = calib_monitor_.status();
+    if (cstat.alarm != last_calib_alarm_) {
+      if (cstat.alarm == CalibAlarm::kOdomScaleDrift || cstat.alarm == CalibAlarm::kBoth) {
+        emit_fault(make_fault(
+          stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
+          FaultCode::kCalibOdomScaleDrift, cstat.odom_linear_scale, cstat.odom_angular_scale,
+          "online calib alarm: odom scale drift"), true);
+      }
+      if (cstat.alarm == CalibAlarm::kExtrinsicLoosened || cstat.alarm == CalibAlarm::kBoth) {
+        emit_fault(make_fault(
+          stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
+          FaultCode::kCalibExtrinsicLoosened,
+          std::hypot(cstat.extrinsic_dx_m, cstat.extrinsic_dy_m), cstat.extrinsic_dyaw_rad,
+          "online calib alarm: lidar extrinsic loosened"), true);
+      }
+      last_calib_alarm_ = cstat.alarm;
+    }
+    if (global_worker_) {
+      const std::uint64_t wd = global_worker_->dropped_count();
+      if (wd > last_worker_dropped_) {
+        emit_fault(make_fault(
+          stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+          FaultCode::kLocGlobalWorkerDropped, static_cast<double>(wd - last_worker_dropped_),
+          static_cast<double>(wd), "async global worker dropped request"));
+        last_worker_dropped_ = wd;
+      }
+    }
+    {
+      const std::uint64_t rd = recorder_.dropped_records();
+      if (rd > last_recorder_dropped_) {
+        emit_fault(make_fault(
+          stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+          FaultCode::kRecorderDropped, static_cast<double>(rd - last_recorder_dropped_),
+          static_cast<double>(rd), "slocds recorder queue full dropped records"));
+        last_recorder_dropped_ = rd;
+      }
+      const std::uint64_t rw = recorder_.write_errors();
+      if (rw > last_recorder_write_errors_) {
+        emit_fault(make_fault(
+          stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
+          FaultCode::kRecorderWriteFailed, static_cast<double>(rw - last_recorder_write_errors_),
+          static_cast<double>(rw), "slocds recorder write error"));
+        last_recorder_write_errors_ = rw;
+      }
+    }
+    record_core_output_faults(stamp_s, out, last_reported_state_);
+    last_reported_state_ = out.state;
     if (blackbox_) {
       const bool recovering = out.state == LocState::GLOBAL || out.state == LocState::LOST;
       if (recovering && (!global_capture_active_ || stamp_s < last_global_checkpoint_s_ ||
@@ -772,7 +920,12 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
     }
   }
   if (should_persist) {
-    save_persisted_pose(persist_path, persist_hash, persist_pose, stamp_s);
+    if (!save_persisted_pose(persist_path, persist_hash, persist_pose, stamp_s)) {
+      emit_fault(make_fault(
+        stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+        FaultCode::kLocPosePersistSaveFailed, 0.0, 0.0,
+        "save_persisted_pose failed: " + persist_path));
+    }
   }
   return out;
 }
@@ -880,6 +1033,17 @@ GlobalResult LocalizerPipeline::run_global_locked(
                    << " next_budget_ms=" << effective_global_budget_ms_locked();
         log_message(LogLevel::kInfo, "GLOBAL_RESULT", result_log.str());
       } else {
+        if (wres.result.timed_out) {
+          emit_fault(make_fault(
+            cur_stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+            FaultCode::kLocGlobalSearchTimeout, wres.elapsed_ms,
+            static_cast<double>(global_timeout_streak_), "async global search timed out"), true);
+        }
+        emit_fault(make_fault(
+          cur_stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
+          FaultCode::kLocGlobalSearchFailed, wres.elapsed_ms,
+          static_cast<double>(wres.result.expanded_nodes),
+          "async global search returned invalid result"), true);
         const double next_budget_ms = effective_global_budget_ms_locked();
         if (cur_stamp_s < last_global_fail_log_s_ ||
           (cur_stamp_s - last_global_fail_log_s_) >= 1.0)
@@ -921,6 +1085,18 @@ GlobalResult LocalizerPipeline::run_global_locked(
       ang_step, 8, effective_global_budget_ms_locked());
     last_sync_global_cpu_ms_ = global_cpu.elapsed_ms();
     global_timeout_streak_ = detail::timeout_streak_after_result(global_timeout_streak_, g);
+    if (g.timed_out) {
+      emit_fault(make_fault(
+        cur_stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+        FaultCode::kLocGlobalSearchTimeout, last_sync_global_cpu_ms_,
+        static_cast<double>(global_timeout_streak_), "sync global search timed out"), true);
+    }
+    if (!g.valid) {
+      emit_fault(make_fault(
+        cur_stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
+        FaultCode::kLocGlobalSearchFailed, last_sync_global_cpu_ms_,
+        static_cast<double>(g.expanded_nodes), "sync global search returned invalid result"), true);
+    }
   }
   if (!g.valid) {return out;}
 
@@ -1057,6 +1233,7 @@ PipelineDiagnostics LocalizerPipeline::diagnostics_snapshot(
   if (blackbox_) {
     diag.blackbox_dumps = blackbox_->dump_count();
   }
+  diag.total_faults = total_faults();
   if (field_) {
     diag.map_hash = field_->map_hash();
   }
@@ -1101,7 +1278,15 @@ void LocalizerPipeline::stop_control_ipc()
 
 bool LocalizerPipeline::start_recording(const std::string & out_path, std::string & err)
 {
-  return recorder_.start(out_path, err);
+  if (!recorder_.start(out_path, err)) {
+    return false;
+  }
+  recorder_.record_meta("role", "localizer");
+  const std::string mh = map_hash();
+  if (!mh.empty()) {
+    recorder_.record_meta("map_hash", mh);
+  }
+  return true;
 }
 
 void LocalizerPipeline::stop_recording()
@@ -1129,8 +1314,12 @@ std::string LocalizerPipeline::handle_control_json(const std::string & req_json)
         << ",\"match_cpu_ms\":" << d.match_cpu_ms
         << ",\"global_cpu_ms\":" << d.global_cpu_ms
         << ",\"worker_dropped\":" << d.worker_dropped
+        << ",\"blackbox_dumps\":" << d.blackbox_dumps
+        << ",\"total_faults\":" << d.total_faults
         << ",\"recording\":" << (recorder_.is_recording() ? "true" : "false")
         << ",\"recorded_scans\":" << recorder_.recorded_scans()
+        << ",\"recorded_faults\":" << recorder_.recorded_faults()
+        << ",\"recorder_dropped\":" << recorder_.dropped_records()
         << "}";
     return oss.str();
   }
@@ -1204,7 +1393,209 @@ std::string LocalizerPipeline::handle_control_json(const std::string & req_json)
     stop_recording();
     return "{\"ok\":true}";
   }
+  if (cmd == "faults") {
+    return format_faults_json();
+  }
+  if (cmd == "blackbox_trigger") {
+    std::string detail;
+    json_get_string(req_json, "detail", detail);
+    trigger_blackbox(BlackboxTrigger::kExternalRequest, detail);
+    return "{\"ok\":true}";
+  }
   return "{\"ok\":false,\"error\":\"unknown cmd: " + json_escape(cmd) + "\"}";
+}
+
+void LocalizerPipeline::trigger_blackbox(BlackboxTrigger reason, const std::string & detail)
+{
+  double stamp_s = 0.0;
+  std::shared_ptr<BlackboxRecorder> bb;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    stamp_s = active_scan_stamp_s_;
+    bb = blackbox_;
+  }
+  if (!detail.empty()) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kLocalizer, FaultSeverity::kInfo,
+      FaultCode::kLocEnterGlobal, 0.0, 0.0, detail), false, BlackboxTrigger::kNone, false);
+  }
+  if (bb) {
+    bb->trigger(stamp_s, reason);
+  }
+}
+
+std::vector<FaultEvent> LocalizerPipeline::recent_faults(std::size_t max_count) const
+{
+  std::lock_guard<std::mutex> flk(fault_mtx_);
+  std::vector<FaultEvent> out;
+  if (recent_faults_.empty() || max_count == 0u) {
+    return out;
+  }
+  const std::size_t n = std::min(max_count, recent_faults_.size());
+  out.assign(recent_faults_.end() - static_cast<std::ptrdiff_t>(n), recent_faults_.end());
+  return out;
+}
+
+std::uint64_t LocalizerPipeline::total_faults() const
+{
+  std::lock_guard<std::mutex> flk(fault_mtx_);
+  return total_faults_;
+}
+
+void LocalizerPipeline::emit_fault(
+  const FaultEvent & ev, bool trigger_blackbox_bundle,
+  BlackboxTrigger trig, bool also_blackbox)
+{
+  if (ev.code == FaultCode::kNone) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> flk(fault_mtx_);
+    ++total_faults_;
+    recent_faults_.push_back(ev);
+    while (recent_faults_.size() > 256u) {
+      recent_faults_.pop_front();
+    }
+  }
+  if (recorder_.is_recording()) {
+    recorder_.record_fault(ev);
+  }
+  if (also_blackbox && blackbox_) {
+    blackbox_->record_fault(ev, trigger_blackbox_bundle, trig);
+  }
+}
+
+void LocalizerPipeline::record_core_output_faults(
+  double stamp_s, const CoreOutput & out, LocState prev_state)
+{
+  const std::uint32_t rf = out.diag.reject_flags;
+  if ((rf & GateFlag::kInvalid) != 0u) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
+      FaultCode::kLocGateInvalid, out.score, out.inlier_ratio, "matcher invalid/non-finite"),
+      false, BlackboxTrigger::kNone, false);
+  } else {
+    if ((rf & GateFlag::kWallPhys) != 0u) {
+      emit_fault(make_fault(
+        stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
+        FaultCode::kLocGateWallPhys, out.diag.wall_visibility, out.score,
+        "wall physical visibility contradiction"), false, BlackboxTrigger::kNone, false);
+    }
+    if ((rf & GateFlag::kInlier) != 0u) {
+      emit_fault(make_fault(
+        stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+        FaultCode::kLocGateInlier, out.inlier_ratio, out.diag.raw_inlier,
+        "inlier ratio below gate"), false, BlackboxTrigger::kNone, false);
+    }
+    if ((rf & GateFlag::kScore) != 0u) {
+      emit_fault(make_fault(
+        stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+        FaultCode::kLocGateScore, out.score, out.diag.raw_score, "match score below gate"),
+        false, BlackboxTrigger::kNone, false);
+    }
+    if ((rf & GateFlag::kCov) != 0u) {
+      emit_fault(make_fault(
+        stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+        FaultCode::kLocGateCov, out.score, out.inlier_ratio, "match covariance ill-conditioned"),
+        false, BlackboxTrigger::kNone, false);
+    }
+    if ((rf & GateFlag::kMahal) != 0u) {
+      emit_fault(make_fault(
+        stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+        FaultCode::kLocGateMahal, out.diag.mahal_dist, out.score,
+        "mahalanobis distance exceeded gate"), false, BlackboxTrigger::kNone, false);
+    }
+  }
+  if (out.diag.odom_jump) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+      FaultCode::kOdomJump, out.score, out.inlier_ratio, "odom step jump detected"),
+      false, BlackboxTrigger::kNone, false);
+  }
+  if (out.diag.odom_jump_fallback) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
+      FaultCode::kLocOdomJumpFallback, out.score, out.inlier_ratio,
+      "odom jump fallback to stationary prior"), false, BlackboxTrigger::kNone, false);
+  }
+  if (out.diag.ekf_solve_failed) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
+      FaultCode::kLocEkfSolveFailed, out.score, out.diag.mahal_dist,
+      "EKF LDLT solve failed or non-finite"), false, BlackboxTrigger::kNone, false);
+  }
+  if (out.diag.ekf_update_clamped) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+      FaultCode::kLocEkfUpdateClamped, out.score, out.inlier_ratio,
+      "EKF pose update step clamped"), false, BlackboxTrigger::kNone, false);
+  }
+  if (out.diag.gyro_bias_saturated) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+      FaultCode::kGyroBiasSaturated, out.score, out.inlier_ratio,
+      "gyro bias hit clamp limit"), false, BlackboxTrigger::kNone, false);
+  }
+  if (out.diag.kidnap_triggered) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kLocalizer, FaultSeverity::kCritical,
+      FaultCode::kLocKidnapAnomalyTrigger, out.score, out.inlier_ratio,
+      "sliding anomaly window triggered GLOBAL"), false, BlackboxTrigger::kNone, false);
+  }
+  if (out.diag.global_timeout_lost) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kLocalizer, FaultSeverity::kCritical,
+      FaultCode::kLocGlobalTimeoutEscalatedLost, out.score, out.inlier_ratio,
+      "GLOBAL timed out without recovery -> LOST"), false, BlackboxTrigger::kNone, false);
+  }
+  const bool initialized = prev_state != LocState::UNINIT;
+  if (initialized && out.state == LocState::DEGRADED && prev_state != LocState::DEGRADED) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+      FaultCode::kLocEnterDegraded, static_cast<double>(out.reject_streak), out.score,
+      "state transition -> DEGRADED"), false, BlackboxTrigger::kNone, false);
+  } else if (initialized && out.state == LocState::LOST && prev_state != LocState::LOST) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kLocalizer, FaultSeverity::kCritical,
+      FaultCode::kLocEnterLost, static_cast<double>(out.reject_streak), out.score,
+      "state transition -> LOST"), false, BlackboxTrigger::kNone, false);
+  } else if (initialized && out.state == LocState::GLOBAL && prev_state != LocState::GLOBAL) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
+      FaultCode::kLocEnterGlobal, static_cast<double>(out.reject_streak), out.score,
+      "state transition -> GLOBAL"), false, BlackboxTrigger::kNone, false);
+  }
+  if (cfg_.blackbox.reject_streak_trigger > 0 &&
+    out.reject_streak >= cfg_.blackbox.reject_streak_trigger)
+  {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
+      FaultCode::kLocRejectStreak, static_cast<double>(out.reject_streak),
+      static_cast<double>(cfg_.blackbox.reject_streak_trigger),
+      "reject streak threshold reached"), false, BlackboxTrigger::kNone, false);
+  }
+}
+
+std::string LocalizerPipeline::format_faults_json() const
+{
+  const auto list = recent_faults(64u);
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(4)
+      << "{\"ok\":true,\"total_faults\":" << total_faults()
+      << ",\"faults\":[";
+  for (std::size_t i = 0; i < list.size(); ++i) {
+    const auto & f = list[i];
+    if (i > 0u) {oss << ",";}
+    oss << "{\"stamp_s\":" << f.stamp_s
+        << ",\"source\":\"" << fault_source_name(f.source) << "\""
+        << ",\"severity\":\"" << fault_severity_name(f.severity) << "\""
+        << ",\"code\":\"" << fault_code_name(f.code) << "\""
+        << ",\"v1\":" << f.value1
+        << ",\"v2\":" << f.value2
+        << ",\"detail\":\"" << json_escape(f.detail_str()) << "\"}";
+  }
+  oss << "]}";
+  return oss.str();
 }
 
 }  // namespace sloc

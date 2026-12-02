@@ -87,6 +87,7 @@ struct PipelineDiagnostics
   std::uint64_t worker_completed{0};
   std::uint64_t worker_dropped{0};
   std::size_t blackbox_dumps{0};
+  std::uint64_t total_faults{0};
   std::string map_hash;
   std::string active_zones;
   std::string active_patch_zone;
@@ -130,6 +131,11 @@ public:
   void stop_control_ipc();
   bool start_recording(const std::string & out_path, std::string & err);
   void stop_recording();
+  void trigger_blackbox(
+    BlackboxTrigger reason = BlackboxTrigger::kExternalRequest,
+    const std::string & detail = "");
+  std::vector<FaultEvent> recent_faults(std::size_t max_count = 64u) const;
+  std::uint64_t total_faults() const;
 
   bool load_map_yaml(
     const std::string & yaml_path, bool keep_pose = true,
@@ -249,6 +255,25 @@ private:
   bool global_capture_active_{false};
   double last_global_checkpoint_s_{0.0};
   double last_global_fail_log_s_{-1e18};
+  void emit_fault(
+    const FaultEvent & ev,
+    bool trigger_blackbox = false,
+    BlackboxTrigger trig = BlackboxTrigger::kNone,
+    bool also_blackbox = true);
+  void record_core_output_faults(
+    double stamp_s, const CoreOutput & out, LocState prev_state);
+  std::string format_faults_json() const;
+
+  mutable std::mutex fault_mtx_;
+  std::deque<FaultEvent> recent_faults_;
+  std::uint64_t total_faults_{0};
+  double last_scan_stamp_s_{-1e18};
+  LocState last_reported_state_{LocState::UNINIT};
+  CalibAlarm last_calib_alarm_{CalibAlarm::kNone};
+  std::uint64_t last_worker_dropped_{0};
+  std::uint64_t last_recorder_dropped_{0};
+  std::uint64_t last_recorder_write_errors_{0};
+  bool odom_ever_received_{false};
   double last_match_cpu_ms_{0.0};
   double last_sync_global_cpu_ms_{0.0};
   double last_mapbuild_cpu_ms_{0.0};

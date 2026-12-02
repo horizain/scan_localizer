@@ -26,8 +26,10 @@ from typing import List, Optional, Tuple
 
 MAGIC = b'SLOCBB01'
 FORMAT_VERSION = 1
+SUPPORTED_VERSIONS = (1, 2)
 MAX_BUNDLE_ODOMS = 200000
 MAX_BUNDLE_SCANS = 50000
+MAX_BUNDLE_FAULTS = 10000
 MAX_SCAN_POINTS = 512
 
 TRIGGER_NAMES = {
@@ -38,6 +40,90 @@ TRIGGER_NAMES = {
     4: 'REJECT_STREAK',
     5: 'EXTERNAL_REQUEST',
     6: 'GLOBAL_CHECKPOINT',
+    7: 'ENTER_DEGRADED',
+    8: 'SENSOR_ANOMALY',
+    9: 'CALIB_ALARM',
+    10: 'GLOBAL_FAILURE',
+    11: 'MAP_MATCH_FAILURE',
+    12: 'MAP_WRITE_GUARD',
+    13: 'MAP_LOOP_ANOMALY',
+    14: 'IO_OR_SYSTEM_ERROR',
+}
+
+FAULT_SOURCE_NAMES = {
+    0: 'SYSTEM',
+    1: 'LOCALIZER',
+    2: 'MAPPER',
+}
+
+FAULT_SEVERITY_NAMES = {
+    0: 'INFO',
+    1: 'WARN',
+    2: 'ERROR',
+    3: 'CRITICAL',
+}
+
+FAULT_CODE_NAMES = {
+    0: 'NONE',
+    1: 'EMPTY_OR_INVALID_SCAN',
+    2: 'TIMESTAMP_ROLLBACK',
+    3: 'ODOM_UNAVAILABLE',
+    4: 'ODOM_STALE',
+    5: 'ODOM_JUMP',
+    6: 'IMU_NON_FINITE',
+    7: 'IMU_DT_REJECTED',
+    8: 'GYRO_BIAS_SATURATED',
+    9: 'CALIB_ODOM_SCALE_DRIFT',
+    10: 'CALIB_EXTRINSIC_LOOSENED',
+    11: 'RECORDER_DROPPED',
+    12: 'RECORDER_WRITE_FAILED',
+    13: 'BLACKBOX_SNAPSHOT_DROPPED',
+    14: 'BLACKBOX_WRITE_FAILED',
+    100: 'LOC_NO_MAP',
+    101: 'LOC_MAP_LOAD_FAILED',
+    102: 'LOC_SEMANTIC_ZONE_LOAD_FAILED',
+    103: 'LOC_ZONE_PATCH_FAILED',
+    104: 'LOC_POSE_PERSIST_SAVE_FAILED',
+    105: 'LOC_POSE_PERSIST_LOAD_FAILED',
+    106: 'LOC_GATE_INVALID',
+    107: 'LOC_GATE_INLIER',
+    108: 'LOC_GATE_SCORE',
+    109: 'LOC_GATE_WALL_PHYS',
+    110: 'LOC_GATE_COV',
+    111: 'LOC_GATE_MAHAL',
+    112: 'LOC_REJECT_STREAK',
+    113: 'LOC_ENTER_DEGRADED',
+    114: 'LOC_ENTER_LOST',
+    115: 'LOC_ENTER_GLOBAL',
+    116: 'LOC_KIDNAP_ANOMALY_TRIGGER',
+    117: 'LOC_GLOBAL_SEARCH_FAILED',
+    118: 'LOC_GLOBAL_SEARCH_TIMEOUT',
+    119: 'LOC_GLOBAL_WORKER_DROPPED',
+    120: 'LOC_GLOBAL_TIMEOUT_ESCALATED_LOST',
+    121: 'LOC_EKF_UPDATE_CLAMPED',
+    122: 'LOC_EKF_SOLVE_FAILED',
+    123: 'LOC_ODOM_JUMP_FALLBACK',
+    200: 'MAP_MATCH_FAILED',
+    201: 'MAP_MATCH_LOW_SCORE',
+    202: 'MAP_MATCH_LOW_INLIER',
+    203: 'MAP_MATCH_LOW_OVERLAP',
+    204: 'MAP_MATCH_FAILURE_STREAK',
+    205: 'MAP_ANOMALOUS_ROT_JUMP',
+    206: 'MAP_RAPID_TURN_WRITE_GUARD',
+    207: 'MAP_WRITE_BLOCKED',
+    208: 'MAP_PRIOR_FUSION_SOLVE_FAILED',
+    209: 'MAP_INTENSITY_MULTIPEAK_ABSTAIN',
+    210: 'MAP_INTENSITY_LOOP_BLOCKED_BY_OBS',
+    211: 'MAP_LOCAL_LOOP_PCM_REJECTED',
+    212: 'MAP_GLOBAL_LOOP_CONSISTENCY_REJECTED',
+    213: 'MAP_LOOP_WORKER_DROPPED',
+    214: 'MAP_POSE_GRAPH_NOT_CONVERGED',
+    215: 'MAP_SAVE_MAP_FAILED',
+    216: 'MAP_SAVE_ROI_PATCH_FAILED',
+    217: 'MAP_SAVE_SESSION_FAILED',
+    218: 'MAP_LOAD_SESSION_FAILED',
+    219: 'MAP_ASYNC_FINALIZE_TIMEOUT',
+    220: 'MAP_CONTINUOUS_TIME_FAILED',
 }
 
 STATE_NAMES = {
@@ -95,6 +181,31 @@ class ScanRecord:
 
 
 @dataclass
+class FaultRecord:
+    """Single structured fault event stored in a v2 .slocbb bundle."""
+
+    stamp_s: float
+    source: int
+    severity: int
+    code: int
+    value1: float
+    value2: float
+    detail: str
+
+    @property
+    def source_name(self) -> str:
+        return FAULT_SOURCE_NAMES.get(self.source, f'SRC({self.source})')
+
+    @property
+    def severity_name(self) -> str:
+        return FAULT_SEVERITY_NAMES.get(self.severity, f'SEV({self.severity})')
+
+    @property
+    def code_name(self) -> str:
+        return FAULT_CODE_NAMES.get(self.code, f'CODE({self.code})')
+
+
+@dataclass
 class BlackboxBundle:
     """Parsed .slocbb accident/fault blackbox bundle."""
 
@@ -102,6 +213,11 @@ class BlackboxBundle:
     reason: int
     odoms: List[OdomRecord]
     scans: List[ScanRecord]
+    faults: Optional[List[FaultRecord]] = None
+
+    def __post_init__(self) -> None:
+        if self.faults is None:
+            self.faults = []
 
     @property
     def reason_name(self) -> str:
@@ -129,7 +245,7 @@ def load_slocbb(path: str) -> BlackboxBundle:
     magic, version, trig_s, reason, n_odoms, n_scans = struct.unpack_from(header_fmt, data, 0)
     if magic != MAGIC:
         raise ValueError(f'Invalid magic {magic!r}, expected {MAGIC!r}')
-    if version != FORMAT_VERSION:
+    if version not in SUPPORTED_VERSIONS:
         raise ValueError(f'Unsupported .slocbb format version {version}')
     if n_odoms > MAX_BUNDLE_ODOMS or n_scans > MAX_BUNDLE_SCANS:
         raise ValueError(f'Bundle record counts out of bounds: odoms={n_odoms}, scans={n_scans}')
@@ -186,7 +302,40 @@ def load_slocbb(path: str) -> BlackboxBundle:
                 points=pts,
             )
         )
-    return BlackboxBundle(trigger_stamp_s=trig_s, reason=reason, odoms=odoms, scans=scans)
+    faults: List[FaultRecord] = []
+    if version >= 2:
+        if offset + 4 > len(data):
+            raise ValueError('Truncated .slocbb v2 file while reading fault count')
+        (n_faults,) = struct.unpack_from('<I', data, offset)
+        offset += 4
+        if n_faults > MAX_BUNDLE_FAULTS:
+            raise ValueError(f'Fault count {n_faults} exceeds limit {MAX_BUNDLE_FAULTS}')
+        fault_fmt = '<dBBHddH'
+        fault_size = struct.calcsize(fault_fmt)
+        for _ in range(n_faults):
+            if offset + fault_size > len(data):
+                raise ValueError('Truncated .slocbb v2 file while reading fault header')
+            fvals = struct.unpack_from(fault_fmt, data, offset)
+            offset += fault_size
+            dlen = fvals[6]
+            if offset + dlen > len(data):
+                raise ValueError('Truncated .slocbb v2 file while reading fault detail')
+            detail = data[offset:offset + dlen].decode('utf-8', errors='replace')
+            offset += dlen
+            faults.append(
+                FaultRecord(
+                    stamp_s=fvals[0],
+                    source=fvals[1],
+                    severity=fvals[2],
+                    code=fvals[3],
+                    value1=fvals[4],
+                    value2=fvals[5],
+                    detail=detail,
+                )
+            )
+    return BlackboxBundle(
+        trigger_stamp_s=trig_s, reason=reason, odoms=odoms, scans=scans, faults=faults
+    )
 
 
 def find_trigger_frame_index(bundle: BlackboxBundle) -> int:
@@ -231,6 +380,13 @@ def format_summary(bundle: BlackboxBundle, window_frames: int = 8) -> str:
         lines.append(f'Reject Causes  : {fl_str}')
     else:
         lines.append('Reject Causes  : none')
+
+    if bundle.faults:
+        fc: Counter = Counter(f.code_name for f in bundle.faults)
+        fc_str = ', '.join(f'{k}={v}' for k, v in fc.most_common())
+        lines.append(f'Fault Events   : {len(bundle.faults)} ({fc_str})')
+    else:
+        lines.append('Fault Events   : 0')
 
     trig_idx = find_trigger_frame_index(bundle)
     if trig_idx >= 0:

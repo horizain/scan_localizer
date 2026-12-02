@@ -873,6 +873,7 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
         manual_global_ = false;
         global_fail_streak_ = 0;
         out.state = state_;
+        out.diag.global_timeout_lost = true;
       }
     }
     return true;
@@ -956,6 +957,7 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
       manual_global_ = false;
       global_fail_streak_ = 0;
       out.state = state_;
+      out.diag.global_timeout_lost = true;
     }
   }
   return true;

@@ -98,6 +98,24 @@ class InspectBlackboxTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ib.load_slocbb(trunc)
 
+    def test_v2_bundle_with_fault_events(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bb_path = os.path.join(tmp, 'fault_v2.slocbb')
+            detail = b'odom stale > 1.0s'
+            with open(bb_path, 'wb') as f:
+                f.write(struct.pack('<8sIdBII', b'SLOCBB01', 2, 20.0, 8, 0, 0))
+                f.write(struct.pack('<I', 1))
+                f.write(struct.pack('<dBBHddH', 20.0, 1, 1, 4, 1.5, 1.0, len(detail)))
+                f.write(detail)
+
+            bundle = ib.load_slocbb(bb_path)
+            self.assertEqual(bundle.reason_name, 'SENSOR_ANOMALY')
+            self.assertEqual(len(bundle.faults), 1)
+            self.assertEqual(bundle.faults[0].code_name, 'ODOM_STALE')
+            self.assertEqual(bundle.faults[0].detail, 'odom stale > 1.0s')
+            summary = ib.format_summary(bundle)
+            self.assertIn('ODOM_STALE=1', summary)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -767,6 +767,8 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   out.diag.short_ratio = obs.short_ratio;
   out.diag.frontier_ratio = obs.frontier_ratio;
   out.diag.mahal_dist = mahal_val;
+  out.diag.odom_jump = odom_jump;
+  out.diag.odom_jump_fallback = odom_jump_fallback;
 
   const bool accept = mr_finite && gate_wall && gate_inlier && gate_score &&
     gate_mahal && gate_cov;
@@ -794,11 +796,13 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
           scale_xy = cfg_.max_update_trans / tn;
           dx(0) *= scale_xy;
           dx(1) *= scale_xy;
+          out.diag.ekf_update_clamped = true;
         }
       }
       if (cfg_.max_update_rot > 0.0 && std::abs(dx(2)) > cfg_.max_update_rot) {
         scale_th = cfg_.max_update_rot / std::abs(dx(2));
         dx(2) *= scale_th;
+        out.diag.ekf_update_clamped = true;
       }
 
       last_pose_ = Pose2(
@@ -806,7 +810,11 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
         pred.y + dx(1),
         wrap_angle(pred.theta + dx(2)));
       const double max_b = std::max(0.0, cfg_.max_gyro_bias);
-      const double next_b = std::clamp(gyro_bias_ + dx(3), -max_b, max_b);
+      const double raw_next_b = gyro_bias_ + dx(3);
+      const double next_b = std::clamp(raw_next_b, -max_b, max_b);
+      if (max_b > 0.0 && std::abs(raw_next_b) > max_b + 1e-9) {
+        out.diag.gyro_bias_saturated = true;
+      }
       double scale_b = 1.0;
       if (std::abs(dx(3)) > 1e-12) {
         scale_b = std::clamp((next_b - gyro_bias_) / dx(3), 0.0, 1.0);
@@ -848,6 +856,7 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
       first_fix_ = true;
       return out;
     }
+    out.diag.ekf_solve_failed = true;
   }
 
   // ---------- 拒绝分支：纯预测外推 + 状态降级 + 多假设/绑架检测 ----------
@@ -896,6 +905,7 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
     anomaly_count() >= cfg_.anomaly_bad_threshold)
   {
     state_ = LocState::GLOBAL;
+    out.diag.kidnap_triggered = true;
     manual_global_ = false;
     reject_streak_ = 0;
     global_fail_streak_ = 0;

@@ -38,7 +38,7 @@ class ScanSlamCtlTest(unittest.TestCase):
                     srv.bind(sock_path)
                     srv.listen(2)
                     srv.settimeout(3.0)
-                    for _ in range(2):
+                    for _ in range(4):
                         conn, _ = srv.accept()
                         with conn:
                             line = conn.recv(4096).decode('utf-8').strip()
@@ -62,13 +62,21 @@ class ScanSlamCtlTest(unittest.TestCase):
                 '--roi', '1.0,5.0,2.0,6.0', '--res', '0.02', '--out', '/tmp/p',
             ])
             self.assertEqual(rc2, 0)
+
+            rc3 = ctl.main(['--sock', sock_path, 'faults'])
+            self.assertEqual(rc3, 0)
+            rc4 = ctl.main(['--sock', sock_path, 'blackbox-trigger', '--detail', 'test_btn'])
+            self.assertEqual(rc4, 0)
             t.join(timeout=2.0)
 
-            self.assertEqual(len(received), 2)
+            self.assertEqual(len(received), 4)
             self.assertEqual(received[0]['cmd'], 'status')
             self.assertEqual(received[1]['cmd'], 'export_patch')
             self.assertAlmostEqual(received[1]['min_x'], 1.0)
             self.assertAlmostEqual(received[1]['res'], 0.02)
+            self.assertEqual(received[2]['cmd'], 'faults')
+            self.assertEqual(received[3]['cmd'], 'blackbox_trigger')
+            self.assertEqual(received[3]['detail'], 'test_btn')
 
 
 if __name__ == '__main__':

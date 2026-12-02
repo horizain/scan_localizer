@@ -76,3 +76,5 @@ scan_mapper:
     final_map_reproject: false
     loop_worker_cpu_affinity: []
     loop_worker_nice: 10
+    blackbox_enabled: false
+    blackbox_output_dir: "/tmp/scan_mapper_blackbox"

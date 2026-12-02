@@ -30,6 +30,13 @@ MapperPipeline::MapperPipeline(MapperPipelineConfig cfg)
   core_(cfg_.core),
   loop_worker_(cfg_.loop_worker)
 {
+  if (cfg_.blackbox.enabled) {
+    BlackboxConfig bb_cfg = cfg_.blackbox;
+    if (bb_cfg.role.empty() || bb_cfg.role == "localizer") {
+      bb_cfg.role = "mapper";
+    }
+    blackbox_ = std::make_shared<BlackboxRecorder>(bb_cfg);
+  }
   if (!cfg_.control_socket_path.empty()) {
     std::string ipc_err;
     static_cast<void>(start_control_ipc(cfg_.control_socket_path, ipc_err));
@@ -41,42 +48,71 @@ MapperPipeline::~MapperPipeline()
   stop_control_ipc();
   stop_recording();
   loop_worker_.invalidate();
+  blackbox_.reset();
 }
 
 void MapperPipeline::push_odom(
   double stamp_s, const Pose2 & odom_pose, double vx, double vy, double wz)
 {
-  std::lock_guard<std::mutex> lk(sensor_mtx_);
-  odom_sync_.push(stamp_s, odom_pose, vx, vy, wz);
+  if (recorder_.is_recording()) {
+    recorder_.record_odom(stamp_s, odom_pose, vx, vy, wz);
+  }
+  bool has_imu = false;
+  double imu_dy = 0.0;
+  {
+    std::lock_guard<std::mutex> lk(sensor_mtx_);
+    odom_sync_.push(stamp_s, odom_pose, vx, vy, wz);
+    odom_ever_received_ = true;
+    has_imu = has_last_imu_;
+    imu_dy = pending_imu_dyaw_;
+  }
+  if (blackbox_) {
+    blackbox_->record_odom(stamp_s, odom_pose, imu_dy, has_imu);
+  }
 }
 
 bool MapperPipeline::push_imu_gyro(double stamp_s, double wz)
 {
   recorder_.record_imu(stamp_s, wz);
   if (!std::isfinite(stamp_s) || !std::isfinite(wz)) {
+    emit_fault(make_fault(
+      0.0, FaultSource::kMapper, FaultSeverity::kError,
+      FaultCode::kImuNonFinite, 0.0, 0.0, "non-finite IMU stamp or wz"));
     return false;
   }
-  std::lock_guard<std::mutex> lk(sensor_mtx_);
-  imu_gyro_ring_.push_back({stamp_s, wz});
-  while (imu_gyro_ring_.size() > 512u ||
-    (!imu_gyro_ring_.empty() && (stamp_s - imu_gyro_ring_.front().stamp_s) > 2.0))
+  double rejected_dt = 0.0;
+  bool dt_rejected = false;
   {
-    imu_gyro_ring_.pop_front();
-  }
-  if (!has_last_imu_) {
-    has_last_imu_ = true;
+    std::lock_guard<std::mutex> lk(sensor_mtx_);
+    imu_gyro_ring_.push_back({stamp_s, wz});
+    while (imu_gyro_ring_.size() > 512u ||
+      (!imu_gyro_ring_.empty() && (stamp_s - imu_gyro_ring_.front().stamp_s) > 2.0))
+    {
+      imu_gyro_ring_.pop_front();
+    }
+    if (!has_last_imu_) {
+      has_last_imu_ = true;
+      last_imu_stamp_s_ = stamp_s;
+      last_imu_wz_ = wz;
+      return true;
+    }
+    const double dt = stamp_s - last_imu_stamp_s_;
     last_imu_stamp_s_ = stamp_s;
     last_imu_wz_ = wz;
-    return true;
+    if (dt <= 0.0 || dt > cfg_.max_imu_dt_s) {
+      rejected_dt = dt;
+      dt_rejected = true;
+    } else {
+      pending_imu_dyaw_ += wz * dt;
+      pending_imu_dt_ += dt;
+    }
   }
-  const double dt = stamp_s - last_imu_stamp_s_;
-  last_imu_stamp_s_ = stamp_s;
-  last_imu_wz_ = wz;
-  if (dt <= 0.0 || dt > cfg_.max_imu_dt_s) {
+  if (dt_rejected) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+      FaultCode::kImuDtRejected, rejected_dt, cfg_.max_imu_dt_s, "IMU dt out of valid range"));
     return false;
   }
-  pending_imu_dyaw_ += wz * dt;
-  pending_imu_dt_ += dt;
   return true;
 }
 
@@ -87,6 +123,11 @@ int MapperPipeline::drain_and_apply_async_loops_locked()
     return 0;
   }
   const int applied = core_.applyAsyncLoopResults(results);
+  const std::uint32_t async_flags = core_.lastAsyncLoopFaultFlags();
+  if (async_flags != MapFaultFlag::kNone) {
+    const double stamp = (last_scan_stamp_s_ > -1e17) ? last_scan_stamp_s_ : 0.0;
+    emit_map_fault_flags(stamp, async_flags, nullptr);
+  }
   if (applied > 0 && has_last_scan_odom_) {
     map_to_odom_ = core_.currentPose() * last_scan_odom_.inverse();
   }
@@ -99,14 +140,27 @@ MapperUpdate MapperPipeline::process_scan(
   const std::vector<double> & rel_times_s)
 {
   bool have_odom = false;
+  bool found = false;
+  bool stale = false;
+  double age_s = 0.0;
+  bool ever_odom = false;
   Pose2 odom_at_scan{};
   {
     std::lock_guard<std::mutex> lk(sensor_mtx_);
-    bool stale = false;
-    double age_s = 0.0;
-    if (odom_sync_.lookup(stamp_s, odom_at_scan, cfg_.odom_timeout_s, stale, age_s)) {
+    ever_odom = odom_ever_received_;
+    found = odom_sync_.lookup(stamp_s, odom_at_scan, cfg_.odom_timeout_s, stale, age_s);
+    if (found) {
       have_odom = !stale;
     }
+  }
+  if (stale) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+      FaultCode::kOdomStale, age_s, cfg_.odom_timeout_s, "mapper odom lookup stale"), true);
+  } else if (!found && ever_odom) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+      FaultCode::kOdomUnavailable, 0.0, 0.0, "mapper odom unavailable at scan stamp"));
   }
   return process_scan_with_odom(stamp_s, scan, have_odom, odom_at_scan, rel_times_s);
 }
@@ -123,6 +177,13 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
   }
   const ScopedThreadName scoped_name("smap_match");
   std::lock_guard<std::mutex> state_lk(state_mtx_);
+  if (last_scan_stamp_s_ > -1e17 && stamp_s < last_scan_stamp_s_) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+      FaultCode::kTimestampRollback, stamp_s, last_scan_stamp_s_,
+      "mapper scan timestamp rolled back"));
+  }
+  last_scan_stamp_s_ = stamp_s;
 
   // 1. 消费上一批后台异步闭环结果
   const int async_applied = drain_and_apply_async_loops_locked();
@@ -196,11 +257,82 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
       deskew_scan(scan, rel_times_s, vx, vy, wz)) :
     scan);
 
+  const bool ct_attempted =
+    cfg_.core.use_continuous_time_frontend &&
+    !rel_times_s.empty() && rel_times_s.size() == scan.points.size() &&
+    core_.numKeyframes() >= 2u;
   const ThreadCpuTimer match_cpu;
   MapperUpdate upd = core_.processScanWithDelta(stamp_s, active_scan, odom_delta, have_delta);
   last_match_cpu_ms_ = match_cpu.elapsed_ms();
   upd.new_loop_closures += async_applied;
   upd.total_loop_closures = static_cast<int>(core_.numLoopClosures());
+  if (ct_attempted && !used_ct) {
+    upd.fault_flags |= MapFaultFlag::kContinuousTimeFailed;
+  }
+  if (upd.fault_flags != MapFaultFlag::kNone) {
+    emit_map_fault_flags(stamp_s, upd.fault_flags, &upd);
+  }
+  if (cfg_.match_failure_streak_trigger > 0 &&
+    upd.consecutive_match_failures >= cfg_.match_failure_streak_trigger)
+  {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kError,
+      FaultCode::kMapMatchFailureStreak,
+      static_cast<double>(upd.consecutive_match_failures),
+      static_cast<double>(cfg_.match_failure_streak_trigger),
+      "mapper consecutive match failure streak"), true);
+  }
+  {
+    const auto cstat = core_.onlineCalibStatus();
+    if (cstat.alarm != last_calib_alarm_) {
+      if (cstat.alarm == CalibAlarm::kOdomScaleDrift || cstat.alarm == CalibAlarm::kBoth) {
+        emit_fault(make_fault(
+          stamp_s, FaultSource::kMapper, FaultSeverity::kError,
+          FaultCode::kCalibOdomScaleDrift, cstat.odom_linear_scale, cstat.odom_angular_scale,
+          "mapper online calib alarm: odom scale drift"), true);
+      }
+      if (cstat.alarm == CalibAlarm::kExtrinsicLoosened || cstat.alarm == CalibAlarm::kBoth) {
+        emit_fault(make_fault(
+          stamp_s, FaultSource::kMapper, FaultSeverity::kError,
+          FaultCode::kCalibExtrinsicLoosened,
+          std::hypot(cstat.extrinsic_dx_m, cstat.extrinsic_dy_m), cstat.extrinsic_dyaw_rad,
+          "mapper online calib alarm: lidar extrinsic loosened"), true);
+      }
+      last_calib_alarm_ = cstat.alarm;
+    }
+  }
+  {
+    const std::uint64_t wd = loop_worker_.dropped_count();
+    if (wd > last_worker_dropped_) {
+      emit_fault(make_fault(
+        stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+        FaultCode::kMapLoopWorkerDropped, static_cast<double>(wd - last_worker_dropped_),
+        static_cast<double>(wd), "async loop worker dropped job"));
+      last_worker_dropped_ = wd;
+    }
+    const std::uint64_t rd = recorder_.dropped_records();
+    if (rd > last_recorder_dropped_) {
+      emit_fault(make_fault(
+        stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+        FaultCode::kRecorderDropped, static_cast<double>(rd - last_recorder_dropped_),
+        static_cast<double>(rd), "slocds recorder queue full dropped records"));
+      last_recorder_dropped_ = rd;
+    }
+    const std::uint64_t rw = recorder_.write_errors();
+    if (rw > last_recorder_write_errors_) {
+      emit_fault(make_fault(
+        stamp_s, FaultSource::kMapper, FaultSeverity::kError,
+        FaultCode::kRecorderWriteFailed, static_cast<double>(rw - last_recorder_write_errors_),
+        static_cast<double>(rw), "slocds recorder write error"));
+      last_recorder_write_errors_ = rw;
+    }
+  }
+  if (blackbox_) {
+    blackbox_->record_mapper_scan(
+      stamp_s, active_scan, upd.pose, upd.match_accepted, upd.match_score,
+      upd.match_inlier_ratio, upd.known_overlap_ratio, upd.consecutive_match_failures,
+      upd.fault_flags, upd.map_write_allowed);
+  }
 
   if (has_last_scan_odom_) {
     map_to_odom_ = core_.currentPose() * last_scan_odom_.inverse();
@@ -226,9 +358,22 @@ bool MapperPipeline::wait_async_idle(int timeout_ms)
 {
   const bool idle = loop_worker_.wait_idle(timeout_ms);
   std::lock_guard<std::mutex> lk(state_mtx_);
+  const double stamp = (last_scan_stamp_s_ > -1e17) ? last_scan_stamp_s_ : 0.0;
+  if (!idle) {
+    emit_fault(make_fault(
+      stamp, FaultSource::kMapper, FaultSeverity::kError,
+      FaultCode::kMapAsyncFinalizeTimeout, static_cast<double>(timeout_ms), 0.0,
+      "wait_async_idle timed out"), true);
+  }
   (void)drain_and_apply_async_loops_locked();
   if (core_.numLoopClosures() > 0u) {
-    (void)core_.optimizeGraph();
+    const PoseGraphStats stats = core_.optimizeGraph();
+    if (!stats.converged) {
+      emit_fault(make_fault(
+        stamp, FaultSource::kMapper, FaultSeverity::kError,
+        FaultCode::kMapPoseGraphNotConverged, stats.initial_cost, stats.final_cost,
+        "pose graph did not converge during wait_async_idle"), true);
+    }
     if (has_last_scan_odom_) {
       map_to_odom_ = core_.currentPose() * last_scan_odom_.inverse();
     }
@@ -302,8 +447,15 @@ bool MapperPipeline::save_roi_patch_map(
   double resolution_m, std::string & err, double margin_m)
 {
   std::lock_guard<std::mutex> lk(state_mtx_);
-  return core_.saveRoiPatchMapYaml(
+  const bool ok = core_.saveRoiPatchMapYaml(
     base_path, min_x, max_x, min_y, max_y, resolution_m, err, margin_m);
+  if (!ok) {
+    const double stamp = (last_scan_stamp_s_ > -1e17) ? last_scan_stamp_s_ : 0.0;
+    emit_fault(make_fault(
+      stamp, FaultSource::kMapper, FaultSeverity::kError,
+      FaultCode::kMapSaveRoiPatchFailed, resolution_m, 0.0, err));
+  }
+  return ok;
 }
 
 bool MapperPipeline::finalize_and_save_map(
@@ -316,11 +468,20 @@ bool MapperPipeline::finalize_and_save_map(
   }
   std::lock_guard<std::mutex> lk(state_mtx_);
   (void)drain_and_apply_async_loops_locked();
+  const double stamp = (last_scan_stamp_s_ > -1e17) ? last_scan_stamp_s_ : 0.0;
   if (!idle) {
     err = "MapperPipeline::finalize_and_save_map: timed out waiting for pending async loop work";
+    emit_fault(make_fault(
+      stamp, FaultSource::kMapper, FaultSeverity::kError,
+      FaultCode::kMapSaveMapFailed, static_cast<double>(wait_timeout_ms), 0.0, err), true);
     return false;
   }
   const bool ok = core_.saveMapYaml(base_path, err);
+  if (!ok) {
+    emit_fault(make_fault(
+      stamp, FaultSource::kMapper, FaultSeverity::kError,
+      FaultCode::kMapSaveMapFailed, 0.0, 0.0, err), true);
+  }
   if (ok && has_last_scan_odom_) {
     map_to_odom_ = core_.currentPose() * last_scan_odom_.inverse();
   }
@@ -337,17 +498,33 @@ bool MapperPipeline::save_session(
   }
   std::lock_guard<std::mutex> lk(state_mtx_);
   (void)drain_and_apply_async_loops_locked();
+  const double stamp = (last_scan_stamp_s_ > -1e17) ? last_scan_stamp_s_ : 0.0;
   if (!idle) {
     err = "MapperPipeline::save_session: timed out waiting for pending async loop work";
+    emit_fault(make_fault(
+      stamp, FaultSource::kMapper, FaultSeverity::kError,
+      FaultCode::kMapSaveSessionFailed, static_cast<double>(wait_timeout_ms), 0.0, err), true);
     return false;
   }
   if (core_.numLoopClosures() > 0u) {
-    (void)core_.optimizeGraph();
+    const PoseGraphStats stats = core_.optimizeGraph();
+    if (!stats.converged) {
+      emit_fault(make_fault(
+        stamp, FaultSource::kMapper, FaultSeverity::kError,
+        FaultCode::kMapPoseGraphNotConverged, stats.initial_cost, stats.final_cost,
+        "pose graph did not converge during save_session"), true);
+    }
     if (has_last_scan_odom_) {
       map_to_odom_ = core_.currentPose() * last_scan_odom_.inverse();
     }
   }
-  return core_.saveSession(ssmap_path, err);
+  const bool ok = core_.saveSession(ssmap_path, err);
+  if (!ok) {
+    emit_fault(make_fault(
+      stamp, FaultSource::kMapper, FaultSeverity::kError,
+      FaultCode::kMapSaveSessionFailed, 0.0, 0.0, err), true);
+  }
+  return ok;
 }
 
 bool MapperPipeline::load_session(
@@ -371,6 +548,9 @@ bool MapperPipeline::load_session(
   last_mapbuild_cpu_us_.store(0u, std::memory_order_release);
   if (!core_.loadSession(ssmap_path, err, resume_pose_hint, has_resume_hint)) {
     map_to_odom_ = Pose2{};
+    emit_fault(make_fault(
+      0.0, FaultSource::kMapper, FaultSeverity::kError,
+      FaultCode::kMapLoadSessionFailed, 0.0, 0.0, err), true);
     return false;
   }
   map_to_odom_ = core_.currentPose();
@@ -444,6 +624,8 @@ MapperPipelineDiagnostics MapperPipeline::diagnostics() const
   d.online_calib = core_.onlineCalibStatus();
   d.ct_time_offset_s = core_.continuousTimeOffsetS();
   d.intensity_diag = core_.intensityDiagnostics();
+  d.blackbox_dumps = blackbox_ ? blackbox_->dump_count() : 0u;
+  d.total_faults = total_faults();
   return d;
 }
 
@@ -463,7 +645,11 @@ void MapperPipeline::stop_control_ipc()
 
 bool MapperPipeline::start_recording(const std::string & out_path, std::string & err)
 {
-  return recorder_.start(out_path, err);
+  if (!recorder_.start(out_path, err)) {
+    return false;
+  }
+  recorder_.record_meta("role", "mapper");
+  return true;
 }
 
 void MapperPipeline::stop_recording()
@@ -501,8 +687,12 @@ std::string MapperPipeline::handle_control_json(const std::string & req_json)
         << ",\"loop_hints_accepted\":" << d.intensity_diag.loop_hints_accepted
         << ",\"loop_retrieval_total_ms\":" << d.intensity_diag.loop_retrieval_total_ms
         << "}"
+        << ",\"blackbox_dumps\":" << d.blackbox_dumps
+        << ",\"total_faults\":" << d.total_faults
         << ",\"recording\":" << (recorder_.is_recording() ? "true" : "false")
         << ",\"recorded_scans\":" << recorder_.recorded_scans()
+        << ",\"recorded_faults\":" << recorder_.recorded_faults()
+        << ",\"recorder_dropped\":" << recorder_.dropped_records()
         << "}";
     return oss.str();
   }
@@ -563,7 +753,203 @@ std::string MapperPipeline::handle_control_json(const std::string & req_json)
     stop_recording();
     return "{\"ok\":true}";
   }
+  if (cmd == "faults") {
+    return format_faults_json();
+  }
+  if (cmd == "blackbox_trigger") {
+    std::string detail;
+    json_get_string(req_json, "detail", detail);
+    trigger_blackbox(BlackboxTrigger::kExternalRequest, detail);
+    return "{\"ok\":true}";
+  }
   return "{\"ok\":false,\"error\":\"unknown cmd: " + json_escape(cmd) + "\"}";
+}
+
+void MapperPipeline::trigger_blackbox(BlackboxTrigger reason, const std::string & detail)
+{
+  double stamp_s = 0.0;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    stamp_s = (last_scan_stamp_s_ > -1e17) ? last_scan_stamp_s_ : 0.0;
+  }
+  if (!detail.empty()) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kInfo,
+      FaultCode::kMapMatchFailed, 0.0, 0.0, detail), false);
+  }
+  if (blackbox_) {
+    blackbox_->trigger(stamp_s, reason);
+  }
+}
+
+void MapperPipeline::flush_blackbox(bool force_finalize)
+{
+  if (blackbox_) {
+    blackbox_->flush_and_wait(force_finalize);
+  }
+}
+
+std::vector<FaultEvent> MapperPipeline::recent_faults(std::size_t max_count) const
+{
+  std::lock_guard<std::mutex> flk(fault_mtx_);
+  std::vector<FaultEvent> out;
+  if (recent_faults_.empty() || max_count == 0u) {
+    return out;
+  }
+  const std::size_t n = std::min(max_count, recent_faults_.size());
+  out.assign(recent_faults_.end() - static_cast<std::ptrdiff_t>(n), recent_faults_.end());
+  return out;
+}
+
+std::uint64_t MapperPipeline::total_faults() const
+{
+  std::lock_guard<std::mutex> flk(fault_mtx_);
+  return total_faults_;
+}
+
+void MapperPipeline::emit_fault(
+  const FaultEvent & ev, bool trigger_blackbox_bundle, BlackboxTrigger trig)
+{
+  if (ev.code == FaultCode::kNone) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> flk(fault_mtx_);
+    ++total_faults_;
+    recent_faults_.push_back(ev);
+    while (recent_faults_.size() > 256u) {
+      recent_faults_.pop_front();
+    }
+  }
+  if (recorder_.is_recording()) {
+    recorder_.record_fault(ev);
+  }
+  if (blackbox_) {
+    blackbox_->record_fault(ev, trigger_blackbox_bundle, trig);
+  }
+}
+
+void MapperPipeline::emit_map_fault_flags(
+  double stamp_s, std::uint32_t flags, const MapperUpdate * upd)
+{
+  const double score = (upd != nullptr) ? upd->match_score : 0.0;
+  const double inlier = (upd != nullptr) ? upd->match_inlier_ratio : 0.0;
+  const double overlap = (upd != nullptr) ? upd->known_overlap_ratio : 0.0;
+  if ((flags & MapFaultFlag::kEmptyScan) != 0u) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kError,
+      FaultCode::kEmptyOrInvalidScan, 0.0, 0.0, "empty preprocessed scan"), true);
+  }
+  if ((flags & MapFaultFlag::kMatchFailed) != 0u) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kError,
+      FaultCode::kMapMatchFailed, score, inlier, "frontend scan-to-submap match failed"), false);
+  }
+  if ((flags & MapFaultFlag::kLowScore) != 0u) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+      FaultCode::kMapMatchLowScore, score, cfg_.core.min_match_score,
+      "frontend match score below min_match_score"), false);
+  }
+  if ((flags & MapFaultFlag::kLowInlier) != 0u) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+      FaultCode::kMapMatchLowInlier, inlier, cfg_.core.min_match_inlier_ratio,
+      "frontend match inlier ratio below gate"), false);
+  }
+  if ((flags & MapFaultFlag::kLowOverlap) != 0u) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+      FaultCode::kMapMatchLowOverlap, overlap, cfg_.core.min_write_overlap_ratio,
+      "known overlap ratio below min_write_overlap_ratio"), false);
+  }
+  if ((flags & MapFaultFlag::kAnomalousRotJump) != 0u) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+      FaultCode::kMapAnomalousRotJump, score, inlier,
+      "anomalous odom rotation jump (>0.60 rad)"), true);
+  }
+  if ((flags & MapFaultFlag::kRapidTurnWriteGuard) != 0u) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+      FaultCode::kMapRapidTurnWriteGuard, inlier, cfg_.core.rapid_rot_min_inlier,
+      "no-IMU rapid turn write guard blocked submap write"), true);
+  }
+  if ((flags & MapFaultFlag::kWriteBlocked) != 0u) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+      FaultCode::kMapWriteBlocked, score, overlap, "submap write blocked by gate"), false);
+  }
+  if ((flags & MapFaultFlag::kPriorFusionSolveFailed) != 0u) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kError,
+      FaultCode::kMapPriorFusionSolveFailed, score, inlier,
+      "anisotropic prior fusion LDLT solve failed"), true);
+  }
+  if ((flags & MapFaultFlag::kGyroBiasSaturated) != 0u) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+      FaultCode::kGyroBiasSaturated, core_.gyroBias(), cfg_.core.max_gyro_bias,
+      "mapper gyro bias hit clamp limit"), false);
+  }
+  if ((flags & MapFaultFlag::kIntensityMultipeakAbstain) != 0u) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kInfo,
+      FaultCode::kMapIntensityMultipeakAbstain, score, inlier,
+      "intensity frontend multipeak/wall-disagree abstain"), false);
+  }
+  if ((flags & MapFaultFlag::kIntensityLoopBlockedByObs) != 0u) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+      FaultCode::kMapIntensityLoopBlockedByObs, 0.0, 0.0,
+      "intensity loop hint blocked by geometry observability gate"), false);
+  }
+  if ((flags & MapFaultFlag::kLocalLoopPcmRejected) != 0u) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+      FaultCode::kMapLocalLoopPcmRejected, 0.0, 0.0,
+      "local loop edge rejected/pending by PCM consistency check"), true);
+  }
+  if ((flags & MapFaultFlag::kGlobalLoopConsistencyRejected) != 0u) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+      FaultCode::kMapGlobalLoopConsistencyRejected, 0.0, 0.0,
+      "global loop edge rejected/pending by multi-frame consistency check"), true);
+  }
+  if ((flags & MapFaultFlag::kPoseGraphNotConverged) != 0u) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kError,
+      FaultCode::kMapPoseGraphNotConverged, 0.0, 0.0,
+      "pose graph LM optimization did not converge"), true);
+  }
+  if ((flags & MapFaultFlag::kContinuousTimeFailed) != 0u) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+      FaultCode::kMapContinuousTimeFailed, score, inlier,
+      "continuous-time B-Spline deskew failed, fell back"), false);
+  }
+}
+
+std::string MapperPipeline::format_faults_json() const
+{
+  const auto list = recent_faults(64u);
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(4)
+      << "{\"ok\":true,\"total_faults\":" << total_faults()
+      << ",\"faults\":[";
+  for (std::size_t i = 0; i < list.size(); ++i) {
+    const auto & f = list[i];
+    if (i > 0u) {oss << ",";}
+    oss << "{\"stamp_s\":" << f.stamp_s
+        << ",\"source\":\"" << fault_source_name(f.source) << "\""
+        << ",\"severity\":\"" << fault_severity_name(f.severity) << "\""
+        << ",\"code\":\"" << fault_code_name(f.code) << "\""
+        << ",\"v1\":" << f.value1
+        << ",\"v2\":" << f.value2
+        << ",\"detail\":\"" << json_escape(f.detail_str()) << "\"}";
+  }
+  oss << "]}";
+  return oss.str();
 }
 
 }  // namespace sloc

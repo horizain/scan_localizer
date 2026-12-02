@@ -669,4 +669,151 @@ TEST(BlackboxRecorderTest, CompoundFaultEndToEndDrill)
   EXPECT_GE(bad_scans, 1u);
 }
 
+
+TEST(BlackboxRecorderTest, V2BinaryRoundTripAndFaultJournalNeverDropsDuringCooldown)
+{
+  ScopedTempDir tmp("v2_fault_journal");
+  sloc::BlackboxConfig cfg;
+  cfg.output_dir = tmp.path.string();
+  cfg.role = "localizer";
+  cfg.pre_seconds = 0.5;
+  cfg.post_seconds = 0.2;
+  cfg.cooldown_s = 60.0;  // Long cooldown: only 1 .slocbb bundle, but ALL faults hit journal
+  cfg.enable_fault_journal = true;
+
+  sloc::BlackboxRecorder rec(cfg);
+  const sloc::Scan scan = make_ring_scan(36, 3.0);
+  sloc::CoreOutput ok_out;
+  ok_out.state = sloc::LocState::TRACKING;
+  ok_out.accepted = true;
+  ok_out.score = 0.90;
+
+  rec.record_scan(10.0, scan, ok_out);
+  rec.record_fault(
+    sloc::make_fault(
+      10.1, sloc::FaultSource::kLocalizer, sloc::FaultSeverity::kWarn,
+      sloc::FaultCode::kOdomStale, 1.5, 1.0, "odom stale"),
+    true);
+  rec.record_fault(
+    sloc::make_fault(
+      10.2, sloc::FaultSource::kLocalizer, sloc::FaultSeverity::kError,
+      sloc::FaultCode::kImuDtRejected, -0.05, 0.5, "negative imu dt"),
+    false);
+  rec.record_scan(10.35, scan, ok_out);  // completes post window
+  // Fault during cooldown must still be written to fault_events.jsonl
+  rec.record_fault(
+    sloc::make_fault(
+      12.0, sloc::FaultSource::kLocalizer, sloc::FaultSeverity::kError,
+      sloc::FaultCode::kCalibExtrinsicLoosened, 0.05, 0.04, "extrinsic drift"),
+    true);
+  rec.flush_and_wait();
+
+  EXPECT_EQ(rec.dump_count(), 1u);
+  EXPECT_GE(rec.fault_count(), 3u);
+
+  const fs::path journal_path = tmp.path / "fault_events.jsonl";
+  ASSERT_TRUE(fs::exists(journal_path));
+  std::ifstream jfs(journal_path);
+  const std::string jlines(
+    (std::istreambuf_iterator<char>(jfs)), std::istreambuf_iterator<char>());
+  EXPECT_NE(jlines.find("ODOM_STALE"), std::string::npos);
+  EXPECT_NE(jlines.find("IMU_DT_REJECTED"), std::string::npos);
+  EXPECT_NE(jlines.find("CALIB_EXTRINSIC_LOOSENED"), std::string::npos);
+
+  fs::path bin_path;
+  fs::path json_path;
+  for (const auto & e : fs::directory_iterator(tmp.path)) {
+    if (e.path().extension() == ".slocbb") {bin_path = e.path();}
+    if (e.path().extension() == ".json") {json_path = e.path();}
+  }
+  ASSERT_FALSE(bin_path.empty());
+  ASSERT_FALSE(json_path.empty());
+
+  sloc::BlackboxBundle loaded;
+  ASSERT_TRUE(sloc::load_blackbox_bundle(bin_path.string(), loaded));
+  EXPECT_EQ(loaded.reason, sloc::BlackboxTrigger::kSensorAnomaly);
+  ASSERT_GE(loaded.faults.size(), 2u);
+  EXPECT_EQ(loaded.faults[0].code, sloc::FaultCode::kOdomStale);
+  EXPECT_EQ(loaded.faults[1].code, sloc::FaultCode::kImuDtRejected);
+
+  std::ifstream sfs(json_path);
+  const std::string stxt(
+    (std::istreambuf_iterator<char>(sfs)), std::istreambuf_iterator<char>());
+  EXPECT_NE(stxt.find("\"role\": \"localizer\""), std::string::npos);
+  EXPECT_NE(stxt.find("\"fault_counts\""), std::string::npos);
+  EXPECT_NE(stxt.find("ODOM_STALE"), std::string::npos);
+}
+
+TEST(BlackboxRecorderTest, MapperPipelineRecordsAllIdentifiableFaultsToBlackboxAndSlocds)
+{
+  ScopedTempDir tmp("mapper_faults");
+  const fs::path rec_path = tmp.path / "mapper_faults.slocds";
+
+  sloc::MapperPipelineConfig mcfg;
+  mcfg.core.submap.resolution = 0.05;
+  mcfg.core.enable_loop_closure = false;
+  mcfg.odom_timeout_s = 0.5;
+  mcfg.blackbox.enabled = true;
+  mcfg.blackbox.output_dir = tmp.path.string();
+  mcfg.blackbox.pre_seconds = 1.0;
+  mcfg.blackbox.post_seconds = 0.2;
+  mcfg.blackbox.cooldown_s = 0.5;
+
+  sloc::MapperPipeline mpipe(mcfg);
+  std::string err;
+  ASSERT_TRUE(mpipe.start_recording(rec_path.string(), err)) << err;
+
+  // 1) IMU non-finite + dt reject
+  EXPECT_FALSE(mpipe.push_imu_gyro(1.0, std::numeric_limits<double>::quiet_NaN()));
+  EXPECT_TRUE(mpipe.push_imu_gyro(1.0, 0.0));
+  EXPECT_FALSE(mpipe.push_imu_gyro(0.5, 0.0));  // negative dt
+
+  // 2) Odom stale + empty scan
+  mpipe.push_odom(1.0, sloc::Pose2(0.0, 0.0, 0.0));
+  const sloc::Scan empty_scan;
+  (void)mpipe.process_scan(5.0, empty_scan);
+
+  // 3) Valid scan followed by anomalous rotation jump + save/load session error
+  const auto wh = sloc::sim::make_warehouse(0.05);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.0;
+  std::mt19937 rng(42);
+  mpipe.push_odom(5.1, sloc::Pose2(0.0, 0.0, 0.0));
+  (void)mpipe.process_scan(5.1, sloc::sim::make_scan(wh, sloc::Pose2(4.0, 5.0, 0.0), scfg, rng));
+  mpipe.push_odom(5.2, sloc::Pose2(0.0, 0.0, 1.2));  // > 0.60 rad jump
+  (void)mpipe.process_scan(5.2, sloc::sim::make_scan(wh, sloc::Pose2(4.0, 5.0, 1.2), scfg, rng));
+  mpipe.push_odom(5.5, sloc::Pose2(0.1, 0.0, 1.2));
+  (void)mpipe.process_scan(5.5, sloc::sim::make_scan(wh, sloc::Pose2(4.1, 5.0, 1.2), scfg, rng));
+
+  EXPECT_FALSE(mpipe.load_session("/nonexistent/dir/missing.ssmap", err));
+
+  mpipe.stop_recording();
+  mpipe.flush_blackbox(true);
+
+  EXPECT_GE(mpipe.total_faults(), 5u);
+  EXPECT_GE(mpipe.diagnostics().blackbox_dumps, 1u);
+
+  const fs::path journal_path = tmp.path / "fault_events.jsonl";
+  ASSERT_TRUE(fs::exists(journal_path));
+  std::ifstream jfs(journal_path);
+  const std::string jtxt(
+    (std::istreambuf_iterator<char>(jfs)), std::istreambuf_iterator<char>());
+  EXPECT_NE(jtxt.find("IMU_NON_FINITE"), std::string::npos);
+  EXPECT_NE(jtxt.find("IMU_DT_REJECTED"), std::string::npos);
+  EXPECT_NE(jtxt.find("ODOM_STALE"), std::string::npos);
+  EXPECT_NE(jtxt.find("EMPTY_OR_INVALID_SCAN"), std::string::npos);
+  EXPECT_NE(jtxt.find("MAP_ANOMALOUS_ROT_JUMP"), std::string::npos);
+  EXPECT_NE(jtxt.find("MAP_LOAD_SESSION_FAILED"), std::string::npos);
+
+  std::ifstream rfs(rec_path);
+  const std::string rtxt(
+    (std::istreambuf_iterator<char>(rfs)), std::istreambuf_iterator<char>());
+  EXPECT_NE(rtxt.find("# META role=mapper"), std::string::npos);
+  EXPECT_NE(rtxt.find("ODOM "), std::string::npos);
+  EXPECT_NE(rtxt.find("FAULT "), std::string::npos);
+  EXPECT_NE(rtxt.find("MAP_LOAD_SESSION_FAILED"), std::string::npos);
+}
+
 }  // namespace
