@@ -16,7 +16,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <iterator>
 #include <limits>
@@ -63,7 +62,17 @@ const std::array<SamplePair, 64> & rbriefPattern()
 
 inline int hammingDist64(std::uint64_t a, std::uint64_t b)
 {
-  return std::popcount(a ^ b);
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_popcountll(a ^ b);
+#else
+  std::uint64_t x = a ^ b;
+  int cnt = 0;
+  while (x != 0u) {
+    x &= (x - 1u);
+    ++cnt;
+  }
+  return cnt;
+#endif
 }
 
 }  // namespace
