@@ -19,8 +19,8 @@
 #include <limits>
 #include <vector>
 
-#include <Eigen/Cholesky>
-#include <Eigen/Dense>
+#include "Eigen/Cholesky"
+#include "Eigen/Dense"
 
 namespace sloc
 {

@@ -26,7 +26,7 @@
 // ============================================================================
 #include <vector>
 
-#include <Eigen/Core>
+#include "Eigen/Core"
 
 #include "scan_slam/common/se2.hpp"
 #include "scan_slam/mapper/submap_grid.hpp"
