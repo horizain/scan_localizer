@@ -66,6 +66,7 @@ struct MapperPipelineDiagnostics
   double mapbuild_cpu_ms{0.0};
   std::size_t num_pruned_submaps{0};
   OnlineCalibStatus online_calib{};
+  double ct_time_offset_s{0.0};
 };
 
 class MapperPipeline

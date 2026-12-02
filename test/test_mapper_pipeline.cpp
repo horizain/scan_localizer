@@ -493,3 +493,93 @@ TEST(MapperPipelineTest, AsyncSubmapBuildHonorsLoopMapResolutionDecoupling)
   ASSERT_NE(results[0].built_fields[0].second, nullptr);
   EXPECT_NEAR(results[0].built_fields[0].second->grid().resolution, 0.05, 1e-6);
 }
+
+TEST(MapperPipelineTest, ContinuousTimeSe2SplineDeskewsLowRateFastTurnAndEstimatesTimeOffset)
+{
+  // 验证 2D SE(2) 均匀三次 B-Spline 局部滑窗前端：
+  // 模拟低频 10Hz 机械雷达（单圈 100ms）在 0.8 m/s 前进 + 2.0 rad/s 急转弯 + +20ms 时钟偏移下，
+  // 闭环 B 样条精修能显著消除急转畸变、恢复扫描基准位姿并在线收敛时间偏移
+  const auto wh = sim::make_warehouse(0.05);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.0;
+  std::mt19937 rng(777);
+
+  SubmapConfig sc;
+  sc.resolution = 0.05;
+  SubmapGrid sm(0, Pose2(6.0, 5.0, 0.0), sc);
+  for (int k = 0; k < 5; ++k) {
+    const Pose2 pk(5.6 + 0.2 * k, 5.0, 0.0);
+    sm.insertScan(pk, sim::make_scan(wh, pk, scfg, rng));
+  }
+
+  // 真实轨迹：t ∈ [10.0, 10.1]，vx = 0.8 m/s，角速度 wz = 2.0 rad/s，真实 LiDAR 时延 t_L = +0.020 s
+  const double scan_t0 = 10.0;
+  const double true_tl = 0.020;
+  const double vx_true = 0.8;
+  const double wz_true = 2.0;
+  const Pose2 gt_at_ref(6.0, 5.0, 0.20);
+  auto true_pose_at = [&](double t) {
+      const double dt = t - (scan_t0 + true_tl);
+      const double th = gt_at_ref.theta + wz_true * dt;
+      return Pose2(
+        gt_at_ref.x + vx_true * dt * std::cos(gt_at_ref.theta),
+        gt_at_ref.y + vx_true * dt * std::sin(gt_at_ref.theta),
+        wrap_angle(th));
+    };
+
+  // 生成带真实运动畸变的 10Hz 低频逐束扫描
+  Scan raw_distorted;
+  std::vector<double> rel_t;
+  raw_distorted.points.reserve(180u);
+  rel_t.reserve(180u);
+  for (int i = 0; i < 180; ++i) {
+    const double dt_i = 0.10 * static_cast<double>(i) / 180.0;
+    const Pose2 pi = true_pose_at(scan_t0 + true_tl + dt_i);
+    const Scan full_i = sim::make_scan(wh, pi, scfg, rng);
+    if (static_cast<std::size_t>(i) < full_i.points.size()) {
+      raw_distorted.points.push_back(full_i.points[static_cast<std::size_t>(i)]);
+      rel_t.push_back(dt_i);
+    }
+  }
+
+  std::vector<ImuGyroSample> imu;
+  for (int k = -10; k <= 40; ++k) {
+    imu.push_back({scan_t0 + 0.005 * static_cast<double>(k), wz_true});
+  }
+
+  // 故意给带噪声初值（位置偏 5cm、航向偏 0.04 rad、角速度先验偏低一半）
+  const Pose2 noisy_prior(gt_at_ref.x + 0.05, gt_at_ref.y - 0.04, gt_at_ref.theta - 0.04);
+  ContinuousTimeConfig ct_cfg;
+  ct_cfg.knot_dt_s = 0.05;
+  ct_cfg.estimate_time_offset = true;
+  ContinuousTimeSe2Spline spline(ct_cfg);
+  const ContinuousTimeResult ct = spline.optimizeScan(
+    sm, scan_t0, raw_distorted, rel_t, noisy_prior,
+    vx_true, 0.0, 1.0, 0.0, imu, 0.0);
+
+  ASSERT_TRUE(ct.valid);
+  EXPECT_EQ(ct.deskewed_scan.points.size(), raw_distorted.points.size());
+  EXPECT_NEAR(ct.pose_at_scan.x, gt_at_ref.x, 0.04);
+  EXPECT_NEAR(ct.pose_at_scan.y, gt_at_ref.y, 0.04);
+  EXPECT_NEAR(wrap_angle(ct.pose_at_scan.theta - gt_at_ref.theta), 0.0, 0.03);
+  // 时间偏移应朝真实 +0.020 s 方向收敛
+  EXPECT_GT(ct.estimated_time_offset_s, 0.002);
+
+  // 验证开关在 MapperPipeline 中可按配置开启/关闭且稳定运行
+  MapperPipelineConfig pcfg;
+  pcfg.core.use_continuous_time_frontend = true;
+  pcfg.core.use_imu = true;
+  pcfg.core.async_loop_closure = false;
+  MapperPipeline pipe(pcfg);
+  for (const auto & s_imu : imu) {
+    pipe.push_imu_gyro(s_imu.stamp_s, s_imu.wz);
+  }
+  const Scan init_scan = sim::make_scan(wh, Pose2(6.0, 5.0, 0.0), scfg, rng);
+  pipe.process_scan_with_odom(9.9, init_scan, true, Pose2(0.0, 0.0, 0.0));
+  const auto upd = pipe.process_scan_with_odom(
+    scan_t0, raw_distorted, true, Pose2(0.08, 0.0, 0.20), rel_t);
+  EXPECT_TRUE(std::isfinite(upd.pose.x));
+  EXPECT_TRUE(std::isfinite(upd.pose.y));
+}

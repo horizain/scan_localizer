@@ -111,6 +111,9 @@ void MapperNode::declareParameters()
   declare_parameter<double>("range_max", 0.0);
   declare_parameter<double>("outlier_radius", 0.0);
   declare_parameter<bool>("use_imu", false);
+  declare_parameter<bool>("use_continuous_time_frontend", false);
+  declare_parameter<double>("ct_knot_dt_s", 0.05);
+  declare_parameter<bool>("ct_estimate_time_offset", false);
   declare_parameter<bool>("enable_tilt_projection", false);
   declare_parameter<double>("imu_bias_alpha", 0.08);
   declare_parameter<double>("odom_timeout", 1.0);
@@ -187,6 +190,11 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
   cfg.core.scan_filter.outlier_radius = get_parameter("outlier_radius").as_double();
 
   cfg.core.use_imu = get_parameter("use_imu").as_bool();
+  cfg.core.use_continuous_time_frontend =
+    get_parameter("use_continuous_time_frontend").as_bool();
+  cfg.core.ct_frontend.knot_dt_s = get_parameter("ct_knot_dt_s").as_double();
+  cfg.core.ct_frontend.estimate_time_offset =
+    get_parameter("ct_estimate_time_offset").as_bool();
   cfg.core.enable_tilt_projection = get_parameter("enable_tilt_projection").as_bool();
   cfg.core.imu_bias_alpha = get_parameter("imu_bias_alpha").as_double();
   cfg.odom_timeout_s = get_parameter("odom_timeout").as_double();
