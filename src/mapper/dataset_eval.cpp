@@ -184,6 +184,8 @@ bool load_dataset(
   frames.clear();
   imus.clear();
   std::string line;
+  std::vector<std::size_t> last_valid_beam_indices;
+  std::size_t last_raw_beam_count = 0u;
   while (std::getline(ifs, line)) {
     if (line.empty() || line[0] == '#') {
       continue;
@@ -297,6 +299,15 @@ bool load_dataset(
       fr.odom = Pose2(ox, oy, wrap_angle(oth));
       const double range_cap = std::min(max_range_filter, std::max(1.0, max_r - 0.05));
       build_scan_points(ranges, ang_min, ang_inc, range_cap, Pose2{}, fr.scan);
+      last_valid_beam_indices.clear();
+      last_raw_beam_count = ranges.size();
+      last_valid_beam_indices.reserve(fr.scan.points.size());
+      for (std::size_t i = 0; i < ranges.size(); ++i) {
+        const double r = ranges[i];
+        if (std::isfinite(r) && r >= 0.05 && r < range_cap) {
+          last_valid_beam_indices.push_back(i);
+        }
+      }
       if (fr.scan.points.size() >= 10u) {
         frames.push_back(std::move(fr));
       }
@@ -314,8 +325,17 @@ bool load_dataset(
             break;
           }
         }
-        if (ok && raw_i.size() == frames.back().scan.points.size()) {
-          frames.back().scan.intensities = std::move(raw_i);
+        if (ok) {
+          if (raw_i.size() == frames.back().scan.points.size()) {
+            frames.back().scan.intensities = std::move(raw_i);
+          } else if (raw_i.size() == last_raw_beam_count &&
+            last_valid_beam_indices.size() == frames.back().scan.points.size())
+          {
+            frames.back().scan.intensities.resize(last_valid_beam_indices.size());
+            for (std::size_t k = 0; k < last_valid_beam_indices.size(); ++k) {
+              frames.back().scan.intensities[k] = raw_i[last_valid_beam_indices[k]];
+            }
+          }
         }
       }
     } else if (tag == "IMU") {

@@ -103,6 +103,90 @@ TEST(ControlIpcTest, SlocdsRecorderWritesScanIntensityAndImuAsynchronously)
   std::filesystem::remove(out_path);
 }
 
+TEST(ControlIpcTest, SlocdsRecorderPreservesTrueAnglesAcrossMissingSectors)
+{
+  const std::string out_path = "/tmp/test_scan_slam_recorder_gap.slocds";
+  std::filesystem::remove(out_path);
+
+  sloc::SlocdsRecorder rec;
+  std::string err;
+  ASSERT_TRUE(rec.start(out_path, err)) << err;
+
+  // 构造带 90 度大空洞（[-45°, +45°] 无回波）的扫描，验证录盘后不会把光束压缩进空洞
+  sloc::Scan sc;
+  constexpr double kStep = 0.02;  // ~1.15 deg
+  for (int i = 0; i < 40; ++i) {
+    const double a = -1.6 + static_cast<double>(i) * kStep;  // [-1.6, -0.82]
+    sc.points.emplace_back(3.0 * std::cos(a), 3.0 * std::sin(a));
+    sc.intensities.push_back(100.0f + static_cast<float>(i));
+  }
+  for (int i = 0; i < 40; ++i) {
+    const double a = 0.8 + static_cast<double>(i) * kStep;  // [+0.8, +1.58]
+    sc.points.emplace_back(4.0 * std::cos(a), 4.0 * std::sin(a));
+    sc.intensities.push_back(200.0f + static_cast<float>(i));
+  }
+  rec.record_scan(2.500, sloc::Pose2(1.0, -0.5, 0.25), sc);
+  rec.stop();
+
+  std::ifstream ifs(out_path);
+  ASSERT_TRUE(ifs.is_open());
+  std::string line;
+  bool parsed_scan = false;
+  bool parsed_int = false;
+  int n_bins = 0;
+  double amin = 0.0, ainc = 0.0, rmax = 0.0;
+  std::vector<double> ranges;
+  std::vector<float> intens;
+  while (std::getline(ifs, line)) {
+    std::istringstream iss(line);
+    std::string tag;
+    iss >> tag;
+    if (tag == "SCAN") {
+      double st, ox, oy, oth;
+      ASSERT_TRUE(static_cast<bool>(iss >> st >> ox >> oy >> oth >> amin >> ainc >> rmax >> n_bins));
+      ranges.resize(static_cast<std::size_t>(n_bins));
+      for (int i = 0; i < n_bins; ++i) {
+        ASSERT_TRUE(static_cast<bool>(iss >> ranges[static_cast<std::size_t>(i)]));
+      }
+      parsed_scan = true;
+    } else if (tag == "INTENSITY") {
+      double st;
+      int ni = 0;
+      ASSERT_TRUE(static_cast<bool>(iss >> st >> ni));
+      ASSERT_EQ(ni, n_bins);
+      intens.resize(static_cast<std::size_t>(ni));
+      for (int i = 0; i < ni; ++i) {
+        ASSERT_TRUE(static_cast<bool>(iss >> intens[static_cast<std::size_t>(i)]));
+      }
+      parsed_int = true;
+    }
+  }
+  ASSERT_TRUE(parsed_scan);
+  ASSERT_TRUE(parsed_int);
+  EXPECT_GT(n_bins, 140);  // 跨度 3.18 rad / 0.02 rad ≈ 160 槽（包含空洞槽）
+
+  int valid_cnt = 0;
+  for (int i = 0; i < n_bins; ++i) {
+    const double a = amin + static_cast<double>(i) * ainc;
+    const double r = ranges[static_cast<std::size_t>(i)];
+    if (a > -0.75 && a < 0.75) {
+      EXPECT_DOUBLE_EQ(r, 0.0) << "Gap sector must remain 0.0 at angle " << a;
+    }
+    if (r > 0.05) {
+      ++valid_cnt;
+      if (a < 0.0) {
+        EXPECT_NEAR(r, 3.0, 1e-3);
+        EXPECT_GE(intens[static_cast<std::size_t>(i)], 100.0f);
+      } else {
+        EXPECT_NEAR(r, 4.0, 1e-3);
+        EXPECT_GE(intens[static_cast<std::size_t>(i)], 200.0f);
+      }
+    }
+  }
+  EXPECT_EQ(valid_cnt, 80);
+  std::filesystem::remove(out_path);
+}
+
 TEST(ControlIpcTest, LocalizerAndMapperSidecarUdsControlPlaneEndToEnd)
 {
   const auto wh = sloc::sim::make_warehouse(0.05);
