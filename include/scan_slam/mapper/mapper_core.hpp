@@ -83,6 +83,8 @@ struct MapperConfig
   double min_match_score{0.35};            // 低于此得分回退先验预测
   double min_match_inlier_ratio{0.05};     // 前端匹配内点率门限（拦截零重叠/图外假高分）
   double min_write_overlap_ratio{0.15};    // 写图所需已知区域最小重叠率（保留可信扩图能力）
+  double rapid_rot_write_guard_rad{0.45};  // 单帧无IMU急转写图保护转角阈值 (rad, <=0 关闭)
+  double rapid_rot_min_inlier{0.58};       // 急转帧允许写图所需的最低内点率
   bool use_anisotropic_prior_fusion{true};  // 启用各向异性先验融合（长走廊沿轴信任里程计）
   double prior_trans_var{2.5e-3};    // 单步预测平移基准方差 (m^2，σ≈5cm)
   double prior_rot_var{1.5e-3};      // 单步预测航向基准方差 (rad^2，σ≈2.2°)
@@ -123,10 +125,13 @@ struct MapperConfig
   double global_loop_min_descriptor_sim{0.92};  // 描述子召回保底名额最小余弦相似度
 
   // 位姿图权重与优化器参数
-  double odom_info_xy{100.0};        // 相邻帧里程计/前端平移信息权重
-  double odom_info_theta{200.0};     // 相邻帧旋转信息权重
+  double odom_info_xy{100.0};        // 关闭各向异性权重时的兼容平移底座
+  double odom_info_theta{200.0};     // 关闭各向异性权重时的兼容旋转底座
+  bool anisotropic_odom_info{true};  // 基于匹配协方差特征分解构造各向异性里程计信息矩阵
+  double odom_info_floor_xy{25.0};   // 各向异性里程计边沿退化方向正则下限
+  double odom_info_floor_theta{25.0};  // 各向异性里程计边航向正则下限
   double loop_info_scale{0.5};       // 闭环 Hessian 信息缩放因子
-  bool final_map_reproject{false};    // saveMapYaml 时是否启用全关键帧终态重投影
+  bool final_map_reproject{true};    // saveMapYaml 时默认启用全关键帧终态重投影以消除子图残影
   PoseGraphOptions graph_opt{};
 
   // Lifelong 终身建图内存上限（<=0 不淘汰；>0 时按空间高重叠优先淘汰陈旧子图）
@@ -336,6 +341,8 @@ private:
   Vec2 submapWorldCenter(std::size_t sm_idx) const;
   static std::int64_t spatialBucketKey(int bx, int by);
   static Eigen::Matrix3d covarianceToInfo(const Cov3 & cov, double scale);
+  static Eigen::Matrix3d buildOdomEdgeInformation(
+    const Pose2 & prev_kf_pose, const Cov3 & match_cov, const MapperConfig & cfg);
 
   MapperConfig cfg_{};
   Pose2 current_pose_{};

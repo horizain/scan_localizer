@@ -965,6 +965,62 @@ TEST(MapperCoreTest, IntensityLayerThreeHardLocksAndCorridorSlipReduction)
   EXPECT_FALSE(loaded.loadFromFile(bin_path, 0x12345678ULL, "other_lidar", err));
 }
 
+TEST(MapperCoreTest, AnisotropicOdomInfoAndRapidTurnWriteGuardBehavior)
+{
+  MapperConfig cfg;
+  EXPECT_TRUE(cfg.final_map_reproject);
+  EXPECT_TRUE(cfg.anisotropic_odom_info);
+  EXPECT_GT(cfg.rapid_rot_write_guard_rad, 0.0);
+
+  // 1) 长走廊场景中，验证相邻关键帧里程计边信息矩阵沿墙退化轴权重低于法向
+  const auto corr = sloc::sim::make_corridor(0.05);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.005;
+  std::mt19937 rng(42);
+  MapperCore mapper(cfg);
+  for (int i = 0; i < 12; ++i) {
+    const Pose2 gt(1.5 + 0.35 * static_cast<double>(i), 1.5, 0.0);
+    const Scan sc = sloc::sim::make_scan(corr, gt, scfg, rng);
+    (void)mapper.processScan(0.1 * static_cast<double>(i), sc, gt);
+  }
+  ASSERT_GE(mapper.numKeyframes(), 5u);
+  bool found_aniso = false;
+  for (const auto & e : mapper.poseGraph().edges()) {
+    if (!e.is_loop_closure && e.information(0, 0) > 0.0 && e.information(1, 1) > 0.0) {
+      // 沿 X 走廊方向信息权重应 <= 沿 Y 法向信息权重
+      if (e.information(1, 1) > e.information(0, 0) * 1.1) {
+        found_aniso = true;
+      }
+    }
+  }
+  EXPECT_TRUE(found_aniso);
+
+  // 2) 急转写图保护：单步 > 0.45 rad 旋转且经过宽窗恢复/低内点时，允许更新位姿但禁止写图
+  const auto wh = sloc::sim::make_warehouse(0.05);
+  MapperCore guard_mapper(cfg);
+  const Pose2 p0(2.0, 2.0, 0.0);
+  const Scan s0 = sloc::sim::make_scan(wh, p0, scfg, rng);
+  (void)guard_mapper.processScan(0.0, s0, p0);
+  const Pose2 p1(2.2, 2.0, 0.0);
+  const Scan s1 = sloc::sim::make_scan(wh, p1, scfg, rng);
+  (void)guard_mapper.processScan(0.1, s1, p1);
+  // 突发 45 度急转并叠加帧内旋转运动畸变（导致部分光束内点率下降）：验证继续跟踪位姿，但禁止污染活跃子图
+  const Pose2 p2(2.2, 2.0, 0.78);
+  Scan s2 = sloc::sim::make_scan(wh, p2, scfg, rng);
+  const std::size_t half = s2.points.size() / 2u;
+  const double c_skew = std::cos(0.35), s_skew = std::sin(0.35);
+  for (std::size_t i = half; i < s2.points.size(); ++i) {
+    const double px = s2.points[i].x(), py = s2.points[i].y();
+    s2.points[i] = Vec2(c_skew * px - s_skew * py, s_skew * px + c_skew * py);
+  }
+  const auto u2 = guard_mapper.processScan(0.2, s2, p2);
+  EXPECT_TRUE(u2.match_accepted);
+  EXPECT_FALSE(u2.map_write_allowed);
+  EXPECT_NEAR(u2.pose.theta, 0.78, 0.12);
+}
+
 TEST(MapperCoreTest, ExportRoiFinePatchMapPreservesGlobalCoordsAndResolution)
 {
   const auto wh = sim::make_warehouse(0.05);
