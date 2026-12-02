@@ -40,6 +40,7 @@
 #include "scan_slam/common/se2.hpp"
 #include "scan_slam/localizer/online_calib_monitor.hpp"
 #include "scan_slam/mapper/async_loop_worker.hpp"
+#include "scan_slam/mapper/bev_feature_index.hpp"
 #include "scan_slam/mapper/pose_graph_2d.hpp"
 #include "scan_slam/mapper/submap_grid.hpp"
 #include "scan_slam/matching/matchers.hpp"
@@ -329,6 +330,7 @@ private:
   std::size_t pruned_submaps_{0};
   std::uint64_t map_version_{0};
   OnlineCalibMonitor online_calib_{};
+  BevFeatureIndex bev_index_{};
   Pose2 calib_odom_accum_{};
   std::deque<PendingGlobalLoop> pending_global_loops_;
   std::deque<SubmapRecord> active_submaps_;

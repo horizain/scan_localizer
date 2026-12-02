@@ -69,6 +69,9 @@ struct LoopCandidateSnapshot
   int submap_gap{0};                 // 当前子图与候选子图的拓扑间隔
   double descriptor_sim{0.0};        // 旋转不变 2D 几何描述子余弦相似度 [0, 1]
   bool pending_global_confirm{false};  // 该子图存在待二帧确认的全局闭环候选
+  bool has_bev_pose_hint{false};       // MapClosures BEV 特征树 + RANSAC 直接解出的 SE(2) 初值
+  Pose2 bev_pose_hint_in_sm{};
+  int bev_inlier_count{0};
   std::shared_ptr<const MapField> field;
 };
 

@@ -178,6 +178,7 @@ void MapperCore::reset()
   global_loop_closures_ = 0;
   pruned_submaps_ = 0;
   online_calib_.reset();
+  bev_index_.clear();
   calib_odom_accum_ = Pose2{};
   pending_global_loops_.clear();
   active_submaps_.clear();
@@ -721,6 +722,7 @@ MapperUpdate MapperCore::processScanWithDelta(
     done.grid->compressOnFreeze();
     done.bev_descriptor = done.grid->computeBevDescriptor(done.grid->centerWorld());
     done.has_bev_descriptor = true;
+    bev_index_.addSubmap(done.id, *done.grid);
     if (!cfg_.async_loop_closure) {
       done.field = done.grid->freezeToMapField(
         cfg_.map_field_sigma, cfg_.loop_map_resolution_m);
@@ -868,6 +870,7 @@ void MapperCore::pruneStaleSubmapsIfNeeded()
       }
     }
     const int victim_id = finished_submaps_[victim].id;
+    bev_index_.removeSubmap(victim_id);
     finished_submaps_.erase(finished_submaps_.begin() + static_cast<std::ptrdiff_t>(victim));
     field_lru_order_.erase(
       std::remove(field_lru_order_.begin(), field_lru_order_.end(), victim_id),
@@ -907,14 +910,27 @@ bool MapperCore::buildLoopJob(
   const ScanDescriptor query_desc = computeScanDescriptor(out.scan);
   ScanDescriptor query_bev_desc{};
   bool has_query_bev = false;
+  std::unordered_map<int, BevMatchResult> bev_hints;
+  Pose2 q_in_active_sm{};
   if (!active_submaps_.empty() && active_submaps_.front().grid &&
     active_submaps_.front().grid->numInserts() >= 8)
   {
     const auto & psm = active_submaps_.front();
     const Pose2 psm_anchor_now = graph_.nodePose(psm.anchor_kf_id);
-    const Pose2 q_in_sm = psm.anchor_pose_at_creation * (psm_anchor_now.inverse() * cur_pose);
-    query_bev_desc = psm.grid->computeBevDescriptor(q_in_sm.trans());
+    q_in_active_sm = psm.anchor_pose_at_creation * (psm_anchor_now.inverse() * cur_pose);
+    query_bev_desc = psm.grid->computeBevDescriptor(q_in_active_sm.trans());
     has_query_bev = true;
+    if (allow_global_fallback && cfg_.enable_global_loop_fallback &&
+      bev_index_.numIndexedSubmaps() > 0u)
+    {
+      const int max_cand_sm_id = psm.id - std::max(1, cfg_.loop_min_submap_gap);
+      if (max_cand_sm_id >= 0) {
+        const auto q_kps = bev_index_.extract(*psm.grid, psm.id);
+        for (const auto & hm : bev_index_.query(q_kps, max_cand_sm_id, 3)) {
+          bev_hints[hm.submap_id] = hm;
+        }
+      }
+    }
   }
   out.match_opt.window_lin = cfg_.loop_window_lin;
   out.match_opt.window_ang = cfg_.loop_window_ang;
@@ -1031,6 +1047,12 @@ bool MapperCore::buildLoopJob(
         snap.pending_global_confirm = true;
         break;
       }
+    }
+    auto bh_it = bev_hints.find(sm.id);
+    if (bh_it != bev_hints.end()) {
+      snap.has_bev_pose_hint = true;
+      snap.bev_pose_hint_in_sm = bh_it->second.T_cand_from_query * q_in_active_sm;
+      snap.bev_inlier_count = bh_it->second.inliers;
     }
     snap.field = sm.field;
     scored.push_back({dist, std::move(snap)});

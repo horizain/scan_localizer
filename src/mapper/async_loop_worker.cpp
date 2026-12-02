@@ -279,6 +279,29 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
     }
   }
 
+  // Pass 1.5: MapClosures BEV 特征树 + RANSAC 直接 SE(2) 初值快路径（绕开耗时 360° B&B 穷搜）
+  if (global_obs_ok && !res.found && job.allow_global_fallback) {
+    for (const auto & cand : resolved_candidates) {
+      if (!cand.has_bev_pose_hint || !cand.field || !cand.field->valid()) {
+        continue;
+      }
+      MatchOptions hint_opt = job.match_opt;
+      hint_opt.window_lin = std::max(hint_opt.window_lin, 1.0);
+      hint_opt.window_ang = std::max(hint_opt.window_ang, 0.35);
+      const MatchResult mr = local_matcher.match(
+        *cand.field, cand.bev_pose_hint_in_sm, job.scan, hint_opt);
+      if (accept_match(
+          cand, mr,
+          job.global_min_score,
+          job.global_min_inlier_ratio,
+          job.global_min_visibility,
+          true))
+      {
+        break;
+      }
+    }
+  }
+
   // Pass 2: 大漂移无先验 B&B 全局重定位兜底
   // 调度策略：待二帧确认优先 + Pass 1 已检近邻去重 + 拓扑分散采样
   if (global_obs_ok && !res.found && job.allow_global_fallback && job.global_max_candidates > 0) {
