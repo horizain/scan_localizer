@@ -80,6 +80,11 @@ public:
   // 执行稀疏 Levenberg-Marquardt 优化
   PoseGraphStats optimize(const PoseGraphOptions & opt = {});
 
+  // 局部活跃窗口增量优化：仅求解 [min_node_id, max_node_id] 活跃子图并刚性外推尾部节点，
+  // 面向 5,000+ 节点超大图将单次局部闭环优化耗时压至常数级
+  PoseGraphStats optimizeLocalSpan(
+    int min_node_id, int max_node_id, const PoseGraphOptions & opt = {});
+
   void clear();
 
 private:

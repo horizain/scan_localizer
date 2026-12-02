@@ -38,6 +38,7 @@
 #include "scan_slam/common/map_io.hpp"
 #include "scan_slam/common/scan_filter.hpp"
 #include "scan_slam/common/se2.hpp"
+#include "scan_slam/localizer/online_calib_monitor.hpp"
 #include "scan_slam/mapper/async_loop_worker.hpp"
 #include "scan_slam/mapper/pose_graph_2d.hpp"
 #include "scan_slam/mapper/submap_grid.hpp"
@@ -124,6 +125,14 @@ struct MapperConfig
   double loop_info_scale{0.5};       // 闭环 Hessian 信息缩放因子
   bool final_map_reproject{false};    // saveMapYaml 时是否启用全关键帧终态重投影
   PoseGraphOptions graph_opt{};
+
+  // Lifelong 终身建图内存上限（<=0 不淘汰；>0 时按空间高重叠优先淘汰陈旧子图）
+  int max_finished_submaps{0};
+  double lifelong_overlap_radius_m{2.0};
+
+  // 实机运行期在线外参/轮径比例自标定闭环（OnlineCalibMonitor）
+  OnlineCalibConfig online_calib{};
+  bool apply_online_odom_scale_calib{false};
 };
 
 struct Keyframe
@@ -246,8 +255,10 @@ public:
   double gyroBias() const {return gyro_bias_;}
   std::size_t numKeyframes() const {return keyframes_.size();}
   std::size_t numFinishedSubmaps() const {return finished_submaps_.size();}
+  std::size_t numPrunedSubmaps() const {return pruned_submaps_;}
   std::size_t numLoopClosures() const {return graph_.numLoopEdges();}
   std::size_t numGlobalLoopClosures() const {return global_loop_closures_;}
+  OnlineCalibStatus onlineCalibStatus() const {return online_calib_.status();}
   Pose2 keyframePose(int kf_id) const {return graph_.nodePose(kf_id);}
   const PoseGraph2D & poseGraph() const {return graph_;}
 
@@ -270,6 +281,7 @@ private:
   bool shouldInsertKeyframe(const Pose2 & pose) const;
   int detectAndAddLoopClosures(int kf_id, bool allow_global_fallback);
   void enforceLoopFieldLru(int keep_submap_id = -1);
+  void pruneStaleSubmapsIfNeeded();
   void rebuildSubmapSpatialHash();
   void indexFinishedSubmap(std::size_t sm_idx);
   Vec2 submapWorldCenter(std::size_t sm_idx) const;
@@ -314,7 +326,10 @@ private:
   bool next_global_confirm_only_{false};
   int consecutive_match_failures_{0};
   std::size_t global_loop_closures_{0};
+  std::size_t pruned_submaps_{0};
   std::uint64_t map_version_{0};
+  OnlineCalibMonitor online_calib_{};
+  Pose2 calib_odom_accum_{};
   std::deque<PendingGlobalLoop> pending_global_loops_;
   std::deque<SubmapRecord> active_submaps_;
   std::vector<SubmapRecord> finished_submaps_;
