@@ -677,3 +677,42 @@ TEST(MapperPipelineTest, IntensityLoopIndexGeneratesSe2PoseHintAndBypassObsStats
   EXPECT_EQ(eval_res.intensity_hints_blocked_by_obs, 1);
   EXPECT_FALSE(eval_res.found);
 }
+
+TEST(MapperPipelineTest, IntensityDiagnosticsTracksIndependentFrontendAndLoopTimings)
+{
+  MapperPipelineConfig pcfg;
+  pcfg.core.submap.resolution = 0.05;
+  pcfg.core.submap_num_scans = 80;
+  pcfg.core.enable_loop_closure = false;
+  pcfg.core.use_intensity_frontend = true;
+  pcfg.core.use_intensity_loop = true;
+  pcfg.core.intensity_loop.max_features_per_submap = 24;
+  pcfg.core.intensity_loop.max_candidates = 2;
+  MapperPipeline pipe(pcfg);
+
+  auto wall_i = [](double x) -> float {
+      return static_cast<float>(
+        45.0 + 24.0 * std::sin(0.85 * x) + 16.0 * std::cos(2.1 * x + 0.5));
+    };
+
+  for (int f = 0; f < 25; ++f) {
+    const double gt_x = 0.20 * static_cast<double>(f);
+    const double odom_x = gt_x * 0.92;  // 8% 轮速打滑
+    Scan sc;
+    for (int i = -50; i <= 50; ++i) {
+      const double lx = 0.08 * static_cast<double>(i);
+      const double wx = gt_x + lx;
+      sc.points.emplace_back(lx, 1.5);
+      sc.intensities.push_back(wall_i(wx));
+      sc.points.emplace_back(lx, -1.5);
+      sc.intensities.push_back(wall_i(wx));
+    }
+    pipe.process_scan_with_odom(0.1 * static_cast<double>(f), sc, true, Pose2(odom_x, 0.0, 0.0));
+  }
+
+  const auto diag = pipe.diagnostics();
+  EXPECT_GT(diag.intensity_diag.frontend_eval_frames, 0u);
+  EXPECT_GT(diag.intensity_diag.frontend_accepted_frames, 0u);
+  EXPECT_GT(diag.intensity_diag.frontend_total_ms, 0.0);
+  EXPECT_GE(diag.intensity_diag.loop_retrieval_total_ms, 0.0);
+}

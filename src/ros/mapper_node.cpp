@@ -116,6 +116,8 @@ void MapperNode::declareParameters()
   declare_parameter<bool>("ct_estimate_time_offset", false);
   declare_parameter<bool>("use_intensity_frontend", false);
   declare_parameter<bool>("use_intensity_loop", false);
+  declare_parameter<int>("intensity_loop_max_features", 48);
+  declare_parameter<int>("intensity_loop_max_candidates", 3);
   declare_parameter<bool>("enable_tilt_projection", false);
   declare_parameter<double>("imu_bias_alpha", 0.08);
   declare_parameter<double>("odom_timeout", 1.0);
@@ -199,6 +201,10 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
     get_parameter("ct_estimate_time_offset").as_bool();
   cfg.core.use_intensity_frontend = get_parameter("use_intensity_frontend").as_bool();
   cfg.core.use_intensity_loop = get_parameter("use_intensity_loop").as_bool();
+  cfg.core.intensity_loop.max_features_per_submap =
+    static_cast<int>(get_parameter("intensity_loop_max_features").as_int());
+  cfg.core.intensity_loop.max_candidates =
+    static_cast<int>(get_parameter("intensity_loop_max_candidates").as_int());
   cfg.core.enable_tilt_projection = get_parameter("enable_tilt_projection").as_bool();
   cfg.core.imu_bias_alpha = get_parameter("imu_bias_alpha").as_double();
   cfg.odom_timeout_s = get_parameter("odom_timeout").as_double();

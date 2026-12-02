@@ -412,6 +412,7 @@ MapperPipelineDiagnostics MapperPipeline::diagnostics() const
   d.num_pruned_submaps = core_.numPrunedSubmaps();
   d.online_calib = core_.onlineCalibStatus();
   d.ct_time_offset_s = core_.continuousTimeOffsetS();
+  d.intensity_diag = core_.intensityDiagnostics();
   return d;
 }
 

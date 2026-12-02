@@ -184,6 +184,7 @@ void MapperCore::reset()
   online_calib_.reset();
   bev_index_.clear();
   intensity_loop_index_.clear();
+  intensity_diag_ = IntensityDiagnostics{};
   ct_time_offset_s_ = 0.0;
   calib_odom_accum_ = Pose2{};
   pending_global_loops_.clear();
@@ -603,9 +604,20 @@ MapperUpdate MapperCore::processScanWithDelta(
       const double v_max = eig_c.eigenvalues()(1);
       if (v_max / v_min > 12.5 && v_max >= 0.5) {
         const Eigen::Vector2d tdir = eig_c.eigenvectors().col(1);
+        const auto ti_fe0 = std::chrono::steady_clock::now();
         const IntensityRefineResult ir = primary_sm.grid->refineTangentialWithIntensity(
           mr.pose, scan, tdir, cfg_.intensity_frontend);
+        const auto ti_fe1 = std::chrono::steady_clock::now();
+        ++intensity_diag_.frontend_eval_frames;
+        intensity_diag_.frontend_total_ms +=
+          std::chrono::duration<double, std::milli>(ti_fe1 - ti_fe0).count();
+        if (ir.reason == IntensityRefineReason::kMultipeakAmbiguous ||
+          ir.reason == IntensityRefineReason::kWallDisagree)
+        {
+          ++intensity_diag_.frontend_multipeak_abstains;
+        }
         if (ir.accepted) {
+          ++intensity_diag_.frontend_accepted_frames;
           const Pose2 shifted(
             mr.pose.x + ir.delta_s_m * tdir.x(),
             mr.pose.y + ir.delta_s_m * tdir.y(),
@@ -1290,6 +1302,14 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
 {
   // 1. 回挂后台已构建完成的子图 MapField
   for (const auto & r : results) {
+    intensity_diag_.loop_hints_evaluated +=
+      static_cast<std::uint64_t>(std::max(0, r.intensity_hints_evaluated));
+    intensity_diag_.loop_hints_blocked_by_obs +=
+      static_cast<std::uint64_t>(std::max(0, r.intensity_hints_blocked_by_obs));
+    if (r.found && r.used_intensity_pose_hint) {
+      ++intensity_diag_.loop_hints_accepted;
+    }
+    intensity_diag_.loop_retrieval_total_ms += r.intensity_retrieval_ms;
     for (const auto & feat : r.built_intensity_features) {
       intensity_loop_index_.addFeatures(feat);
     }
@@ -1390,6 +1410,14 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, bool allow_global_fallback)
 
   const LoopWorkerResult res =
     AsyncLoopWorker::evaluateJob(job, *loop_matcher_, *loop_fine_matcher_);
+  intensity_diag_.loop_hints_evaluated +=
+    static_cast<std::uint64_t>(std::max(0, res.intensity_hints_evaluated));
+  intensity_diag_.loop_hints_blocked_by_obs +=
+    static_cast<std::uint64_t>(std::max(0, res.intensity_hints_blocked_by_obs));
+  if (res.found && res.used_intensity_pose_hint) {
+    ++intensity_diag_.loop_hints_accepted;
+  }
+  intensity_diag_.loop_retrieval_total_ms += res.intensity_retrieval_ms;
   for (const auto & feat : res.built_intensity_features) {
     intensity_loop_index_.addFeatures(feat);
   }
