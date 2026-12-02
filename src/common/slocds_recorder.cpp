@@ -138,24 +138,67 @@ void SlocdsRecorder::record_scan(double stamp_s, const Pose2 & odom_pose, const 
     beams.begin(), beams.end(),
     [](const Beam & a, const Beam & b) {return a.ang < b.ang;});
   const double amin = beams.front().ang;
-  const double ainc = (beams.back().ang - amin) / static_cast<double>(beams.size() - 1u);
+  const double amax = beams.back().ang;
+  const double span = amax - amin;
+  if (span < 1e-4) {
+    return;
+  }
+
+  // 从相邻有效光束角间距的下四分位数恢复原始等角分辨率，空缺扇区填 0.0，避免门洞/盲区导致整帧角度非线性拉伸
+  std::vector<double> d_angs;
+  d_angs.reserve(beams.size());
+  for (std::size_t i = 1; i < beams.size(); ++i) {
+    const double da = beams[i].ang - beams[i - 1].ang;
+    if (da > 1e-4) {
+      d_angs.push_back(da);
+    }
+  }
+  double ainc = 0.0043633;  // 默认 ~0.25 deg
+  if (!d_angs.empty()) {
+    const std::size_t q_idx = d_angs.size() / 4u;
+    std::nth_element(d_angs.begin(), d_angs.begin() + static_cast<std::ptrdiff_t>(q_idx),
+      d_angs.end());
+    ainc = std::clamp(d_angs[q_idx], 0.001, 0.25);
+  }
+  constexpr std::size_t kMaxGridBins = 4096u;
+  std::size_t num_bins = static_cast<std::size_t>(std::llround(span / ainc)) + 1u;
+  if (num_bins < 2u) {
+    num_bins = 2u;
+  } else if (num_bins > kMaxGridBins) {
+    num_bins = kMaxGridBins;
+  }
+  ainc = span / static_cast<double>(num_bins - 1u);
+
+  std::vector<double> grid_r(num_bins, 0.0);
+  std::vector<float> grid_i(has_int ? num_bins : 0u, 0.0f);
+  for (const auto & b : beams) {
+    const std::int64_t idx_ll = static_cast<std::int64_t>(std::llround((b.ang - amin) / ainc));
+    const std::size_t idx = static_cast<std::size_t>(
+      std::clamp<std::int64_t>(idx_ll, 0, static_cast<std::int64_t>(num_bins - 1u)));
+    if (grid_r[idx] <= 0.0 || b.r < grid_r[idx]) {
+      grid_r[idx] = b.r;
+      if (has_int) {
+        grid_i[idx] = b.inten;
+      }
+    }
+  }
 
   std::ostringstream oss;
   oss << std::fixed << std::setprecision(6)
       << "SCAN " << stamp_s << " "
       << odom_pose.x << " " << odom_pose.y << " " << odom_pose.theta << " "
       << std::setprecision(7) << amin << " " << ainc << " "
-      << std::setprecision(3) << rmax << " " << beams.size();
+      << std::setprecision(3) << rmax << " " << num_bins;
   oss << std::setprecision(4);
-  for (const auto & b : beams) {
-    oss << " " << b.r;
+  for (const double rv : grid_r) {
+    oss << " " << rv;
   }
   oss << "\n";
   if (has_int) {
-    oss << std::setprecision(6) << "INTENSITY " << stamp_s << " " << beams.size()
+    oss << std::setprecision(6) << "INTENSITY " << stamp_s << " " << num_bins
         << std::setprecision(3);
-    for (const auto & b : beams) {
-      oss << " " << b.inten;
+    for (const float iv : grid_i) {
+      oss << " " << iv;
     }
     oss << "\n";
   }
