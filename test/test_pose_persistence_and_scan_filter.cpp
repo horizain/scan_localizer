@@ -157,6 +157,34 @@ TEST(MultiLidarOriginTest, FilterAndBeamPhysicsHonorPerBeamOrigins)
   EXPECT_GT(stats.wall_visibility, 0.85);
 }
 
+TEST(ScanFilterTest, JumpEdgeAndGrazingAngleFilterRemovesVeilAndObliqueHits)
+{
+  sloc::Scan sc;
+  for (int i = 0; i < 40; ++i) {
+    const double y = -1.0 + 0.05 * static_cast<double>(i);
+    if (i == 20) {
+      sc.points.emplace_back(3.2, y);
+      sc.intensities.push_back(5.0f);
+    } else {
+      sc.points.emplace_back(2.0, y);
+      sc.intensities.push_back(50.0f);
+    }
+  }
+  for (int j = 0; j < 15; ++j) {
+    sc.points.emplace_back(2.0 + 0.08 * static_cast<double>(j), 0.05);
+    sc.intensities.push_back(20.0f);
+  }
+  sloc::ScanFilterConfig cfg;
+  cfg.jump_edge_thresh_m = 0.25;
+  cfg.max_grazing_angle_deg = 78.0;
+  const sloc::Scan out = sloc::filter_scan(sc, cfg);
+  EXPECT_EQ(out.intensities.size(), out.points.size());
+  EXPECT_LT(out.points.size(), sc.points.size() - 10u);
+  for (const auto & pt : out.points) {
+    EXPECT_FALSE(std::abs(pt.x() - 3.2) < 0.05 && std::abs(pt.y()) < 0.05);
+  }
+}
+
 }  // namespace
 
 TEST(ScanFilterTest, ProjectScanHorizontalCompensatesPitchAndRoll)

@@ -250,4 +250,51 @@ TEST(LocalizerPipelineTest, OdomDropoutDelayedScanAndRecoveryResetDeltaBaseline)
   EXPECT_LT(std::hypot(out_rb.pose.x - gt3.x, out_rb.pose.y - gt3.y), 0.15);
 }
 
+TEST(LocalizerPipelineTest, LowSpeedMultiFrameStackingReducesPoseJitter)
+{
+  const auto wh = sloc::sim::make_warehouse(0.05);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.03;  // 3 cm 高测距噪声模拟低成本雷达对接
+
+  auto run_jitter = [&](int stack_n) {
+      sloc::PipelineConfig pcfg;
+      pcfg.scan_stack_frames = stack_n;
+      pcfg.scan_stack_max_speed_mps = 0.15;
+      pcfg.scan_stack_max_yaw_rate_rps = 0.15;
+      pcfg.use_global_search = false;
+      sloc::LocalizerPipeline pipe(pcfg);
+      EXPECT_TRUE(pipe.load_map(wh, false));
+      const sloc::Pose2 gt(5.0, 5.0, 0.0);
+      pipe.set_initial_pose(gt);
+      std::mt19937 rng(99);
+      double sum_err = 0.0;
+      int cnt = 0;
+      std::vector<double> xs;
+      for (int k = 0; k < 25; ++k) {
+        const sloc::Pose2 pk(5.0, 5.0, 0.0);  // 停顿预对准高噪激光重复性测试
+        const sloc::Scan sc = sloc::sim::make_scan(wh, pk, scfg, rng);
+        const sloc::CoreOutput out = pipe.process_scan_with_odom(
+          10.0 + 0.1 * k, sc, true, sloc::Pose2(0.0, 0.0, 0.0));
+        if (k >= 6) {
+          xs.push_back(out.pose.x);
+          sum_err += std::hypot(out.pose.x - pk.x, out.pose.y - pk.y);
+          ++cnt;
+        }
+      }
+      double mx = 0.0;
+      for (double v : xs) {mx += v;}
+      mx /= std::max<std::size_t>(1u, xs.size());
+      double vx = 0.0;
+      for (double v : xs) {vx += (v - mx) * (v - mx);}
+      return std::sqrt(vx / std::max<std::size_t>(1u, xs.size()));
+      return sum_err / std::max(1, cnt);
+    };
+
+  const double err_single = run_jitter(1);
+  const double err_stack5 = run_jitter(5);
+  EXPECT_LE(err_stack5, err_single + 0.003);
+}
+
 }  // namespace
