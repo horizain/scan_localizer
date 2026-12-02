@@ -123,7 +123,10 @@ MapperCore::MapperCore(const MapperConfig & cfg)
 : cfg_(cfg), online_calib_(cfg.online_calib)
 {
   cfg_.submap_num_scans = std::max(6, cfg_.submap_num_scans);
-  if (cfg_.use_intensity_frontend) {cfg_.submap.use_intensity_layer = true;}
+  if (cfg_.use_intensity_frontend || cfg_.use_intensity_loop) {
+    cfg_.submap.use_intensity_layer = true;
+  }
+  intensity_loop_index_ = IntensityLoopIndex(cfg_.intensity_loop);
   cfg_.scan_subsample = std::max(1, cfg_.scan_subsample);
   cfg_.imu_bias_alpha = std::clamp(cfg_.imu_bias_alpha, 0.001, 0.5);
   cfg_.max_gyro_bias = std::max(0.05, cfg_.max_gyro_bias);
@@ -180,6 +183,7 @@ void MapperCore::reset()
   pruned_submaps_ = 0;
   online_calib_.reset();
   bev_index_.clear();
+  intensity_loop_index_.clear();
   ct_time_offset_s_ = 0.0;
   calib_odom_accum_ = Pose2{};
   pending_global_loops_.clear();
@@ -806,6 +810,9 @@ MapperUpdate MapperCore::processScanWithDelta(
     done.bev_descriptor = done.grid->computeBevDescriptor(done.grid->centerWorld());
     done.has_bev_descriptor = true;
     bev_index_.addSubmap(done.id, *done.grid);
+    if (cfg_.use_intensity_loop && !cfg_.async_loop_closure) {
+      intensity_loop_index_.addSubmap(done.id, *done.grid);
+    }
     if (!cfg_.async_loop_closure) {
       done.field = done.grid->freezeToMapField(
         cfg_.map_field_sigma, cfg_.loop_map_resolution_m);
@@ -954,6 +961,7 @@ void MapperCore::pruneStaleSubmapsIfNeeded()
     }
     const int victim_id = finished_submaps_[victim].id;
     bev_index_.removeSubmap(victim_id);
+    intensity_loop_index_.removeSubmap(victim_id);
     finished_submaps_.erase(finished_submaps_.begin() + static_cast<std::ptrdiff_t>(victim));
     field_lru_order_.erase(
       std::remove(field_lru_order_.begin(), field_lru_order_.end(), victim_id),
@@ -994,6 +1002,7 @@ bool MapperCore::buildLoopJob(
   ScanDescriptor query_bev_desc{};
   bool has_query_bev = false;
   std::unordered_map<int, BevMatchResult> bev_hints;
+  std::unordered_map<int, IntensityLoopMatch> intensity_hints;
   Pose2 q_in_active_sm{};
   if (!active_submaps_.empty() && active_submaps_.front().grid &&
     active_submaps_.front().grid->numInserts() >= 8)
@@ -1011,6 +1020,21 @@ bool MapperCore::buildLoopJob(
         const auto q_kps = bev_index_.extract(*psm.grid, psm.id);
         for (const auto & hm : bev_index_.query(q_kps, max_cand_sm_id, 3)) {
           bev_hints[hm.submap_id] = hm;
+        }
+      }
+    }
+    if (cfg_.use_intensity_loop && allow_global_fallback &&
+      cfg_.enable_global_loop_fallback &&
+      intensity_loop_index_.numIndexedSubmaps() > 0u)
+    {
+      const int max_cand_sm_id = psm.id - std::max(1, cfg_.loop_min_submap_gap);
+      if (max_cand_sm_id >= 0) {
+        const auto q_int_feats = IntensityLoopIndex::extract(
+          psm.id, *psm.grid, cfg_.intensity_loop);
+        for (const auto & im : intensity_loop_index_.query(
+            q_int_feats, max_cand_sm_id, cfg_.intensity_loop.max_candidates))
+        {
+          intensity_hints[im.submap_id] = im;
         }
       }
     }
@@ -1137,6 +1161,17 @@ bool MapperCore::buildLoopJob(
       snap.bev_pose_hint_in_sm = bh_it->second.T_cand_from_query * q_in_active_sm;
       snap.bev_inlier_count = bh_it->second.inliers;
     }
+    auto ih_it = intensity_hints.find(sm.id);
+    if (ih_it != intensity_hints.end()) {
+      snap.has_intensity_pose_hint = true;
+      snap.intensity_pose_hint_in_sm = ih_it->second.T_target_query * q_in_active_sm;
+      snap.intensity_inlier_count = ih_it->second.inlier_count;
+      if (ih_it->second.has_competing_hint) {
+        snap.has_intensity_competing_hint = true;
+        snap.intensity_competing_hint_in_sm =
+          ih_it->second.competing_T_target_query * q_in_active_sm;
+      }
+    }
     snap.field = sm.field;
     scored.push_back({dist, std::move(snap)});
   }
@@ -1199,7 +1234,9 @@ std::vector<PendingSubmapBuild> MapperCore::takePendingSubmapBuilds()
       sm.grid && !sm.grid->empty())
     {
       sm.build_dispatched = true;
-      out.push_back({sm.id, cfg_.map_field_sigma, cfg_.loop_map_resolution_m, sm.grid});
+      out.push_back({
+        sm.id, cfg_.map_field_sigma, cfg_.loop_map_resolution_m, sm.grid,
+        cfg_.use_intensity_loop, cfg_.intensity_loop});
     }
   }
   return out;
@@ -1253,6 +1290,9 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
 {
   // 1. 回挂后台已构建完成的子图 MapField
   for (const auto & r : results) {
+    for (const auto & feat : r.built_intensity_features) {
+      intensity_loop_index_.addFeatures(feat);
+    }
     for (const auto & bf : r.built_fields) {
       if (!bf.second || !bf.second->valid()) {
         continue;
@@ -1350,6 +1390,9 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, bool allow_global_fallback)
 
   const LoopWorkerResult res =
     AsyncLoopWorker::evaluateJob(job, *loop_matcher_, *loop_fine_matcher_);
+  for (const auto & feat : res.built_intensity_features) {
+    intensity_loop_index_.addFeatures(feat);
+  }
   for (const auto & bf : res.built_fields) {
     if (!bf.second || !bf.second->valid()) {
       continue;

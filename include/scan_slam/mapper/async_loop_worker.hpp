@@ -37,6 +37,7 @@
 #include "scan_slam/common/map_field.hpp"
 #include "scan_slam/common/se2.hpp"
 #include "scan_slam/mapper/pose_graph_2d.hpp"
+#include "scan_slam/mapper/intensity_loop_index.hpp"
 #include "scan_slam/mapper/submap_grid.hpp"
 #include "scan_slam/matching/matchers.hpp"
 
@@ -72,6 +73,11 @@ struct LoopCandidateSnapshot
   bool has_bev_pose_hint{false};       // MapClosures BEV 特征树 + RANSAC 直接解出的 SE(2) 初值
   Pose2 bev_pose_hint_in_sm{};
   int bev_inlier_count{0};
+  bool has_intensity_pose_hint{false};
+  Pose2 intensity_pose_hint_in_sm{};
+  bool has_intensity_competing_hint{false};
+  Pose2 intensity_competing_hint_in_sm{};
+  int intensity_inlier_count{0};
   std::shared_ptr<const MapField> field;
 };
 
@@ -81,6 +87,8 @@ struct PendingSubmapBuild
   double sigma_m{0.20};
   double target_res{0.05};
   std::shared_ptr<const SubmapGrid> grid;
+  bool build_intensity_features{false};
+  IntensityLoopConfig intensity_loop_cfg{};
 };
 
 struct LoopJob
@@ -137,6 +145,11 @@ struct LoopWorkerResult
   double cpu_ms{0.0};
   std::vector<Pose2> optimized_poses;
   std::vector<std::pair<int, std::shared_ptr<MapField>>> built_fields;
+  std::vector<IntensitySubmapFeatures> built_intensity_features;
+  int intensity_hints_evaluated{0};
+  int intensity_hints_blocked_by_obs{0};
+  bool used_intensity_pose_hint{false};
+  double intensity_retrieval_ms{0.0};
 };
 
 class AsyncLoopWorker

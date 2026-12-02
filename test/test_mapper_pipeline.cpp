@@ -583,3 +583,97 @@ TEST(MapperPipelineTest, ContinuousTimeSe2SplineDeskewsLowRateFastTurnAndEstimat
   EXPECT_TRUE(std::isfinite(upd.pose.x));
   EXPECT_TRUE(std::isfinite(upd.pose.y));
 }
+
+TEST(MapperPipelineTest, IntensityLoopIndexGeneratesSe2PoseHintAndBypassObsStats)
+{
+  SubmapConfig sc;
+  sc.resolution = 0.05;
+  sc.use_intensity_layer = true;
+  auto sm0 = std::make_shared<SubmapGrid>(0, Pose2(0.0, 0.0, 0.0), sc);
+  auto sm1 = std::make_shared<SubmapGrid>(1, Pose2(0.0, 0.0, 0.0), sc);
+
+  auto wall_i = [](double s) -> float {
+      return static_cast<float>(
+        35.0 + 35.0 * std::sin(1.2 * s) + 25.0 * std::cos(2.7 * s + 0.3) +
+        ((s > 1.5 && s < 2.2) ? 45.0 : 0.0) +
+        ((s > 4.0 && s < 4.5) ? 50.0 : 0.0));
+    };
+
+  const Pose2 T_0_1(1.5, -0.8, 1.57079632679);
+  const Pose2 T_1_0 = T_0_1.inverse();
+  auto build_room_scan = [&](const Pose2 & pose_in_0, double gain, double bias) {
+      Scan out;
+      for (int i = 0; i <= 100; ++i) {
+        const double x0 = 0.06 * static_cast<double>(i);
+        const Vec2 p_top_0(x0, 2.5);
+        const Pose2 inv0 = pose_in_0.inverse();
+        const double ci = std::cos(inv0.theta), si = std::sin(inv0.theta);
+        out.points.emplace_back(
+          inv0.x + ci * p_top_0.x() - si * p_top_0.y(),
+          inv0.y + si * p_top_0.x() + ci * p_top_0.y());
+        out.intensities.push_back(static_cast<float>(gain * wall_i(x0) + bias));
+      }
+      for (int j = 0; j <= 80; ++j) {
+        const double y0 = -1.5 + 0.05 * static_cast<double>(j);
+        const Vec2 p_right_0(6.0, y0);
+        const Pose2 inv0 = pose_in_0.inverse();
+        const double ci = std::cos(inv0.theta), si = std::sin(inv0.theta);
+        out.points.emplace_back(
+          inv0.x + ci * p_right_0.x() - si * p_right_0.y(),
+          inv0.y + si * p_right_0.x() + ci * p_right_0.y());
+        out.intensities.push_back(static_cast<float>(gain * wall_i(y0 + 3.0) + bias));
+      }
+      return out;
+    };
+
+  for (int k = 0; k < 4; ++k) {
+    const Pose2 p0(1.0 + 0.6 * k, 0.5, 0.0);
+    sm0->insertScan(p0, build_room_scan(p0, 1.0, 0.0));
+    const Pose2 p1 = T_1_0 * p0;
+    sm1->insertScan(p1, build_room_scan(p0, 1.15, 8.0));
+  }
+
+  AsyncLoopWorker worker;
+  PendingSubmapBuild pb;
+  pb.submap_id = 0;
+  pb.grid = sm0;
+  pb.sigma_m = 0.20;
+  pb.target_res = 0.05;
+  pb.build_intensity_features = true;
+  worker.enqueue_submap_build(std::move(pb));
+  ASSERT_TRUE(worker.wait_idle(5000));
+  const auto res_list = worker.drain_results();
+  ASSERT_EQ(res_list.size(), 1u);
+  ASSERT_EQ(res_list[0].built_intensity_features.size(), 1u);
+  ASSERT_GE(res_list[0].built_intensity_features[0].keypoints.size(), 4u);
+
+  IntensityLoopIndex idx;
+  idx.addFeatures(res_list[0].built_intensity_features[0]);
+  const auto q_feats = IntensityLoopIndex::extract(1, *sm1);
+  ASSERT_GE(q_feats.keypoints.size(), 4u);
+  const auto matches = idx.query(q_feats, 0, 3);
+  ASSERT_FALSE(matches.empty());
+  EXPECT_EQ(matches[0].submap_id, 0);
+  EXPECT_NEAR(matches[0].T_target_query.x, T_0_1.x, 0.35);
+  EXPECT_NEAR(matches[0].T_target_query.y, T_0_1.y, 0.35);
+  EXPECT_NEAR(wrap_angle(matches[0].T_target_query.theta - T_0_1.theta), 0.0, 0.15);
+
+  LoopJob job;
+  job.allow_global_fallback = true;
+  for (int i = -30; i <= 30; ++i) {
+    job.scan.points.emplace_back(0.1 * i, 1.5);
+    job.scan.points.emplace_back(0.1 * i, -1.5);
+  }
+  LoopCandidateSnapshot cand;
+  cand.submap_id = 0;
+  cand.has_intensity_pose_hint = true;
+  cand.intensity_pose_hint_in_sm = Pose2(2.0, 0.5, 0.0);
+  cand.field = res_list[0].built_fields[0].second;
+  job.candidates.push_back(cand);
+  CorrelativeMatcher lm;
+  auto fm = make_matcher("field_gn");
+  const LoopWorkerResult eval_res = AsyncLoopWorker::evaluateJob(job, lm, *fm);
+  EXPECT_EQ(eval_res.intensity_hints_evaluated, 1);
+  EXPECT_EQ(eval_res.intensity_hints_blocked_by_obs, 1);
+  EXPECT_FALSE(eval_res.found);
+}
