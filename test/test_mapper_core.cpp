@@ -872,3 +872,95 @@ TEST(MapperCoreTest, BevFeatureIndexHbstAndRansacRecovers180DegPoseDirectly)
   index.removeSubmap(0);
   EXPECT_EQ(index.numIndexedSubmaps(), 1u);
 }
+
+TEST(MapperCoreTest, IntensityLayerThreeHardLocksAndCorridorSlipReduction)
+{
+  // 1) 验证 IntensityLayer2D 视角多样化防静止刷置信度 + 伴随二进制 IO + 三道硬锁
+  IntensityLayer2D layer;
+  layer.ensureGrid(400, 120, -2.0, -3.0, 0.05);
+
+  auto wall_intensity = [](double x, bool repeated) -> float {
+      if (repeated) {
+        const double ph = std::fmod(std::max(0.0, x), 1.5);
+        return (ph >= 0.3 && ph <= 0.6) ? 95.0f : 30.0f;
+      }
+      return static_cast<float>(
+        45.0 + 22.0 * std::sin(0.85 * x) + 15.0 * std::cos(2.1 * x + 0.5) +
+        ((x >= 4.2 && x <= 4.7) ? 38.0 : 0.0));
+    };
+
+  auto make_corridor_scan = [&](double robot_x, bool repeated, double gain, double bias,
+      double right_shift_m = 0.0) {
+      Scan sc;
+      for (int i = -80; i <= 80; ++i) {
+        const double lx = 0.05 * static_cast<double>(i);
+        const double wx = robot_x + lx;
+        sc.points.emplace_back(lx, 1.5);
+        sc.intensities.push_back(static_cast<float>(gain * wall_intensity(wx, repeated) + bias));
+        sc.points.emplace_back(lx, -1.5);
+        sc.intensities.push_back(
+          static_cast<float>(gain * wall_intensity(wx + right_shift_m, repeated) + bias));
+      }
+      return sc;
+    };
+
+  const Scan static_sc = make_corridor_scan(5.0, false, 1.0, 0.0);
+  for (int k = 0; k < 10; ++k) {
+    layer.insertScan(Pose2(5.0, 0.0, 0.0), static_sc);
+  }
+  double m0 = 0.0, s0 = 0.0;
+  int obs0 = 0;
+  ASSERT_TRUE(layer.cellStats(140, 90, m0, s0, obs0));
+  EXPECT_LE(obs0, 2);
+
+  for (int k = 0; k <= 16; ++k) {
+    const double rx = 2.0 + 0.4 * static_cast<double>(k);
+    layer.insertScan(Pose2(rx, 0.0, 0.0), make_corridor_scan(rx, false, 1.0, 0.0));
+  }
+
+  const Scan query_sc = make_corridor_scan(5.2, false, 1.20, 10.0);
+  const IntensityRefineResult r_ok = layer.refineAlongDirection(
+    Pose2(5.0, 0.0, 0.0), query_sc, Eigen::Vector2d(1.0, 0.0));
+  EXPECT_TRUE(r_ok.accepted);
+  EXPECT_NEAR(r_ok.delta_s_m, 0.20, 0.03);
+
+  const Scan conflict_sc = make_corridor_scan(5.2, false, 1.0, 0.0, 0.22);
+  const IntensityRefineResult r_disagree = layer.refineAlongDirection(
+    Pose2(5.0, 0.0, 0.0), conflict_sc, Eigen::Vector2d(1.0, 0.0));
+  EXPECT_FALSE(r_disagree.accepted);
+  EXPECT_TRUE(
+    r_disagree.reason == IntensityRefineReason::kWallDisagree ||
+    r_disagree.reason == IntensityRefineReason::kMultipeakAmbiguous);
+
+  Scan uniform_sc = query_sc;
+  std::fill(uniform_sc.intensities.begin(), uniform_sc.intensities.end(), 40.0f);
+  const IntensityRefineResult r_unif = layer.refineAlongDirection(
+    Pose2(5.0, 0.0, 0.0), uniform_sc, Eigen::Vector2d(1.0, 0.0));
+  EXPECT_FALSE(r_unif.accepted);
+  EXPECT_EQ(r_unif.reason, IntensityRefineReason::kUniformWall);
+
+  IntensityLayer2D rep_layer;
+  rep_layer.ensureGrid(400, 120, -2.0, -3.0, 0.05);
+  for (int k = 0; k <= 16; ++k) {
+    const double rx = 2.0 + 0.4 * static_cast<double>(k);
+    rep_layer.insertScan(Pose2(rx, 0.0, 0.0), make_corridor_scan(rx, true, 1.0, 0.0));
+  }
+  IntensityFrontendConfig rep_cfg;
+  rep_cfg.search_radius_m = 1.6;
+  const IntensityRefineResult r_rep = rep_layer.refineAlongDirection(
+    Pose2(5.0, 0.0, 0.0), make_corridor_scan(5.0, true, 1.0, 0.0),
+    Eigen::Vector2d(1.0, 0.0), rep_cfg);
+  EXPECT_FALSE(r_rep.accepted);
+  EXPECT_EQ(r_rep.reason, IntensityRefineReason::kMultipeakAmbiguous);
+
+  const std::string bin_path = "/tmp/test_scan_slam_step1.intensity.bin";
+  std::string err;
+  ASSERT_TRUE(layer.saveToFile(bin_path, 0x12345678ULL, "lidar_v1", err)) << err;
+  IntensityLayer2D loaded;
+  ASSERT_TRUE(loaded.loadFromFile(bin_path, 0x12345678ULL, "lidar_v1", err)) << err;
+  const IntensityRefineResult r_loaded = loaded.refineAlongDirection(
+    Pose2(5.0, 0.0, 0.0), query_sc, Eigen::Vector2d(1.0, 0.0));
+  EXPECT_TRUE(r_loaded.accepted);
+  EXPECT_NEAR(r_loaded.delta_s_m, 0.20, 0.04);
+  EXPECT_FALSE(loaded.loadFromFile(bin_path, 0x12345678ULL, "other_lidar", err));
+}

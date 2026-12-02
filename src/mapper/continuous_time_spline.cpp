@@ -430,6 +430,12 @@ ContinuousTimeResult ContinuousTimeSe2Spline::optimizeScan(
 
   res.valid = true;
   res.pose_at_scan = T_ref;
+  if (raw_scan.intensities.size() == deskewed.points.size()) {
+    deskewed.intensities = raw_scan.intensities;
+  }
+  if (raw_scan.sensor_ids.size() == deskewed.points.size()) {
+    deskewed.sensor_ids = raw_scan.sensor_ids;
+  }
   res.deskewed_scan = std::move(deskewed);
   res.estimated_time_offset_s = tl_final;
   res.used_points = last_used;

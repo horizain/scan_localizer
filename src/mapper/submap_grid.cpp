@@ -324,6 +324,10 @@ void SubmapGrid::insertScan(const Pose2 & pose_in_world, const Scan & scan)
     updateCell(x1, y1, l_hit_);
     updateRayTsdf(r.ox, r.oy, r.hx, r.hy);
   }
+  if (cfg_.use_intensity_layer && scan.hasIntensities()) {
+    intensity_layer_.ensureGrid(width_, height_, origin_x_, origin_y_, cfg_.resolution);
+    intensity_layer_.insertScan(pose_in_world, scan);
+  }
   ++num_inserts_;
 }
 

@@ -300,6 +300,24 @@ bool load_dataset(
       if (fr.scan.points.size() >= 10u) {
         frames.push_back(std::move(fr));
       }
+    } else if (tag == "INTENSITY" && !frames.empty()) {
+      double istamp = 0.0;
+      int n = 0;
+      if ((iss >> istamp >> n) && n > 0 &&
+        std::abs(frames.back().stamp_s - istamp) <= 1e-4)
+      {
+        std::vector<float> raw_i(static_cast<std::size_t>(n), 0.0f);
+        bool ok = true;
+        for (int i = 0; i < n; ++i) {
+          if (!(iss >> raw_i[static_cast<std::size_t>(i)])) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok && raw_i.size() == frames.back().scan.points.size()) {
+          frames.back().scan.intensities = std::move(raw_i);
+        }
+      }
     } else if (tag == "IMU") {
       ImuSample im;
       if (iss >> im.stamp_s >> im.wz) {

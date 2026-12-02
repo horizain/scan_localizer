@@ -33,6 +33,7 @@
 #include <memory>
 #include <vector>
 
+#include "scan_slam/common/intensity_layer.hpp"
 #include "scan_slam/common/se2.hpp"
 #include "scan_slam/matching/matchers.hpp"
 
@@ -69,6 +70,9 @@ struct CoreConfig
   double odom_jump_max_rot{0.45};        // 单帧里程计转角突变阈值 (rad)，<=0 关闭
   // IMU 融合（可选）：陀螺积分 Δyaw 替换轮式 Δθ（平移仍取轮式）
   bool use_imu_yaw{false};
+  // 可选已知地图反射纹理切向修正（默认关闭零开销；仅在走廊退化且加载伴随强度层时触发）
+  bool use_intensity_frontend{false};
+  IntensityFrontendConfig intensity_frontend{};
   double imu_rot_var_per_rad{2e-5};      // MEMS 陀螺短时精度高两个数量级
   // 4D EKF 陀螺零偏估计（状态 [x, y, theta, b_g]^T）
   double gyro_bias_init_var{1e-2};       // 初始零偏方差 (rad/s)²
@@ -150,6 +154,7 @@ public:
   explicit LocalizerCore(CoreConfig cfg = {});
 
   void set_map(std::shared_ptr<const MapField> field);
+  void set_intensity_layer(std::shared_ptr<const IntensityLayer2D> layer);
   void set_matcher(std::shared_ptr<const Matcher> m);
   void set_initial_pose(const Pose2 & p);
   void set_initial_pose(const Pose2 & p, const Cov3 & cov);
@@ -225,6 +230,7 @@ private:
 
   CoreConfig cfg_;
   std::shared_ptr<const MapField> field_;
+  std::shared_ptr<const IntensityLayer2D> intensity_layer_;
   std::shared_ptr<const Matcher> matcher_;
   GlobalFn global_fn_;
   GlobalMultiFn global_multi_fn_;

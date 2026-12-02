@@ -114,6 +114,7 @@ void MapperNode::declareParameters()
   declare_parameter<bool>("use_continuous_time_frontend", false);
   declare_parameter<double>("ct_knot_dt_s", 0.05);
   declare_parameter<bool>("ct_estimate_time_offset", false);
+  declare_parameter<bool>("use_intensity_frontend", false);
   declare_parameter<bool>("enable_tilt_projection", false);
   declare_parameter<double>("imu_bias_alpha", 0.08);
   declare_parameter<double>("odom_timeout", 1.0);
@@ -195,6 +196,7 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
   cfg.core.ct_frontend.knot_dt_s = get_parameter("ct_knot_dt_s").as_double();
   cfg.core.ct_frontend.estimate_time_offset =
     get_parameter("ct_estimate_time_offset").as_bool();
+  cfg.core.use_intensity_frontend = get_parameter("use_intensity_frontend").as_bool();
   cfg.core.enable_tilt_projection = get_parameter("enable_tilt_projection").as_bool();
   cfg.core.imu_bias_alpha = get_parameter("imu_bias_alpha").as_double();
   cfg.odom_timeout_s = get_parameter("odom_timeout").as_double();
@@ -534,9 +536,16 @@ bool MapperNode::parseLaserScan(
 
   out_scan.points.clear();
   out_scan.origins.clear();
+  out_scan.intensities.clear();
+  out_scan.sensor_ids.clear();
   out_rel_times.clear();
   out_scan.points.reserve(msg.ranges.size());
   out_scan.origins.reserve(msg.ranges.size());
+  const bool has_intens =
+    (msg.intensities.size() == msg.ranges.size() && !msg.intensities.empty());
+  if (has_intens) {
+    out_scan.intensities.reserve(msg.ranges.size());
+  }
   const Vec2 origin_base(T_base_laser.translation().x(), T_base_laser.translation().y());
   const bool use_rel_times =
     std::isfinite(msg.time_increment) && std::abs(msg.time_increment) > 1e-9;
@@ -554,6 +563,9 @@ bool MapperNode::parseLaserScan(
     const Eigen::Vector3d p_base = T_base_laser * p_laser;
     out_scan.points.emplace_back(p_base.x(), p_base.y());
     out_scan.origins.push_back(origin_base);
+    if (has_intens) {
+      out_scan.intensities.push_back(msg.intensities[i]);
+    }
     if (use_rel_times) {
       out_rel_times.push_back(static_cast<double>(i) * static_cast<double>(msg.time_increment));
     }

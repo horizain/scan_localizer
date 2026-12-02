@@ -78,6 +78,11 @@ LocalizerCore::LocalizerCore(CoreConfig cfg)
   P4_(3, 3) = std::max(1e-9, cfg_.gyro_bias_init_var);
 }
 
+void LocalizerCore::set_intensity_layer(std::shared_ptr<const IntensityLayer2D> layer)
+{
+  intensity_layer_ = std::move(layer);
+}
+
 void LocalizerCore::set_map(std::shared_ptr<const MapField> f)
 {
   field_ = std::move(f);
@@ -660,6 +665,22 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
           const double xy_max = es_xy.eigenvalues().maxCoeff();
           if (std::isfinite(xy_min) && std::isfinite(xy_max) && xy_min > 1e-12) {
             cov_cond = xy_max / xy_min;
+            if (cfg_.use_intensity_frontend && intensity_layer_ && !intensity_layer_->empty() &&
+              active_scan->hasIntensities() && cov_cond > 12.5)
+            {
+              const Eigen::Vector2d tdir = es_xy.eigenvectors().col(1);
+              const IntensityRefineResult ir = intensity_layer_->refineAlongDirection(
+                mr.pose, *active_scan, tdir, cfg_.intensity_frontend);
+              if (ir.accepted) {
+                mr.pose = Pose2(
+                  mr.pose.x + ir.delta_s_m * tdir.x(),
+                  mr.pose.y + ir.delta_s_m * tdir.y(),
+                  mr.pose.theta);
+                const double new_var = std::min(xy_max, ir.sigma_s_m * ir.sigma_s_m);
+                const Eigen::Vector3d u3(tdir.x(), tdir.y(), 0.0);
+                R.noalias() -= (xy_max - new_var) * (u3 * u3.transpose());
+              }
+            }
           }
         }
       }
