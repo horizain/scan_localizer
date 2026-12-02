@@ -78,6 +78,37 @@ LocalizerCore::LocalizerCore(CoreConfig cfg)
   P4_(3, 3) = std::max(1e-9, cfg_.gyro_bias_init_var);
 }
 
+
+static void apply_intensity_corridor_refine(
+  const IntensityLayer2D * layer,
+  const Scan & scan,
+  const IntensityFrontendConfig & cfg,
+  const Eigen::Vector2d & tdir,
+  double xy_max,
+  Pose2 & pose_io,
+  Cov3 & R_io)
+{
+  if (!layer || layer->empty() || !scan.hasIntensities()) {
+    return;
+  }
+  const IntensityRefineResult ir = layer->refineAlongDirection(pose_io, scan, tdir, cfg);
+  if (!ir.accepted) {
+    return;
+  }
+  pose_io = Pose2(
+    pose_io.x + ir.delta_s_m * tdir.x(),
+    pose_io.y + ir.delta_s_m * tdir.y(),
+    pose_io.theta);
+  const double new_var = std::min(xy_max, ir.sigma_s_m * ir.sigma_s_m);
+  const Eigen::Vector3d u3(tdir.x(), tdir.y(), 0.0);
+  R_io.noalias() -= (xy_max - new_var) * (u3 * u3.transpose());
+}
+
+void LocalizerCore::set_intensity_layer(std::shared_ptr<const IntensityLayer2D> layer)
+{
+  intensity_layer_ = std::move(layer);
+}
+
 void LocalizerCore::set_map(std::shared_ptr<const MapField> f)
 {
   field_ = std::move(f);
@@ -660,6 +691,11 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
           const double xy_max = es_xy.eigenvalues().maxCoeff();
           if (std::isfinite(xy_min) && std::isfinite(xy_max) && xy_min > 1e-12) {
             cov_cond = xy_max / xy_min;
+            if (cfg_.use_intensity_frontend && cov_cond > 12.5) {
+              apply_intensity_corridor_refine(
+                intensity_layer_.get(), *active_scan, cfg_.intensity_frontend,
+                es_xy.eigenvectors().col(1), xy_max, mr.pose, R);
+            }
           }
         }
       }

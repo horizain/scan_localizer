@@ -27,6 +27,7 @@
 #include <memory>
 #include <vector>
 
+#include "scan_slam/common/intensity_layer.hpp"
 #include "scan_slam/common/map_field.hpp"
 #include "scan_slam/common/se2.hpp"
 #include "scan_slam/matching/matchers.hpp"
@@ -47,6 +48,7 @@ struct SubmapConfig
   double max_ray_range{25.0};     // 参与建图的最大激光距离 (m)
   double tsdf_trunc_m{0.15};      // 2D 连续 TSDF 截断带宽 (m)，解耦分辨率与捕获盆
   bool use_tsdf_matching{true};   // 活跃子图前端配准是否启用连续 TSDF 亚栅格精修
+  bool use_intensity_layer{false};  // 是否按需构建轻量 2D 反射强度层（默认关闭零开销）
 };
 
 class SubmapGrid
@@ -91,6 +93,15 @@ public:
   // 读取冻结后保留的 1B/格量化连续 TSDF（-128 未观测，[-127, 127] 映射 [-tau, +tau]）
   const std::vector<std::int8_t> & quantizedTsdfData() const {return tsdf_i8_;}
   double tsdfTruncM() const {return static_cast<double>(tsdf_trunc_);}
+  const IntensityLayer2D & intensityLayer() const {return intensity_layer_;}
+  IntensityRefineResult refineTangentialWithIntensity(
+    const Pose2 & pose_in_world,
+    const Scan & scan,
+    const Eigen::Vector2d & tangent_dir,
+    const IntensityFrontendConfig & cfg = {}) const
+  {
+    return intensity_layer_.refineAlongDirection(pose_in_world, scan, tangent_dir, cfg);
+  }
 
   // 查询世界系坐标 (wx, wy) 处的双线性插值占据概率与可选解析梯度 ∂P/∂(wx, wy)
   double probabilityAtWorld(
@@ -163,6 +174,7 @@ private:
 
   bool finished_{false};
   std::shared_ptr<MapField> frozen_field_;
+  IntensityLayer2D intensity_layer_;
 };
 
 }  // namespace sloc

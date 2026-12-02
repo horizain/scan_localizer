@@ -38,12 +38,18 @@ Scan filter_scan(const Scan & in, const ScanFilterConfig & cfg)
     cfg.crop_min_x <= cfg.crop_max_x && cfg.crop_min_y <= cfg.crop_max_y;
 
   const bool has_origins = (in.origins.size() == in.points.size());
+  const bool has_intens = (in.intensities.size() == in.points.size());
+  const bool has_sids = (in.sensor_ids.size() == in.points.size());
 
   // 1) 车体自遮挡裁剪（圆形 + 可选矩形 footprint）
   std::vector<Vec2> stage1;
   std::vector<Vec2> stage1_orig;
+  std::vector<float> stage1_int;
+  std::vector<std::uint8_t> stage1_sid;
   stage1.reserve(in.points.size());
   if (has_origins) {stage1_orig.reserve(in.origins.size());}
+  if (has_intens) {stage1_int.reserve(in.intensities.size());}
+  if (has_sids) {stage1_sid.reserve(in.sensor_ids.size());}
   for (std::size_t i = 0; i < in.points.size(); ++i) {
     const auto & pt = in.points[i];
     if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {continue;}
@@ -58,6 +64,8 @@ Scan filter_scan(const Scan & in, const ScanFilterConfig & cfg)
     }
     stage1.push_back(pt);
     if (has_origins) {stage1_orig.push_back(in.origins[i]);}
+    if (has_intens) {stage1_int.push_back(in.intensities[i]);}
+    if (has_sids) {stage1_sid.push_back(in.sensor_ids[i]);}
   }
 
   const bool use_outlier = std::isfinite(cfg.outlier_radius) && cfg.outlier_radius > 0.0 &&
@@ -66,6 +74,8 @@ Scan filter_scan(const Scan & in, const ScanFilterConfig & cfg)
     Scan out;
     out.points = std::move(stage1);
     if (has_origins) {out.origins = std::move(stage1_orig);}
+    if (has_intens) {out.intensities = std::move(stage1_int);}
+    if (has_sids) {out.sensor_ids = std::move(stage1_sid);}
     return out;
   }
 
@@ -78,6 +88,8 @@ Scan filter_scan(const Scan & in, const ScanFilterConfig & cfg)
   Scan out;
   out.points.reserve(stage1.size());
   if (has_origins) {out.origins.reserve(stage1_orig.size());}
+  if (has_intens) {out.intensities.reserve(stage1_int.size());}
+  if (has_sids) {out.sensor_ids.reserve(stage1_sid.size());}
   for (int i = 0; i < n; ++i) {
     const auto ui = static_cast<std::size_t>(i);
     const Vec2 & p = stage1[ui];
@@ -94,6 +106,8 @@ Scan filter_scan(const Scan & in, const ScanFilterConfig & cfg)
     if (nb >= min_nb) {
       out.points.push_back(p);
       if (has_origins) {out.origins.push_back(stage1_orig[ui]);}
+      if (has_intens) {out.intensities.push_back(stage1_int[ui]);}
+      if (has_sids) {out.sensor_ids.push_back(stage1_sid[ui]);}
     }
   }
   return out;
@@ -128,6 +142,12 @@ Scan project_scan_horizontal(const Scan & in, double roll_rad, double pitch_rad)
     for (const auto & o : in.origins) {
       out.origins.emplace_back(r00 * o.x() + r01 * o.y(), r10 * o.x() + r11 * o.y());
     }
+  }
+  if (in.intensities.size() == in.points.size()) {
+    out.intensities = in.intensities;
+  }
+  if (in.sensor_ids.size() == in.points.size()) {
+    out.sensor_ids = in.sensor_ids;
   }
   return out;
 }

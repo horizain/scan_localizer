@@ -140,6 +140,9 @@ struct MapperConfig
   // 低频 10-15Hz 机械雷达急转或双雷达异步场景按需开启）
   bool use_continuous_time_frontend{false};
   ContinuousTimeConfig ct_frontend{};
+  // 可选 2D 反射纹理前端切向修正（默认关闭：零开销；仅在走廊几何退化时触发三道硬锁修正）
+  bool use_intensity_frontend{false};
+  IntensityFrontendConfig intensity_frontend{};
 };
 
 struct Keyframe

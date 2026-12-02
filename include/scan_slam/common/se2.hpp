@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <iterator>
 #include <vector>
 
@@ -78,6 +79,14 @@ struct Scan
   // 可选逐束传感器原点（base_link 系）：空表示单雷达默认原点 (0,0)，零额外开销；
   // 多雷达场景下与 points 等长，供 beam_physics 按真实雷达位置做射线追踪防穿墙误拒。
   std::vector<Vec2> origins;    // 传感器系直角坐标点
+  // 可选逐束反射强度与多雷达来源 ID（空表示无强度/单雷达，零额外开销）
+  std::vector<float> intensities;
+  std::vector<std::uint8_t> sensor_ids;
+
+  bool hasIntensities() const
+  {
+    return !intensities.empty() && intensities.size() == points.size();
+  }
 };
 
 // 传感器系点云 → 世界系（缓冲复用重载，避免热循环重复分配）
@@ -182,6 +191,12 @@ inline Scan deskew_scan(
       out.origins.push_back(deskew_point(raw.origins[i], rel_times_s[i], vx, vy, wz));
     }
   }
+  if (raw.intensities.size() == raw.points.size()) {
+    out.intensities = raw.intensities;
+  }
+  if (raw.sensor_ids.size() == raw.points.size()) {
+    out.sensor_ids = raw.sensor_ids;
+  }
   return out;
 }
 
@@ -263,6 +278,12 @@ inline Scan deskew_scan_with_imu(
         c * org.x() - s * org.y() + vx * dt,
         s * org.x() + c * org.y() + vy * dt);
     }
+  }
+  if (raw.intensities.size() == raw.points.size()) {
+    out.intensities = raw.intensities;
+  }
+  if (raw.sensor_ids.size() == raw.points.size()) {
+    out.sensor_ids = raw.sensor_ids;
   }
   return out;
 }

@@ -123,6 +123,7 @@ MapperCore::MapperCore(const MapperConfig & cfg)
 : cfg_(cfg), online_calib_(cfg.online_calib)
 {
   cfg_.submap_num_scans = std::max(6, cfg_.submap_num_scans);
+  if (cfg_.use_intensity_frontend) {cfg_.submap.use_intensity_layer = true;}
   cfg_.scan_subsample = std::max(1, cfg_.scan_subsample);
   cfg_.imu_bias_alpha = std::clamp(cfg_.imu_bias_alpha, 0.001, 0.5);
   cfg_.max_gyro_bias = std::max(0.05, cfg_.max_gyro_bias);
@@ -226,12 +227,20 @@ Scan MapperCore::preprocessScan(const Scan & raw_scan) const
   {
     const double inv_v = 1.0 / cfg_.scan_voxel_size_m;
     const bool has_org = (filtered.origins.size() == filtered.points.size());
+    const bool has_int = filtered.hasIntensities();
+    const bool has_sid = (filtered.sensor_ids.size() == filtered.points.size());
     std::unordered_map<std::int64_t, std::size_t> seen_voxels;
     seen_voxels.reserve(filtered.points.size() / 2u);
     Scan vox;
     vox.points.reserve(filtered.points.size() / 2u);
     if (has_org) {
       vox.origins.reserve(filtered.points.size() / 2u);
+    }
+    if (has_int) {
+      vox.intensities.reserve(filtered.points.size() / 2u);
+    }
+    if (has_sid) {
+      vox.sensor_ids.reserve(filtered.points.size() / 2u);
     }
     for (std::size_t i = 0; i < filtered.points.size(); ++i) {
       const Vec2 & pt = filtered.points[i];
@@ -245,6 +254,12 @@ Scan MapperCore::preprocessScan(const Scan & raw_scan) const
         vox.points.push_back(pt);
         if (has_org) {
           vox.origins.push_back(filtered.origins[i]);
+        }
+        if (has_int) {
+          vox.intensities.push_back(filtered.intensities[i]);
+        }
+        if (has_sid) {
+          vox.sensor_ids.push_back(filtered.sensor_ids[i]);
         }
       }
     }
@@ -572,6 +587,36 @@ MapperUpdate MapperCore::processScanWithDelta(
       P4_pred(0, 0) = std::max(P4_pred(0, 0), 0.25 * ds * ds + 0.04);
       P4_pred(1, 1) = std::max(P4_pred(1, 1), 0.25 * ds * ds + 0.04);
       P4_pred(2, 2) = std::max(P4_pred(2, 2), 0.25 * dth * dth + 0.04);
+    }
+  }
+
+  // 可选反射纹理前端切向修正（仅在几何协方差明确出现走廊弱平移方向时触发三道硬锁修正）
+  if (match_ok && cfg_.use_intensity_frontend && scan.hasIntensities()) {
+    const Eigen::Matrix2d C_xy = mr.covariance.topLeftCorner<2, 2>();
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_c(C_xy);
+    if (eig_c.info() == Eigen::Success) {
+      const double v_min = std::max(1e-6, eig_c.eigenvalues()(0));
+      const double v_max = eig_c.eigenvalues()(1);
+      if (v_max / v_min > 12.5 && v_max >= 0.5) {
+        const Eigen::Vector2d tdir = eig_c.eigenvectors().col(1);
+        const IntensityRefineResult ir = primary_sm.grid->refineTangentialWithIntensity(
+          mr.pose, scan, tdir, cfg_.intensity_frontend);
+        if (ir.accepted) {
+          const Pose2 shifted(
+            mr.pose.x + ir.delta_s_m * tdir.x(),
+            mr.pose.y + ir.delta_s_m * tdir.y(),
+            mr.pose.theta);
+          if (primary_sm.grid->computeKnownOverlapRatio(shifted, scan) >=
+            cfg_.min_write_overlap_ratio)
+          {
+            mr.pose = shifted;
+            // 用标定后的切向方差替换退化膨胀方差，法向与航向严格保持几何估计
+            const double new_var = std::min(v_max, ir.sigma_s_m * ir.sigma_s_m);
+            const Eigen::Vector3d u3(tdir.x(), tdir.y(), 0.0);
+            mr.covariance.noalias() -= (v_max - new_var) * (u3 * u3.transpose());
+          }
+        }
+      }
     }
   }
 

@@ -66,6 +66,7 @@ set(SLOC_COMMON_SRCS
   src/common/map_field.cpp
   src/common/map_io.cpp
   src/common/scan_filter.cpp
+  src/common/intensity_layer.cpp
   src/common/version.cpp
 )
 set(SLOC_MATCHING_SRCS
