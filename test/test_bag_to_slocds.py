@@ -45,6 +45,22 @@ class BagToSlocdsTest(unittest.TestCase):
         formatted = bag_to_slocds._format_ranges_fast(arr)
         self.assertEqual(formatted, '1.2500 0.0 3.5000')
 
+    def test_fast_unpack_ros1_scan_with_intensities(self):
+        fid = b'laser'
+        hdr = struct.pack('<IIII', 1, 10, 500000000, len(fid)) + fid
+        meta = struct.pack('<7f', -1.5, 1.5, 0.5, 0.0, 0.0, 0.05, 12.0)
+        ranges = struct.pack('<I3f', 3, 1.25, 2.5, 3.5)
+        intens = struct.pack('<I3f', 3, 12.0, 48.5, 99.0)
+        raw = hdr + meta + ranges + intens
+
+        stamp, amin, ainc, rmax, arr, iarr = (
+            bag_to_slocds._fast_unpack_ros1_scan_with_intensities(raw)
+        )
+        self.assertAlmostEqual(stamp, 10.5, places=6)
+        self.assertEqual(len(arr), 3)
+        self.assertEqual(len(iarr), 3)
+        self.assertEqual(bag_to_slocds._format_intensities_fast(iarr), '12.000 48.500 99.000')
+
     def test_tf_chain_lookup(self):
         t_bl = bag_to_slocds._make_tf(0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
         t_li = bag_to_slocds._make_tf(0.0, 0.1, 0.0, 0.0, 0.0, 1.0, 0.0)

@@ -132,10 +132,41 @@ def _fast_unpack_ros1_scan_header_and_ranges(raw):
     return stamp, float(amin), float(ainc), float(rmax), arr
 
 
+def _fast_unpack_ros1_scan_with_intensities(raw):
+    """快速解包 ROS 1 sensor_msgs/LaserScan 的 ranges 与可选 intensities."""
+    _seq, sec, nsec, fid_len = struct.unpack_from('<IIII', raw, 0)
+    off = 16 + fid_len
+    amin, _amax, ainc, _ti, _st, _rmin, rmax = struct.unpack_from('<7f', raw, off)
+    off += 28
+    n_ranges = struct.unpack_from('<I', raw, off)[0]
+    off += 4
+    arr = array('f')
+    arr.frombytes(memoryview(raw)[off:off + 4 * n_ranges])
+    off += 4 * n_ranges
+    intens = array('f')
+    if off + 4 <= len(raw):
+        n_intens = struct.unpack_from('<I', raw, off)[0]
+        off += 4
+        if n_intens > 0 and off + 4 * n_intens <= len(raw):
+            intens.frombytes(memoryview(raw)[off:off + 4 * n_intens])
+    if sys.byteorder != 'little':
+        arr.byteswap()
+        intens.byteswap()
+    stamp = float(sec) + float(nsec) * 1e-9
+    return stamp, float(amin), float(ainc), float(rmax), arr, intens
+
+
 def _format_ranges_fast(ranges):
     return ' '.join(
         f'{v:.4f}' if (math.isfinite(v) and v > 0.0) else '0.0'
         for v in ranges
+    )
+
+
+def _format_intensities_fast(intensities):
+    return ' '.join(
+        f'{v:.3f}' if math.isfinite(v) else '0.0'
+        for v in intensities
     )
 
 
@@ -148,6 +179,7 @@ def convert_bag(
     imu_topic='',
     gt_topic='',
     base_frame='base_link',
+    with_intensity=False,
 ):
     """Convert ROS 1 (.bag) or ROS 2 (.db3 / .mcap) recording into .slocds and optional TUM GT."""
     try:
@@ -238,8 +270,16 @@ def convert_bag(
 
         for conn, _ts, raw in reader.messages(connections=sel_conns):
             if conn.topic == scan_tp:
+                intens = ()
                 if is_ros1:
-                    st, amin, ainc, rmax, ranges = _fast_unpack_ros1_scan_header_and_ranges(raw)
+                    if with_intensity:
+                        st, amin, ainc, rmax, ranges, intens = (
+                            _fast_unpack_ros1_scan_with_intensities(raw)
+                        )
+                    else:
+                        st, amin, ainc, rmax, ranges = (
+                            _fast_unpack_ros1_scan_header_and_ranges(raw)
+                        )
                 else:
                     msg = deserialize(raw, conn.msgtype)
                     st = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
@@ -247,7 +287,16 @@ def convert_bag(
                     ainc = float(msg.angle_increment)
                     rmax = float(msg.range_max)
                     ranges = msg.ranges
-                scans.append((st, amin, ainc, rmax, _format_ranges_fast(ranges), len(ranges)))
+                    if with_intensity and hasattr(msg, 'intensities'):
+                        intens = msg.intensities
+                i_str = (
+                    _format_intensities_fast(intens)
+                    if (with_intensity and len(intens) == len(ranges) and len(intens) > 0)
+                    else ''
+                )
+                scans.append(
+                    (st, amin, ainc, rmax, _format_ranges_fast(ranges), len(ranges), i_str)
+                )
             elif conn.topic == odom_tp:
                 msg = deserialize(raw, conn.msgtype)
                 st = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
@@ -329,12 +378,14 @@ def convert_bag(
             if kind == 1:
                 f.write(f'IMU {st:.6f} {payload[1]:.6f}\n')
             else:
-                _, amin, ainc, rmax, r_str, n_ranges = payload
+                _, amin, ainc, rmax, r_str, n_ranges, i_str = payload
                 ox, oy, oth = interp_odom_laser(st)
                 f.write(
                     f'SCAN {st:.6f} {ox:.6f} {oy:.6f} {oth:.6f} '
                     f'{amin:.7f} {ainc:.7f} {rmax:.3f} {n_ranges} {r_str}\n'
                 )
+                if i_str:
+                    f.write(f'INTENSITY {st:.6f} {n_ranges} {i_str}\n')
 
     if out_gt and gts:
         gts.sort(key=lambda g: g[0])
@@ -353,6 +404,7 @@ def convert_bag(
         'imus': len(imus),
         'odoms': len(odom_poses),
         'gt': len(gts),
+        'intensity_scans': sum(1 for sc in scans if sc[6]),
     }
 
 
@@ -369,6 +421,9 @@ def main():
     parser.add_argument('--imu-topic', default='', help='Override Imu topic')
     parser.add_argument('--gt-topic', default='', help='Override Ground Truth topic')
     parser.add_argument('--base-frame', default='base_link', help='Robot base frame id')
+    parser.add_argument(
+        '--with-intensity', action='store_true',
+        help='Emit optional INTENSITY lines aligned with SCAN lines')
     args = parser.parse_args()
 
     stats = convert_bag(
@@ -380,6 +435,7 @@ def main():
         imu_topic=args.imu_topic,
         gt_topic=args.gt_topic,
         base_frame=args.base_frame,
+        with_intensity=args.with_intensity,
     )
     print(
         f"Converted {args.bag}: scans={stats['scans']} imus={stats['imus']} "
