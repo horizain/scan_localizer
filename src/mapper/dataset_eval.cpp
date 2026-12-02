@@ -328,9 +328,9 @@ bool load_dataset(
         if (ok) {
           if (raw_i.size() == frames.back().scan.points.size()) {
             frames.back().scan.intensities = std::move(raw_i);
-          } else if (raw_i.size() == last_raw_beam_count &&
-            last_valid_beam_indices.size() == frames.back().scan.points.size())
-          {
+          } else if (
+            raw_i.size() == last_raw_beam_count &&
+            last_valid_beam_indices.size() == frames.back().scan.points.size()) {
             frames.back().scan.intensities.resize(last_valid_beam_indices.size());
             for (std::size_t k = 0; k < last_valid_beam_indices.size(); ++k) {
               frames.back().scan.intensities[k] = raw_i[last_valid_beam_indices[k]];

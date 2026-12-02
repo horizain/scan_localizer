@@ -172,9 +172,9 @@ void SlocdsRecorder::record_scan(double stamp_s, const Pose2 & odom_pose, const 
   std::vector<double> grid_r(num_bins, 0.0);
   std::vector<float> grid_i(has_int ? num_bins : 0u, 0.0f);
   for (const auto & b : beams) {
-    const long long idx_ll = std::llround((b.ang - amin) / ainc);
+    const std::int64_t idx_ll = static_cast<std::int64_t>(std::llround((b.ang - amin) / ainc));
     const std::size_t idx = static_cast<std::size_t>(
-      std::clamp<long long>(idx_ll, 0, static_cast<long long>(num_bins - 1u)));
+      std::clamp<std::int64_t>(idx_ll, 0, static_cast<std::int64_t>(num_bins - 1u)));
     if (grid_r[idx] <= 0.0 || b.r < grid_r[idx]) {
       grid_r[idx] = b.r;
       if (has_int) {
