@@ -278,8 +278,9 @@ void IntensityLayer2D::insertScan(const Pose2 & pose_in_map, const Scan & scan)
   const double s = std::sin(pose_in_map.theta);
   const int px_bin = static_cast<int>(std::floor(pose_in_map.x / 0.25));
   const int py_bin = static_cast<int>(std::floor(pose_in_map.y / 0.25));
-  const std::uint32_t pos_hash = static_cast<std::uint32_t>((px_bin * 73856093) ^
-      (py_bin * 19349663));
+  const std::uint32_t pos_hash =
+    (static_cast<std::uint32_t>(px_bin) * 73856093u) ^
+    (static_cast<std::uint32_t>(py_bin) * 19349663u);
 
   for (std::size_t i = 0; i < scan.points.size(); ++i) {
     const float inten = scan.intensities[i];
