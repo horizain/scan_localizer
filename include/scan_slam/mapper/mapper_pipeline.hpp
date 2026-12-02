@@ -31,7 +31,9 @@
 #include <string>
 #include <vector>
 
+#include "scan_slam/common/control_ipc.hpp"
 #include "scan_slam/common/odom_sync_buffer.hpp"
+#include "scan_slam/common/slocds_recorder.hpp"
 #include "scan_slam/common/se2.hpp"
 #include "scan_slam/mapper/async_loop_worker.hpp"
 #include "scan_slam/mapper/mapper_core.hpp"
@@ -45,6 +47,8 @@ struct MapperPipelineConfig
   LoopWorkerConfig loop_worker{};
   double odom_timeout_s{1.0};
   double max_imu_dt_s{0.5};
+  // 可选本机 UDS 旁路控制面路径（默认空关闭零开销；如 /tmp/scan_slam_mapper.sock）
+  std::string control_socket_path{};
 };
 
 struct MapperPipelineDiagnostics
@@ -142,9 +146,14 @@ public:
   double gyro_bias() const;
   OnlineCalibStatus online_calib_status() const;
   MapperPipelineDiagnostics diagnostics() const;
+  bool start_control_ipc(const std::string & socket_path, std::string & err);
+  void stop_control_ipc();
+  bool start_recording(const std::string & out_path, std::string & err);
+  void stop_recording();
 
 private:
   int drain_and_apply_async_loops_locked();
+  std::string handle_control_json(const std::string & req_json);
 
   MapperPipelineConfig cfg_{};
   // 严格锁序：state_mtx_ -> sensor_mtx_
@@ -171,6 +180,8 @@ private:
   mutable OccupancyGrid cached_global_map_{};
   MapperCore core_;
   AsyncLoopWorker loop_worker_;
+  SlocdsRecorder recorder_{};
+  ControlIpcServer control_ipc_{};
 };
 
 }  // namespace sloc

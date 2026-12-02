@@ -67,6 +67,8 @@ set(SLOC_COMMON_SRCS
   src/common/map_io.cpp
   src/common/scan_filter.cpp
   src/common/intensity_layer.cpp
+  src/common/control_ipc.cpp
+  src/common/slocds_recorder.cpp
   src/common/version.cpp
 )
 set(SLOC_MATCHING_SRCS
@@ -369,6 +371,9 @@ if(BUILD_TESTING)
     scan_slam_core scan_slam_sim_lib)
   sloc_add_gtest(test_mapper_pipeline
     test/test_mapper_pipeline.cpp
+    scan_slam_core scan_slam_sim_lib)
+  sloc_add_gtest(test_control_ipc
+    test/test_control_ipc.cpp
     scan_slam_core scan_slam_sim_lib)
   sloc_add_gtest(test_mapper_regression
     test/test_mapper_regression.cpp

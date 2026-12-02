@@ -118,6 +118,7 @@ void MapperNode::declareParameters()
   declare_parameter<bool>("use_intensity_loop", false);
   declare_parameter<int>("intensity_loop_max_features", 48);
   declare_parameter<int>("intensity_loop_max_candidates", 3);
+  declare_parameter<std::string>("control_socket_path", "");
   declare_parameter<bool>("enable_tilt_projection", false);
   declare_parameter<double>("imu_bias_alpha", 0.08);
   declare_parameter<double>("odom_timeout", 1.0);
@@ -205,6 +206,7 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
     static_cast<int>(get_parameter("intensity_loop_max_features").as_int());
   cfg.core.intensity_loop.max_candidates =
     static_cast<int>(get_parameter("intensity_loop_max_candidates").as_int());
+  cfg.control_socket_path = get_parameter("control_socket_path").as_string();
   cfg.core.enable_tilt_projection = get_parameter("enable_tilt_projection").as_bool();
   cfg.core.imu_bias_alpha = get_parameter("imu_bias_alpha").as_double();
   cfg.odom_timeout_s = get_parameter("odom_timeout").as_double();

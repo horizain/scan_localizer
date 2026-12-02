@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
+#include <sstream>
 #include <utility>
 
 #include "scan_slam/common/thread_utils.hpp"
@@ -28,10 +30,16 @@ MapperPipeline::MapperPipeline(MapperPipelineConfig cfg)
   core_(cfg_.core),
   loop_worker_(cfg_.loop_worker)
 {
+  if (!cfg_.control_socket_path.empty()) {
+    std::string ipc_err;
+    static_cast<void>(start_control_ipc(cfg_.control_socket_path, ipc_err));
+  }
 }
 
 MapperPipeline::~MapperPipeline()
 {
+  stop_control_ipc();
+  stop_recording();
   loop_worker_.invalidate();
 }
 
@@ -44,6 +52,7 @@ void MapperPipeline::push_odom(
 
 bool MapperPipeline::push_imu_gyro(double stamp_s, double wz)
 {
+  recorder_.record_imu(stamp_s, wz);
   if (!std::isfinite(stamp_s) || !std::isfinite(wz)) {
     return false;
   }
@@ -109,6 +118,9 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
   const Pose2 & odom_at_scan,
   const std::vector<double> & rel_times_s)
 {
+  if (recorder_.is_recording()) {
+    recorder_.record_scan(stamp_s, have_odom ? odom_at_scan : Pose2{}, scan);
+  }
   const ScopedThreadName scoped_name("smap_match");
   std::lock_guard<std::mutex> state_lk(state_mtx_);
 
@@ -433,6 +445,125 @@ MapperPipelineDiagnostics MapperPipeline::diagnostics() const
   d.ct_time_offset_s = core_.continuousTimeOffsetS();
   d.intensity_diag = core_.intensityDiagnostics();
   return d;
+}
+
+
+bool MapperPipeline::start_control_ipc(const std::string & socket_path, std::string & err)
+{
+  return control_ipc_.start(
+    socket_path,
+    [this](const std::string & req) {return handle_control_json(req);},
+    err);
+}
+
+void MapperPipeline::stop_control_ipc()
+{
+  control_ipc_.stop();
+}
+
+bool MapperPipeline::start_recording(const std::string & out_path, std::string & err)
+{
+  return recorder_.start(out_path, err);
+}
+
+void MapperPipeline::stop_recording()
+{
+  recorder_.stop();
+}
+
+std::string MapperPipeline::handle_control_json(const std::string & req_json)
+{
+  std::string cmd;
+  if (!json_get_string(req_json, "cmd", cmd)) {
+    return "{\"ok\":false,\"error\":\"missing cmd\"}";
+  }
+  if (cmd == "status") {
+    const auto d = diagnostics();
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(5)
+        << "{\"ok\":true"
+        << ",\"pose\":[" << d.pose.x << "," << d.pose.y << "," << d.pose.theta << "]"
+        << ",\"num_keyframes\":" << d.num_keyframes
+        << ",\"num_finished_submaps\":" << d.num_finished_submaps
+        << ",\"num_loop_closures\":" << d.num_loop_closures
+        << ",\"num_global_loop_closures\":" << d.num_global_loop_closures
+        << ",\"worker_dropped\":" << d.worker_dropped
+        << ",\"match_cpu_ms\":" << d.match_cpu_ms
+        << ",\"loop_cpu_ms\":" << d.loop_cpu_ms
+        << ",\"ct_time_offset_s\":" << d.ct_time_offset_s
+        << ",\"intensity_diag\":{"
+        << "\"frontend_eval_frames\":" << d.intensity_diag.frontend_eval_frames
+        << ",\"frontend_accepted_frames\":" << d.intensity_diag.frontend_accepted_frames
+        << ",\"frontend_multipeak_abstains\":" << d.intensity_diag.frontend_multipeak_abstains
+        << ",\"frontend_total_ms\":" << d.intensity_diag.frontend_total_ms
+        << ",\"loop_hints_evaluated\":" << d.intensity_diag.loop_hints_evaluated
+        << ",\"loop_hints_blocked_by_obs\":" << d.intensity_diag.loop_hints_blocked_by_obs
+        << ",\"loop_hints_accepted\":" << d.intensity_diag.loop_hints_accepted
+        << ",\"loop_retrieval_total_ms\":" << d.intensity_diag.loop_retrieval_total_ms
+        << "}"
+        << ",\"recording\":" << (recorder_.is_recording() ? "true" : "false")
+        << ",\"recorded_scans\":" << recorder_.recorded_scans()
+        << "}";
+    return oss.str();
+  }
+  if (cmd == "export_patch") {
+    double min_x = 0.0, max_x = 0.0, min_y = 0.0, max_y = 0.0;
+    double res = 0.02, margin = 1.0;
+    std::string out_base;
+    json_get_double(req_json, "res", res);
+    json_get_double(req_json, "margin", margin);
+    if (!json_get_double(req_json, "min_x", min_x) ||
+      !json_get_double(req_json, "max_x", max_x) ||
+      !json_get_double(req_json, "min_y", min_y) ||
+      !json_get_double(req_json, "max_y", max_y) ||
+      !json_get_string(req_json, "out", out_base))
+    {
+      return "{\"ok\":false,\"error\":\"missing roi bounds or out\"}";
+    }
+    std::string err;
+    if (!save_roi_patch_map(out_base, min_x, max_x, min_y, max_y, res, err, margin)) {
+      return "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}";
+    }
+    return "{\"ok\":true}";
+  }
+  if (cmd == "save_map") {
+    std::string out_base;
+    if (!json_get_string(req_json, "out", out_base)) {
+      return "{\"ok\":false,\"error\":\"missing out\"}";
+    }
+    std::string err;
+    if (!finalize_and_save_map(out_base, err)) {
+      return "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}";
+    }
+    return "{\"ok\":true}";
+  }
+  if (cmd == "save_session") {
+    std::string out_path;
+    if (!json_get_string(req_json, "out", out_path)) {
+      return "{\"ok\":false,\"error\":\"missing out\"}";
+    }
+    std::string err;
+    if (!save_session(out_path, err)) {
+      return "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}";
+    }
+    return "{\"ok\":true}";
+  }
+  if (cmd == "record_start") {
+    std::string out_path;
+    if (!json_get_string(req_json, "out", out_path)) {
+      return "{\"ok\":false,\"error\":\"missing out\"}";
+    }
+    std::string err;
+    if (!start_recording(out_path, err)) {
+      return "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}";
+    }
+    return "{\"ok\":true}";
+  }
+  if (cmd == "record_stop") {
+    stop_recording();
+    return "{\"ok\":true}";
+  }
+  return "{\"ok\":false,\"error\":\"unknown cmd: " + json_escape(cmd) + "\"}";
 }
 
 }  // namespace sloc

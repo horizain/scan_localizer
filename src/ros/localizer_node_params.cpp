@@ -128,6 +128,7 @@ void LocalizerNode::declareParameters()
   declare_parameter<std::string>("pose_persist_path", pose_persist_path_);
   declare_parameter<double>("pose_persist_interval_s", pose_persist_interval_s_);
   declare_parameter<std::string>("semantic_zones_path", semantic_zones_path_);
+  declare_parameter<std::string>("control_socket_path", control_socket_path_);
   declare_parameter<bool>("semantic_zones_strict_hash", semantic_zones_strict_hash_);
 
   // TF 与扫描预处理
@@ -272,6 +273,8 @@ bool LocalizerNode::readAndValidateParameters()
     get_parameter("pose_persist_interval_s").as_double();
   const std::string semantic_zones_path =
     get_parameter("semantic_zones_path").as_string();
+  const std::string control_socket_path =
+    get_parameter("control_socket_path").as_string();
   const bool semantic_zones_strict_hash =
     get_parameter("semantic_zones_strict_hash").as_bool();
   const double transform_tolerance =
@@ -444,6 +447,7 @@ bool LocalizerNode::readAndValidateParameters()
   pose_persist_path_ = pose_persist_path;
   pose_persist_interval_s_ = pose_persist_interval_s;
   semantic_zones_path_ = semantic_zones_path;
+  control_socket_path_ = control_socket_path;
   semantic_zones_strict_hash_ = semantic_zones_strict_hash;
   transform_tolerance_ = transform_tolerance;
   tf_broadcast_ = tf_broadcast;

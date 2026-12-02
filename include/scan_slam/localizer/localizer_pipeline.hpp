@@ -29,7 +29,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include "scan_slam/common/control_ipc.hpp"
 #include "scan_slam/common/map_field.hpp"
+#include "scan_slam/common/slocds_recorder.hpp"
 #include "scan_slam/common/map_io.hpp"
 #include "scan_slam/common/odom_sync_buffer.hpp"
 #include "scan_slam/common/scan_filter.hpp"
@@ -71,6 +73,8 @@ struct PipelineConfig
   int scan_stack_frames{1};
   double scan_stack_max_speed_mps{0.15};
   double scan_stack_max_yaw_rate_rps{0.15};
+  // 可选本机 UDS 旁路控制面路径（默认空关闭零开销；如 /tmp/scan_slam_localizer.sock）
+  std::string control_socket_path{};
 };
 
 struct PipelineDiagnostics
@@ -122,6 +126,10 @@ public:
     const std::string & yaml_path,
     double likelihood_sigma = 0.08);
   void clear_zone_patches();
+  bool start_control_ipc(const std::string & socket_path, std::string & err);
+  void stop_control_ipc();
+  bool start_recording(const std::string & out_path, std::string & err);
+  void stop_recording();
 
   bool load_map_yaml(
     const std::string & yaml_path, bool keep_pose = true,
@@ -229,6 +237,9 @@ private:
   int active_stack_frames_{1};
   std::unordered_map<std::string, std::shared_ptr<const MapField>> zone_patches_;
   std::string active_patch_zone_;
+  std::string handle_control_json(const std::string & req_json);
+  SlocdsRecorder recorder_{};
+  ControlIpcServer control_ipc_{};
   ScanFilterConfig effective_filter_cfg_{};
   LocState last_zone_eval_state_{LocState::UNINIT};
   bool last_zone_manual_global_{false};
