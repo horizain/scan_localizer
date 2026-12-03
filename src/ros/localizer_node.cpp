@@ -901,7 +901,7 @@ void LocalizerNode::onSecondaryScan(
     if (pipe) {
       const double ts = stamp.nanoseconds() > 0 ? stamp.seconds() : now().seconds();
       pipe->report_external_fault(make_fault(
-        ts, FaultSource::kSensor, FaultSeverity::kWarn,
+        ts, FaultSource::kLocalizer, FaultSeverity::kWarn,
         FaultCode::kRosTfExtrinsicFailed, static_cast<double>(idx), 0.0,
         "secondary lidar TF extrinsic lookup or scan parse failed"));
     }
@@ -938,7 +938,7 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
   if (!parseLaserScan(*m, multi_lidar, scan, scan_stamp)) {
     const double ts = scan_stamp.nanoseconds() > 0 ? scan_stamp.seconds() : now().seconds();
     pipe->report_external_fault(make_fault(
-      ts, FaultSource::kSensor, FaultSeverity::kWarn,
+      ts, FaultSource::kLocalizer, FaultSeverity::kWarn,
       FaultCode::kEmptyOrInvalidScan, static_cast<double>(m->ranges.size()), 0.0,
       "primary lidar parseLaserScan failed or empty"));
   }
