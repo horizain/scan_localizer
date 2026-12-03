@@ -187,12 +187,23 @@ void SubmapGrid::updateCell(
     return;
   }
   const std::size_t idx = static_cast<std::size_t>(iy) * width_ + ix;
+  const bool has_counters = !hit_count_.empty();
+  const bool two_pass_mode = (cfg_.dedup_log_odds_per_scan || cfg_.max_free_ray_range > 0.0);
+  if (two_pass_mode && delta_l < 0.0f && scan_stamp != 0u && has_counters) {
+    // 同帧命中优先于穿透：禁止同帧掠射把刚命中的墙格涂白
+    if (hit_scan_stamp_[idx] == scan_stamp) {
+      return;
+    }
+    if (cfg_.dedup_log_odds_per_scan && miss_scan_stamp_[idx] == scan_stamp) {
+      return;
+    }
+  }
   const float lo = std::clamp(log_odds_[idx] + delta_l, l_min_, l_max_);
   log_odds_[idx] = lo;
   const double p = logOddsToProb(lo);
   prob_u8_[idx] = static_cast<std::uint8_t>(std::clamp(std::lround(p * 254.0), 0L, 254L));
   observed_[idx] = 1;
-  if (count_obs && !hit_count_.empty()) {
+  if (count_obs && has_counters) {
     if (delta_l > 0.0f) {
       const bool first_hit_in_scan = (scan_stamp == 0u || hit_scan_stamp_[idx] != scan_stamp);
       if (first_hit_in_scan) {
@@ -201,14 +212,11 @@ void SubmapGrid::updateCell(
         if (hit_streak_[idx] < 255u) {++hit_streak_[idx];}
       }
     } else if (delta_l < 0.0f) {
-      // 单帧内按栅格去重 miss_count_：避免近距多束射线在同一帧内把 uint8 穿透计数瞬间打满至 255
       const bool first_miss_in_scan = (scan_stamp == 0u || miss_scan_stamp_[idx] != scan_stamp);
       if (first_miss_in_scan) {
         if (scan_stamp != 0u) {miss_scan_stamp_[idx] = scan_stamp;}
         if (miss_count_[idx] < 255u) {++miss_count_[idx];}
-        if (scan_stamp == 0u || hit_scan_stamp_[idx] != scan_stamp) {
-          hit_streak_[idx] = 0u;
-        }
+        hit_streak_[idx] = 0u;
       }
     }
   }
@@ -351,7 +359,7 @@ void SubmapGrid::insertScan(const Pose2 & pose_in_world, const Scan & scan)
 
   struct RayWorld
   {
-    double ox, oy, hx, hy;
+    double ox, oy, hx, hy, range;
   };
   std::vector<RayWorld> rays;
   rays.reserve(scan.points.size());
@@ -378,7 +386,7 @@ void SubmapGrid::insertScan(const Pose2 & pose_in_world, const Scan & scan)
     max_x = std::max({max_x, ox, hx});
     min_y = std::min({min_y, oy, hy});
     max_y = std::max({max_y, oy, hy});
-    rays.push_back({ox, oy, hx, hy});
+    rays.push_back({ox, oy, hx, hy, std::sqrt(r2)});
   }
 
   if (rays.empty()) {
@@ -388,22 +396,94 @@ void SubmapGrid::insertScan(const Pose2 & pose_in_world, const Scan & scan)
 
   const double inv_res = 1.0 / cfg_.resolution;
   const std::uint16_t cur_stamp = static_cast<std::uint16_t>((num_inserts_ % 65534) + 1);
+  const bool two_pass_mode = (cfg_.dedup_log_odds_per_scan || cfg_.max_free_ray_range > 0.0);
+  const double free_cap = (cfg_.max_free_ray_range > 0.0) ?
+    std::min(cfg_.max_free_ray_range, cfg_.max_ray_range) : cfg_.max_ray_range;
+
+  if (!two_pass_mode) {
+    for (const auto & r : rays) {
+      const int x0 = static_cast<int>(std::floor((r.ox - origin_x_) * inv_res));
+      const int y0 = static_cast<int>(std::floor((r.oy - origin_y_) * inv_res));
+      const int x1 = static_cast<int>(std::floor((r.hx - origin_x_) * inv_res));
+      const int y1 = static_cast<int>(std::floor((r.hy - origin_y_) * inv_res));
+      traceRay(x0, y0, x1, y1, cur_stamp);
+      bool suppress_dynamic_hit = false;
+      if (cfg_.enable_dynamic_filter && !hit_count_.empty() &&
+        static_cast<unsigned>(x1) < static_cast<unsigned>(width_) &&
+        static_cast<unsigned>(y1) < static_cast<unsigned>(height_))
+      {
+        const std::size_t end_idx = static_cast<std::size_t>(y1) * width_ + x1;
+        const int misses = static_cast<int>(miss_count_[end_idx]);
+        const int hits = static_cast<int>(hit_count_[end_idx]);
+        const int next_streak = static_cast<int>(hit_streak_[end_idx]) +
+          ((hit_scan_stamp_[end_idx] == cur_stamp) ? 0 : 1);
+        const bool recovered_static = (cfg_.dynamic_recover_hit_streak > 0) &&
+          (next_streak >= cfg_.dynamic_recover_hit_streak);
+        if (!recovered_static &&
+          misses >= cfg_.dynamic_free_miss_min &&
+          observed_[end_idx] != 0u &&
+          probabilityAtCell(x1, y1) < cfg_.free_thresh)
+        {
+          bool near_static_wall = false;
+          for (int ny = std::max(0, y1 - 1);
+            ny <= std::min(height_ - 1, y1 + 1) && !near_static_wall; ++ny)
+          {
+            for (int nx = std::max(0, x1 - 1); nx <= std::min(width_ - 1, x1 + 1); ++nx) {
+              const std::size_t nidx = static_cast<std::size_t>(ny) * width_ + nx;
+              if (observed_[nidx] != 0u && probabilityAtCell(nx, ny) >= cfg_.occ_thresh &&
+                hit_count_[nidx] >= 4u)
+              {
+                near_static_wall = true;
+                break;
+              }
+            }
+          }
+          if (!near_static_wall) {
+            const double ratio = static_cast<double>(hits + 1) /
+              static_cast<double>(hits + misses + 1);
+            if (ratio < cfg_.dynamic_min_static_ratio) {
+              suppress_dynamic_hit = true;
+            }
+          }
+        }
+      }
+      if (suppress_dynamic_hit) {
+        const float w = static_cast<float>(std::clamp(cfg_.dynamic_hit_weight, 0.0, 1.0));
+        updateCell(x1, y1, l_hit_ * w, true, cur_stamp);
+        ++dynamic_points_filtered_;
+      } else {
+        updateCell(x1, y1, l_hit_, true, cur_stamp);
+        updateRayTsdf(r.ox, r.oy, r.hx, r.hy);
+      }
+    }
+    if (cfg_.use_intensity_layer && scan.hasIntensities()) {
+      intensity_layer_.ensureGrid(width_, height_, origin_x_, origin_y_, cfg_.resolution);
+      intensity_layer_.insertScan(pose_in_world, scan);
+    }
+    ++num_inserts_;
+    return;
+  }
+
+  // Pass 1：先写入全部障碍物命中（同帧按栅格去重）
   for (const auto & r : rays) {
-    const int x0 = static_cast<int>(std::floor((r.ox - origin_x_) * inv_res));
-    const int y0 = static_cast<int>(std::floor((r.oy - origin_y_) * inv_res));
     const int x1 = static_cast<int>(std::floor((r.hx - origin_x_) * inv_res));
     const int y1 = static_cast<int>(std::floor((r.hy - origin_y_) * inv_res));
-    traceRay(x0, y0, x1, y1, cur_stamp);
-    bool suppress_dynamic_hit = false;
-    if (cfg_.enable_dynamic_filter && !hit_count_.empty() &&
-      static_cast<unsigned>(x1) < static_cast<unsigned>(width_) &&
-      static_cast<unsigned>(y1) < static_cast<unsigned>(height_))
+    if (static_cast<unsigned>(x1) >= static_cast<unsigned>(width_) ||
+      static_cast<unsigned>(y1) >= static_cast<unsigned>(height_))
     {
-      const std::size_t end_idx = static_cast<std::size_t>(y1) * width_ + x1;
+      continue;
+    }
+    const std::size_t end_idx = static_cast<std::size_t>(y1) * width_ + x1;
+    if (cfg_.dedup_log_odds_per_scan &&
+      !hit_scan_stamp_.empty() && hit_scan_stamp_[end_idx] == cur_stamp)
+    {
+      continue;
+    }
+    bool suppress_dynamic_hit = false;
+    if (cfg_.enable_dynamic_filter && !hit_count_.empty()) {
       const int misses = static_cast<int>(miss_count_[end_idx]);
       const int hits = static_cast<int>(hit_count_[end_idx]);
-      const int next_streak = static_cast<int>(hit_streak_[end_idx]) +
-        ((hit_scan_stamp_[end_idx] == cur_stamp) ? 0 : 1);
+      const int next_streak = static_cast<int>(hit_streak_[end_idx]) + 1;
       const bool recovered_static = (cfg_.dynamic_recover_hit_streak > 0) &&
         (next_streak >= cfg_.dynamic_recover_hit_streak);
       if (!recovered_static &&
@@ -441,7 +521,36 @@ void SubmapGrid::insertScan(const Pose2 & pose_in_world, const Scan & scan)
       ++dynamic_points_filtered_;
     } else {
       updateCell(x1, y1, l_hit_, true, cur_stamp);
-      updateRayTsdf(r.ox, r.oy, r.hx, r.hy);
+    }
+  }
+
+  // Pass 2：自由空间涂白（截断至 max_free_ray_range 且自动跳过 Pass 1 同帧已命中栅格）
+  for (const auto & r : rays) {
+    const int x0 = static_cast<int>(std::floor((r.ox - origin_x_) * inv_res));
+    const int y0 = static_cast<int>(std::floor((r.oy - origin_y_) * inv_res));
+    double ex = r.hx;
+    double ey = r.hy;
+    if (r.range > free_cap && r.range > 1e-3) {
+      const double scale = free_cap / r.range;
+      ex = r.ox + (r.hx - r.ox) * scale;
+      ey = r.oy + (r.hy - r.oy) * scale;
+    }
+    const int x1 = static_cast<int>(std::floor((ex - origin_x_) * inv_res));
+    const int y1 = static_cast<int>(std::floor((ey - origin_y_) * inv_res));
+    traceRay(x0, y0, x1, y1, cur_stamp);
+  }
+
+  // Pass 3：在自由空间涂白之后写入 2D 连续 TSDF，避免同帧自由空间射线误擦刚写入的墙前 TSDF 带宽
+  if (!tsdf_.empty()) {
+    for (const auto & r : rays) {
+      const int x1 = static_cast<int>(std::floor((r.hx - origin_x_) * inv_res));
+      const int y1 = static_cast<int>(std::floor((r.hy - origin_y_) * inv_res));
+      if (static_cast<unsigned>(x1) < static_cast<unsigned>(width_) &&
+        static_cast<unsigned>(y1) < static_cast<unsigned>(height_) &&
+        probabilityAtCell(x1, y1) >= cfg_.free_thresh)
+      {
+        updateRayTsdf(r.ox, r.oy, r.hx, r.hy);
+      }
     }
   }
   if (cfg_.use_intensity_layer && scan.hasIntensities()) {
@@ -1106,7 +1215,11 @@ OccupancyGrid SubmapGrid::toOccupancyGrid() const
       (static_cast<double>(v) * (1.0 / 254.0)) :
       logOddsToProb(log_odds_[i]);
     if (p >= cfg_.occ_thresh) {
-      grid.cells[i] = isDynamicGhostCell(i) ? 0 : 100;
+      const bool enough_hits = (cfg_.min_occ_hits <= 1) || hit_count_.empty() ||
+        (static_cast<int>(hit_count_[i]) >= cfg_.min_occ_hits);
+      if (enough_hits) {
+        grid.cells[i] = isDynamicGhostCell(i) ? 0 : 100;
+      }
     } else if (p <= cfg_.free_thresh) {
       grid.cells[i] = 0;
     }

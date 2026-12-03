@@ -1990,9 +1990,21 @@ OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const
     return OccupancyGrid{};
   }
   if (force_reproject) {
-    // 全轨迹终态重投影跨数百至数千关键帧，关闭单子图级动态擦除避免 uint8 穿透计数饱和误删静态墙与泡沫墙
+    // 全轨迹终态重投影：关闭单子图级动态擦除，限制远距命中距离并要求 >=2 帧命中，消除长走廊与大房间双墙重影
     SubmapConfig reproj_cfg = cfg_.submap;
     reproj_cfg.enable_dynamic_filter = false;
+    reproj_cfg.dedup_log_odds_per_scan = true;
+    if (reproj_cfg.max_free_ray_range <= 0.0) {
+      reproj_cfg.max_free_ray_range = 8.0;
+    }
+    reproj_cfg.max_ray_range =
+      std::min(reproj_cfg.max_ray_range, std::max(10.0, reproj_cfg.max_free_ray_range + 2.0));
+    reproj_cfg.hit_prob = std::max(reproj_cfg.hit_prob, 0.68);
+    reproj_cfg.miss_prob = std::max(reproj_cfg.miss_prob, 0.42);
+    reproj_cfg.occ_thresh = std::max(reproj_cfg.occ_thresh, 0.60);
+    if (keyframes_.size() >= 10u) {
+      reproj_cfg.min_occ_hits = std::max(reproj_cfg.min_occ_hits, 2);
+    }
     SubmapGrid global_grid(-1, Pose2{}, reproj_cfg);
     for (const auto & kf : keyframes_) {
       global_grid.insertScan(graph_.nodePose(kf.id), kf.scan);
