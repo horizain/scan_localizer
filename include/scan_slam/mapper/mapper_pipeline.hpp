@@ -65,6 +65,7 @@ struct MapperPipelineConfig
   int match_failure_streak_trigger{3};
   // 基础资源治理组件（默认开启，可置 false 关闭）
   bool enable_resource_governor{true};
+  bool enable_active_shedding{true};
   gov::GovernorConfig governor{};
 };
 
@@ -183,6 +184,10 @@ public:
   void flush_blackbox(bool force_finalize = false);
   std::vector<FaultEvent> recent_faults(std::size_t max_count = 64u) const;
   std::uint64_t total_faults() const;
+  int active_shed_level() const {return governor_shed_level_.load(std::memory_order_acquire);}
+  void set_active_shed_level_for_test(int level) {
+    governor_shed_level_.store(level, std::memory_order_release);
+  }
 
 private:
   int drain_and_apply_async_loops_locked();
@@ -235,6 +240,7 @@ private:
   std::shared_ptr<BlackboxRecorder> blackbox_;
   SlocdsRecorder recorder_{};
   ControlIpcServer control_ipc_{};
+  std::atomic<int> governor_shed_level_{0};
   std::unique_ptr<gov::ResourceGovernor> governor_;
 };
 

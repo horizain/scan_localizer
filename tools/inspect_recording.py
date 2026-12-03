@@ -239,6 +239,13 @@ def parse_slocraw(path: str) -> dict[str, Any]:
             elif rtype == REC_SYS_STAT:
                 stamp, rss, mcpu, wcpu, qd, rdrop, wdrop, tfaults = struct.unpack_from(
                     '<dfffIQQQ', payload, poff)
+                sys_cpu = 0.0
+                max_temp = 0.0
+                gov_state = 0
+                shed_lvl = 0
+                if len(payload) >= poff + 58:
+                    sys_cpu, max_temp, gov_state, shed_lvl = struct.unpack_from(
+                        '<ffBB', payload, poff + 48)
                 result['sys_stats'].append({
                     'stamp_s': stamp,
                     'rss_mb': rss,
@@ -248,6 +255,10 @@ def parse_slocraw(path: str) -> dict[str, Any]:
                     'recorder_dropped': rdrop,
                     'worker_dropped': wdrop,
                     'total_faults': tfaults,
+                    'system_cpu_pct': sys_cpu,
+                    'max_temp_c': max_temp,
+                    'governor_state': gov_state,
+                    'shed_level': shed_lvl,
                 })
             result['total_records'] += 1
         except (struct.error, ValueError):
@@ -274,6 +285,9 @@ def build_summary(rec: dict[str, Any]) -> dict[str, Any]:
         'peak_queue_depth': max((s['queue_depth'] for s in stats), default=0),
         'max_recorder_dropped': max((s['recorder_dropped'] for s in stats), default=0),
         'max_worker_dropped': max((s['worker_dropped'] for s in stats), default=0),
+        'peak_system_cpu_pct': round(max((s['system_cpu_pct'] for s in stats), default=0.0), 2),
+        'peak_temp_c': round(max((s['max_temp_c'] for s in stats), default=0.0), 2),
+        'max_shed_level': max((s['shed_level'] for s in stats), default=0),
     }
     return {
         'format': 'SLOCRAW1',

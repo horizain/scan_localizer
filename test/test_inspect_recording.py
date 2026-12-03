@@ -65,7 +65,8 @@ def _build_sample_slocraw() -> bytes:
     )
     out += _pack_frame(ir.REC_MAPPER_RESULT, 0, mres)
     # SYS_STAT
-    sstat = struct.pack('<dfffIQQQ', 10.05, 55.25, 4.1, 1.5, 3, 0, 1, 2)
+    sstat = struct.pack(
+        '<dfffIQQQffBB', 10.05, 55.25, 4.1, 1.5, 3, 0, 1, 2, 86.5, 79.4, 2, 2)
     out += _pack_frame(ir.REC_SYS_STAT, 0, sstat)
     # FAULT
     fault = struct.pack('<dBBHdd', 10.05, 2, 2, 205, 0.85, 0.60) + _pack_str('rot jump')
@@ -137,6 +138,10 @@ class TestInspectRecording(unittest.TestCase):
             self.assertEqual(summary['crc_errors'], 0)
             self.assertEqual(summary['counts']['sys_stats'], 1)
             self.assertAlmostEqual(summary['sys_stats']['peak_rss_mb'], 55.25, places=2)
+            self.assertAlmostEqual(
+                summary['sys_stats']['peak_system_cpu_pct'], 86.5, places=1)
+            self.assertAlmostEqual(summary['sys_stats']['peak_temp_c'], 79.4, places=1)
+            self.assertEqual(summary['sys_stats']['max_shed_level'], 2)
 
             rep_csv = os.path.join(tmp, 'replay.csv')
             with open(rep_csv, 'w', encoding='utf-8') as f:

@@ -47,6 +47,7 @@ MapperPipeline::MapperPipeline(MapperPipelineConfig cfg)
   if (cfg_.enable_resource_governor) {
     governor_ = std::make_unique<gov::ResourceGovernor>(cfg_.governor);
     governor_->set_shed_callback([this](int shed_level, gov::GovernorState st) {
+      governor_shed_level_.store(shed_level, std::memory_order_release);
       const double ts = std::chrono::duration<double>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
       if (st == gov::GovernorState::kThermalThrottle) {
@@ -414,6 +415,13 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
       st.recorder_dropped = recorder_.dropped_records();
       st.worker_dropped = loop_worker_.dropped_count();
       st.total_faults = total_faults();
+      if (governor_) {
+        const auto gst = governor_->last_status();
+        st.system_cpu_pct = static_cast<float>(gst.system_cpu_pct);
+        st.max_temp_c = static_cast<float>(gst.max_temp_c);
+        st.governor_state = static_cast<std::uint8_t>(gst.state);
+        st.shed_level = static_cast<std::uint8_t>(std::max(0, gst.shed_level));
+      }
       recorder_.record_sys_stat(st);
     }
   }
@@ -425,8 +433,11 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
     }
   }
   if (upd.loop_check_due && upd.keyframe_id >= 0) {
+    const bool allow_global = upd.global_loop_check_due &&
+      !(cfg_.enable_active_shedding &&
+      governor_shed_level_.load(std::memory_order_acquire) >= 2);
     LoopJob job;
-    if (core_.buildLoopJob(upd.keyframe_id, job, upd.global_loop_check_due)) {
+    if (core_.buildLoopJob(upd.keyframe_id, job, allow_global)) {
       loop_worker_.submit(std::move(job));
     }
   }
