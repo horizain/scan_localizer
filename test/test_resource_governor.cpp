@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 #include "scan_slam/governor/cgroup_controller.hpp"
 #include "scan_slam/governor/cpu_topology.hpp"
@@ -171,6 +172,244 @@ TEST(ResourceGovernorTest, PipelinesDefaultEnabledAndConfigurableOff)
     sloc::LocalizerPipeline lpipe(lcfg);
     EXPECT_FALSE(lpipe.diagnostics_snapshot().governor_enabled);
   }
+}
+
+TEST(ResourceGovernorTest, ReadsSixSystemHealthDimensionsAndTopExternalProcs)
+{
+  const fs::path root = fs::temp_directory_path() / "sloc_gov_ext_monitor_test";
+  fs::remove_all(root);
+  const fs::path proc_root = root / "proc";
+  const fs::path thermal_root = root / "thermal";
+  const fs::path cpu_root = root / "cpu";
+  const fs::path disk_dir = root / "disk";
+  fs::create_directories(disk_dir);
+
+  // CPU 降频：大核从 1800MHz 降到 600MHz (ratio = 0.333)
+  write_text_file(cpu_root / "cpu0" / "cpu_capacity", "446\n");
+  write_text_file(cpu_root / "cpu0" / "cpufreq" / "scaling_cur_freq", "1400000\n");
+  write_text_file(cpu_root / "cpu0" / "cpufreq" / "cpuinfo_max_freq", "1400000\n");
+  write_text_file(cpu_root / "cpu4" / "cpu_capacity", "1024\n");
+  write_text_file(cpu_root / "cpu4" / "cpufreq" / "scaling_cur_freq", "600000\n");
+  write_text_file(cpu_root / "cpu4" / "cpufreq" / "cpuinfo_max_freq", "1800000\n");
+  write_text_file(thermal_root / "thermal_zone0" / "temp", "82500\n");
+
+  // PSI / meminfo / vmstat / loadavg
+  write_text_file(
+    proc_root / "pressure" / "cpu",
+    "some avg10=32.50 avg60=12.00 avg300=5.00 total=100\n");
+  write_text_file(
+    proc_root / "pressure" / "memory",
+    "some avg10=28.00 avg60=10.00 avg300=2.00 total=200\n");
+  write_text_file(
+    proc_root / "pressure" / "io",
+    "some avg10=35.00 avg60=15.00 avg300=4.00 total=300\n");
+  write_text_file(
+    proc_root / "meminfo",
+    "MemTotal:       4096000 kB\n"
+    "MemAvailable:    128000 kB\n"
+    "SwapTotal:      1024000 kB\n"
+    "SwapFree:        512000 kB\n");
+  write_text_file(proc_root / "vmstat", "pgfault 1000\npgmajfault 100\n");
+  write_text_file(proc_root / "loadavg", "4.25 3.10 2.05 3/210 5555\n");
+
+  // 初始 /proc/stat 与外部进程（ai_detector 高 CPU、rosbag2 高内存、emmc_sync 处于 D 态）
+  write_text_file(proc_root / "stat", "cpu  1000 0 200 800 50 0 0 0\n");
+
+  auto write_fake_proc = [&](
+    int pid, int tid, const std::string & comm, const std::string & cmd,
+    char state, std::uint64_t utime, std::uint64_t stime, int rss_kb) {
+      const fs::path pp = proc_root / std::to_string(pid);
+      write_text_file(pp / "comm", comm + "\n");
+      write_text_file(pp / "cmdline", cmd);
+      write_text_file(
+        pp / "status",
+        "Name:\t" + comm + "\nVmRSS:\t" + std::to_string(rss_kb) + " kB\n");
+      const fs::path tp = pp / "task" / std::to_string(tid);
+      write_text_file(tp / "comm", comm + "\n");
+      write_text_file(
+        tp / "stat",
+        std::to_string(tid) + " (" + comm + ") " + std::string(1, state) +
+        " 1 1 1 0 -1 0 0 0 0 0 " + std::to_string(utime) + " " +
+        std::to_string(stime) + " 0 0\n");
+    };
+
+  write_fake_proc(2001, 2001, "ai_detector", "/usr/bin/ai_detector --fp16", 'R', 100, 20, 150000);
+  write_fake_proc(2002, 2002, "rosbag2", "ros2 bag record -a", 'S', 10, 5, 420000);
+  write_fake_proc(2003, 2003, "emmc_sync", "kworker/emmc", 'D', 5, 2, 10240);
+
+  sloc::gov::GovernorConfig cfg;
+  cfg.proc_root = proc_root.string();
+  cfg.thermal_root = thermal_root.string();
+  cfg.sysfs_cpu_root = cpu_root.string();
+  cfg.disk_watch_path = disk_dir.string();
+  cfg.dry_run = true;
+  cfg.only_current_process = true;
+  cfg.first_external_sample_window_ms = 0;  // 确定性测试不睡眠
+  cfg.external_capture_cooldown_s = 0.0;
+
+  sloc::gov::ResourceGovernor gov(cfg);
+  std::vector<sloc::gov::SystemProcessSnapshot> captured;
+  gov.set_process_snapshot_callback([&](const sloc::gov::SystemProcessSnapshot & sn) {
+    captured.push_back(sn);
+  });
+
+  // Tick 1：建立 /proc/stat 与外部进程基线（因为低内存会触发首次抓拍）
+  (void)gov.tick(10.0, 2.5);
+
+  // Tick 2：推进 CPU 占满 + 高 iowait + pgmajfault 增长 + ai_detector 消耗大量 ticks
+  write_text_file(proc_root / "stat", "cpu  1800 0 300 850 300 0 0 0\n");
+  write_text_file(proc_root / "vmstat", "pgfault 2000\npgmajfault 142\n");
+  write_fake_proc(2001, 2001, "ai_detector", "/usr/bin/ai_detector --fp16", 'R', 260, 40, 150000);
+  write_fake_proc(2002, 2002, "rosbag2", "ros2 bag record -a", 'S', 12, 6, 420000);
+  write_fake_proc(2003, 2003, "emmc_sync", "kworker/emmc", 'D', 5, 2, 10240);
+
+  gov.report_scan_dt_ms(320.0);
+  const auto st = gov.tick(11.0, 4.2);
+
+  EXPECT_TRUE(st.health.temp_valid);
+  EXPECT_NEAR(st.health.max_temp_c, 82.5, 0.1);
+  EXPECT_TRUE(st.health.cpu_freq_valid);
+  EXPECT_NEAR(st.health.cpu_freq_ratio, 600000.0 / 1800000.0, 1e-3);
+  EXPECT_NEAR(st.health.psi_cpu_some10, 32.5, 0.1);
+  EXPECT_NEAR(st.health.psi_mem_some10, 28.0, 0.1);
+  EXPECT_NEAR(st.health.psi_io_some10, 35.0, 0.1);
+  EXPECT_NEAR(st.health.mem_available_mb, 125.0, 0.5);
+  EXPECT_NEAR(st.health.swap_used_mb, 500.0, 0.5);
+  EXPECT_EQ(st.health.pgmajfault_delta, 42u);
+  EXPECT_NEAR(st.health.loadavg_1m, 4.25, 0.01);
+  EXPECT_NEAR(st.health.wakeup_jitter_ms, 4.2, 0.01);
+  EXPECT_NEAR(st.health.scan_dt_max_ms, 320.0, 0.01);
+  EXPECT_GT(st.health.iowait_pct, 15.0);
+  EXPECT_EQ(st.health.d_state_count, 1u);
+
+  // 验证告警覆盖降频、IO 阻塞与内存压力
+  bool saw_freq = false;
+  bool saw_io = false;
+  bool saw_mem = false;
+  for (const auto & a : st.anomalies) {
+    if (a.reason == "CPU_FREQ_THROTTLED") {saw_freq = true;}
+    if (a.reason == "IO_STALL") {saw_io = true;}
+    if (a.reason == "MEMORY_PRESSURE") {saw_mem = true;}
+  }
+  EXPECT_TRUE(saw_freq);
+  EXPECT_TRUE(saw_io);
+  EXPECT_TRUE(saw_mem);
+
+  // 验证 Top-N 外部进程抓拍准确抓出 ai_detector (CPU Top1)、rosbag2 (Mem Top1) 与 emmc_sync (D态)
+  ASSERT_GE(captured.size(), 2u);
+  const auto & latest = captured.back();
+  EXPECT_EQ(latest.trigger_reason, "SCAN_DT_ANOMALY");
+  ASSERT_GE(latest.top_cpu.size(), 2u);
+  EXPECT_EQ(latest.top_cpu[0].comm, "ai_detector");
+  EXPECT_GT(latest.top_cpu[0].cpu_pct, 100.0);
+  ASSERT_GE(latest.top_mem.size(), 1u);
+  EXPECT_EQ(latest.top_mem[0].comm, "rosbag2");
+  EXPECT_NEAR(latest.top_mem[0].rss_mb, 420000.0 / 1024.0, 1.0);
+  bool saw_d_proc = false;
+  for (const auto & e : latest.top_cpu) {
+    if (e.comm == "emmc_sync" && e.state == 'D') {saw_d_proc = true;}
+  }
+  EXPECT_TRUE(saw_d_proc);
+
+  fs::remove_all(root);
+}
+
+TEST(ResourceGovernorTest, BlackboxAndSlocrawRoundTripSysSnapshotsAndExtendedSysStat)
+{
+  const fs::path root = fs::temp_directory_path() / "sloc_bb_sys_snap_roundtrip";
+  fs::remove_all(root);
+  fs::create_directories(root);
+
+  sloc::gov::SystemProcessSnapshot snap;
+  snap.stamp_s = 100.5;
+  snap.trigger_reason = "HIGH_CPU";
+  snap.health.stamp_s = 100.5;
+  snap.health.system_cpu_pct = 92.4;
+  snap.health.iowait_pct = 18.2;
+  snap.health.max_temp_c = 81.0;
+  snap.health.temp_valid = true;
+  snap.health.cpu_freq_ratio = 0.5;
+  snap.health.cpu_freq_valid = true;
+  snap.health.psi_cpu_some10 = 40.0;
+  snap.health.psi_mem_some10 = 12.0;
+  snap.health.psi_io_some10 = 22.0;
+  snap.health.mem_total_mb = 4096.0;
+  snap.health.mem_available_mb = 210.0;
+  snap.health.swap_used_mb = 300.0;
+  snap.health.loadavg_1m = 5.1;
+  snap.health.disk_free_mb = 1200.0;
+  snap.health.disk_valid = true;
+  snap.health.wakeup_jitter_ms = 6.5;
+  snap.health.clock_jump_ms = 0.2;
+  snap.health.scan_dt_max_ms = 290.0;
+  snap.health.d_state_count = 2u;
+  snap.health.pgmajfault_delta = 15u;
+  snap.top_cpu.push_back({3001, 3002, "vision_node", "vision_node --trt", 145.5, 310.0, 'R'});
+  snap.top_mem.push_back({3003, 3003, "rosbag2", "ros2 bag record", 12.0, 512.0, 'S'});
+
+  // 1. SLOCBB03 round-trip
+  sloc::BlackboxBundle bb;
+  bb.trigger_stamp_s = 100.5;
+  bb.reason = sloc::BlackboxTrigger::kIoOrSystemError;
+  bb.role = sloc::BlackboxRole::kLocalizer;
+  bb.seq_id = 7u;
+  bb.sys_snapshots.push_back(snap);
+
+  const fs::path bb_path = root / "test_sys.slocbb";
+  ASSERT_TRUE(sloc::save_blackbox_bundle(bb_path.string(), bb));
+  sloc::BlackboxBundle loaded_bb;
+  ASSERT_TRUE(sloc::load_blackbox_bundle(bb_path.string(), loaded_bb));
+  ASSERT_EQ(loaded_bb.sys_snapshots.size(), 1u);
+  EXPECT_EQ(loaded_bb.sys_snapshots[0].trigger_reason, "HIGH_CPU");
+  EXPECT_NEAR(loaded_bb.sys_snapshots[0].health.system_cpu_pct, 92.4, 0.1);
+  EXPECT_NEAR(loaded_bb.sys_snapshots[0].health.cpu_freq_ratio, 0.5, 0.01);
+  EXPECT_EQ(loaded_bb.sys_snapshots[0].health.d_state_count, 2u);
+  ASSERT_EQ(loaded_bb.sys_snapshots[0].top_cpu.size(), 1u);
+  EXPECT_EQ(loaded_bb.sys_snapshots[0].top_cpu[0].comm, "vision_node");
+  ASSERT_EQ(loaded_bb.sys_snapshots[0].top_mem.size(), 1u);
+  EXPECT_EQ(loaded_bb.sys_snapshots[0].top_mem[0].comm, "rosbag2");
+
+  // 2. SLOCRAW1 round-trip (extended kSysStat + kSysProcSnapshot)
+  const fs::path raw_path = root / "test_sys.slocraw";
+  {
+    sloc::SlocdsRecorder rec;
+    std::string err;
+    ASSERT_TRUE(rec.start(raw_path.string(), err)) << err;
+    sloc::RecordedSysStat st{};
+    st.stamp_s = 100.5;
+    st.rss_mb = 128.0f;
+    st.system_cpu_pct = 92.4f;
+    st.max_temp_c = 81.0f;
+    st.governor_state = 2u;
+    st.shed_level = 2u;
+    st.temp_valid = true;
+    st.iowait_pct = 18.2f;
+    st.cpu_freq_ratio = 0.5f;
+    st.cpu_freq_valid = true;
+    st.psi_cpu_some10 = 40.0f;
+    st.mem_available_mb = 210.0f;
+    st.wakeup_jitter_ms = 6.5f;
+    st.d_state_count = 2u;
+    rec.record_sys_stat(st);
+    rec.record_sys_proc_snapshot(snap);
+    rec.stop();
+  }
+
+  sloc::SlocRawDataset ds;
+  std::string err;
+  ASSERT_TRUE(sloc::read_slocraw_file(raw_path.string(), ds, err)) << err;
+  ASSERT_EQ(ds.sys_stats.size(), 1u);
+  EXPECT_NEAR(ds.sys_stats[0].system_cpu_pct, 92.4f, 0.1f);
+  EXPECT_NEAR(ds.sys_stats[0].max_temp_c, 81.0f, 0.1f);
+  EXPECT_EQ(ds.sys_stats[0].shed_level, 2u);
+  EXPECT_NEAR(ds.sys_stats[0].cpu_freq_ratio, 0.5f, 0.01f);
+  EXPECT_EQ(ds.sys_stats[0].d_state_count, 2u);
+  ASSERT_EQ(ds.sys_proc_snapshots.size(), 1u);
+  EXPECT_EQ(ds.sys_proc_snapshots[0].trigger_reason, "HIGH_CPU");
+  ASSERT_EQ(ds.sys_proc_snapshots[0].top_cpu.size(), 1u);
+  EXPECT_EQ(ds.sys_proc_snapshots[0].top_cpu[0].comm, "vision_node");
+
+  fs::remove_all(root);
 }
 
 }  // namespace

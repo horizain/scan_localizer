@@ -20,6 +20,7 @@
 // 统一核心编排引擎：双锁并发安全、运动去畸变、Odom/IMU 同步、语义区域策略、
 // 精修模式、外部假设验证、异步全局重定位、黑匣子录制与断电锚点持久化。
 // ============================================================================
+#include <atomic>
 #include <cstddef>
 #include <deque>
 #include <cstdint>
@@ -67,6 +68,7 @@ struct PipelineConfig
   BlackboxConfig blackbox{};
   // 基础资源治理组件（默认开启，可置 false 关闭）
   bool enable_resource_governor{true};
+  bool enable_active_shedding{true};
   gov::GovernorConfig governor{};
   std::string pose_persist_path{};
   double pose_persist_interval_s{15.0};
@@ -259,6 +261,8 @@ private:
   SlocdsRecorder recorder_{};
   ControlIpcServer control_ipc_{};
   std::unique_ptr<gov::ResourceGovernor> governor_;
+  std::atomic<int> governor_shed_level_{0};
+  std::atomic<double> latest_scan_stamp_s_{0.0};
   ScanFilterConfig effective_filter_cfg_{};
   LocState last_zone_eval_state_{LocState::UNINIT};
   bool last_zone_manual_global_{false};

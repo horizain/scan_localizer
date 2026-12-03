@@ -507,8 +507,105 @@ bool read_slocraw_file(
             read_le(p, plen, off, st.recorder_dropped) &&
             read_le(p, plen, off, st.worker_dropped) &&
             read_le(p, plen, off, st.total_faults);
+          if (ok && off + 64u <= plen) {
+            std::uint8_t vflags = 0u;
+            std::uint8_t reserved = 0u;
+            ok = read_le(p, plen, off, st.system_cpu_pct) &&
+              read_le(p, plen, off, st.max_temp_c) &&
+              read_le(p, plen, off, st.governor_state) &&
+              read_le(p, plen, off, st.shed_level) &&
+              read_le(p, plen, off, vflags) &&
+              read_le(p, plen, off, reserved) &&
+              read_le(p, plen, off, st.iowait_pct) &&
+              read_le(p, plen, off, st.cpu_freq_ratio) &&
+              read_le(p, plen, off, st.psi_cpu_some10) &&
+              read_le(p, plen, off, st.psi_mem_some10) &&
+              read_le(p, plen, off, st.psi_io_some10) &&
+              read_le(p, plen, off, st.mem_available_mb) &&
+              read_le(p, plen, off, st.swap_used_mb) &&
+              read_le(p, plen, off, st.disk_free_mb) &&
+              read_le(p, plen, off, st.loadavg_1m) &&
+              read_le(p, plen, off, st.wakeup_jitter_ms) &&
+              read_le(p, plen, off, st.clock_jump_ms) &&
+              read_le(p, plen, off, st.d_state_count) &&
+              read_le(p, plen, off, st.pgmajfault_delta);
+            (void)reserved;
+            if (ok) {
+              st.temp_valid = (vflags & (1u << 0)) != 0u;
+              st.cpu_freq_valid = (vflags & (1u << 1)) != 0u;
+              st.disk_valid = (vflags & (1u << 2)) != 0u;
+            }
+          }
           if (ok) {
             out.sys_stats.push_back(st);
+          }
+          break;
+        }
+      case SlocRawRecordType::kSysProcSnapshot: {
+          gov::SystemProcessSnapshot snap{};
+          float f[15] = {0.0f};
+          std::uint32_t d_state = 0u;
+          std::uint32_t pgmaj = 0u;
+          std::uint8_t vflags = 0u;
+          ok = read_le(p, plen, off, snap.stamp_s) &&
+            read_str(p, plen, off, snap.trigger_reason);
+          for (int i = 0; ok && i < 15; ++i) {
+            ok = read_le(p, plen, off, f[i]);
+          }
+          ok = ok && read_le(p, plen, off, d_state) &&
+            read_le(p, plen, off, pgmaj) &&
+            read_le(p, plen, off, vflags);
+          auto read_proc_vec = [&](std::vector<gov::ExternalProcEntry> & vec) -> bool {
+              std::uint16_t cnt = 0u;
+              if (!read_le(p, plen, off, cnt) || cnt > 64u) {return false;}
+              vec.resize(cnt);
+              for (std::uint16_t i = 0; i < cnt; ++i) {
+                std::int32_t pid = 0;
+                std::int32_t tid = 0;
+                float cpu = 0.0f;
+                float rss = 0.0f;
+                std::uint8_t st_ch = '?';
+                if (!read_le(p, plen, off, pid) || !read_le(p, plen, off, tid) ||
+                  !read_le(p, plen, off, cpu) || !read_le(p, plen, off, rss) ||
+                  !read_le(p, plen, off, st_ch) ||
+                  !read_str(p, plen, off, vec[i].comm) ||
+                  !read_str(p, plen, off, vec[i].cmdline))
+                {
+                  return false;
+                }
+                vec[i].pid = static_cast<int>(pid);
+                vec[i].tid = static_cast<int>(tid);
+                vec[i].cpu_pct = cpu;
+                vec[i].rss_mb = rss;
+                vec[i].state = static_cast<char>(st_ch);
+              }
+              return true;
+            };
+          ok = ok && read_proc_vec(snap.top_cpu) && read_proc_vec(snap.top_mem);
+          if (ok) {
+            auto & h = snap.health;
+            h.stamp_s = snap.stamp_s;
+            h.system_cpu_pct = f[0];
+            h.iowait_pct = f[1];
+            h.max_temp_c = f[2];
+            h.cpu_freq_ratio = f[3];
+            h.psi_cpu_some10 = f[4];
+            h.psi_mem_some10 = f[5];
+            h.psi_io_some10 = f[6];
+            h.mem_total_mb = f[7];
+            h.mem_available_mb = f[8];
+            h.swap_used_mb = f[9];
+            h.loadavg_1m = f[10];
+            h.disk_free_mb = f[11];
+            h.wakeup_jitter_ms = f[12];
+            h.clock_jump_ms = f[13];
+            h.scan_dt_max_ms = f[14];
+            h.d_state_count = d_state;
+            h.pgmajfault_delta = pgmaj;
+            h.temp_valid = (vflags & (1u << 0)) != 0u;
+            h.cpu_freq_valid = (vflags & (1u << 1)) != 0u;
+            h.disk_valid = (vflags & (1u << 2)) != 0u;
+            out.sys_proc_snapshots.push_back(std::move(snap));
           }
           break;
         }
@@ -850,7 +947,7 @@ void SlocdsRecorder::record_sys_stat(const RecordedSysStat & st)
     return;
   }
   std::vector<std::uint8_t> payload;
-  payload.reserve(48u);
+  payload.reserve(112u);
   append_le<double>(payload, finite_or_zero(st.stamp_s));
   append_le<float>(payload, finite_or_zero_f(st.rss_mb));
   append_le<float>(payload, finite_or_zero_f(st.match_cpu_ms));
@@ -859,7 +956,85 @@ void SlocdsRecorder::record_sys_stat(const RecordedSysStat & st)
   append_le<std::uint64_t>(payload, st.recorder_dropped);
   append_le<std::uint64_t>(payload, st.worker_dropped);
   append_le<std::uint64_t>(payload, st.total_faults);
-  enqueue_frame(pack_frame(SlocRawRecordType::kSysStat, 0u, payload));
+  // 扩展 64 字节整机健康与资源治理负载
+  std::uint8_t vflags = 0u;
+  if (st.temp_valid) {vflags |= 1u << 0;}
+  if (st.cpu_freq_valid) {vflags |= 1u << 1;}
+  if (st.disk_valid) {vflags |= 1u << 2;}
+  append_le<float>(payload, finite_or_zero_f(st.system_cpu_pct));
+  append_le<float>(payload, finite_or_zero_f(st.max_temp_c));
+  append_le<std::uint8_t>(payload, st.governor_state);
+  append_le<std::uint8_t>(payload, st.shed_level);
+  append_le<std::uint8_t>(payload, vflags);
+  append_le<std::uint8_t>(payload, 0u);
+  append_le<float>(payload, finite_or_zero_f(st.iowait_pct));
+  append_le<float>(payload, finite_or_zero_f(st.cpu_freq_ratio));
+  append_le<float>(payload, finite_or_zero_f(st.psi_cpu_some10));
+  append_le<float>(payload, finite_or_zero_f(st.psi_mem_some10));
+  append_le<float>(payload, finite_or_zero_f(st.psi_io_some10));
+  append_le<float>(payload, finite_or_zero_f(st.mem_available_mb));
+  append_le<float>(payload, finite_or_zero_f(st.swap_used_mb));
+  append_le<float>(payload, finite_or_zero_f(st.disk_free_mb));
+  append_le<float>(payload, finite_or_zero_f(st.loadavg_1m));
+  append_le<float>(payload, finite_or_zero_f(st.wakeup_jitter_ms));
+  append_le<float>(payload, finite_or_zero_f(st.clock_jump_ms));
+  append_le<std::uint32_t>(payload, st.d_state_count);
+  append_le<std::uint32_t>(payload, st.pgmajfault_delta);
+  enqueue_frame(pack_frame(SlocRawRecordType::kSysStat, 1u, payload));
+}
+
+void SlocdsRecorder::record_sys_proc_snapshot(const gov::SystemProcessSnapshot & snap)
+{
+  if (!recording_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::vector<std::uint8_t> payload;
+  payload.reserve(512u);
+  append_le<double>(payload, finite_or_zero(snap.stamp_s));
+  append_str(payload, snap.trigger_reason.substr(0, 64u));
+  const auto & h = snap.health;
+  append_le<float>(payload, finite_or_zero_f(static_cast<float>(h.system_cpu_pct)));
+  append_le<float>(payload, finite_or_zero_f(static_cast<float>(h.iowait_pct)));
+  append_le<float>(payload, finite_or_zero_f(static_cast<float>(h.max_temp_c)));
+  append_le<float>(payload, finite_or_zero_f(static_cast<float>(h.cpu_freq_ratio)));
+  append_le<float>(payload, finite_or_zero_f(static_cast<float>(h.psi_cpu_some10)));
+  append_le<float>(payload, finite_or_zero_f(static_cast<float>(h.psi_mem_some10)));
+  append_le<float>(payload, finite_or_zero_f(static_cast<float>(h.psi_io_some10)));
+  append_le<float>(payload, finite_or_zero_f(static_cast<float>(h.mem_total_mb)));
+  append_le<float>(payload, finite_or_zero_f(static_cast<float>(h.mem_available_mb)));
+  append_le<float>(payload, finite_or_zero_f(static_cast<float>(h.swap_used_mb)));
+  append_le<float>(payload, finite_or_zero_f(static_cast<float>(h.loadavg_1m)));
+  append_le<float>(payload, finite_or_zero_f(static_cast<float>(h.disk_free_mb)));
+  append_le<float>(payload, finite_or_zero_f(static_cast<float>(h.wakeup_jitter_ms)));
+  append_le<float>(payload, finite_or_zero_f(static_cast<float>(h.clock_jump_ms)));
+  append_le<float>(payload, finite_or_zero_f(static_cast<float>(h.scan_dt_max_ms)));
+  append_le<std::uint32_t>(payload, h.d_state_count);
+  append_le<std::uint32_t>(
+    payload, static_cast<std::uint32_t>(std::min<std::uint64_t>(h.pgmajfault_delta, 0xFFFFFFFFu)));
+  std::uint8_t vflags = 0u;
+  if (h.temp_valid) {vflags |= 1u << 0;}
+  if (h.cpu_freq_valid) {vflags |= 1u << 1;}
+  if (h.disk_valid) {vflags |= 1u << 2;}
+  append_le<std::uint8_t>(payload, vflags);
+
+  auto write_proc_vec = [&](const std::vector<gov::ExternalProcEntry> & vec) {
+      const std::uint16_t cnt = static_cast<std::uint16_t>(
+        std::min<std::size_t>(vec.size(), 32u));
+      append_le<std::uint16_t>(payload, cnt);
+      for (std::uint16_t i = 0; i < cnt; ++i) {
+        const auto & e = vec[i];
+        append_le<std::int32_t>(payload, static_cast<std::int32_t>(e.pid));
+        append_le<std::int32_t>(payload, static_cast<std::int32_t>(e.tid));
+        append_le<float>(payload, finite_or_zero_f(static_cast<float>(e.cpu_pct)));
+        append_le<float>(payload, finite_or_zero_f(static_cast<float>(e.rss_mb)));
+        append_le<std::uint8_t>(payload, static_cast<std::uint8_t>(e.state));
+        append_str(payload, e.comm.substr(0, 64u));
+        append_str(payload, e.cmdline.substr(0, 128u));
+      }
+    };
+  write_proc_vec(snap.top_cpu);
+  write_proc_vec(snap.top_mem);
+  enqueue_frame(pack_frame(SlocRawRecordType::kSysProcSnapshot, 0u, payload));
 }
 
 bool SlocdsRecorder::rotate_files(

@@ -43,6 +43,7 @@ REC_MAPPER_RESULT = 5
 REC_LOCALIZER_RESULT = 6
 REC_FAULT = 7
 REC_SYS_STAT = 8
+REC_SYS_PROC_SNAPSHOT = 9
 
 FLAG_HAVE_ODOM = 1 << 0
 FLAG_HAS_INTENSITIES = 1 << 1
@@ -115,6 +116,7 @@ def parse_slocraw(path: str) -> dict[str, Any]:
         'localizer_results': [],
         'faults': [],
         'sys_stats': [],
+        'sys_proc_snapshots': [],
         'total_records': 0,
         'crc_errors': 0,
         'truncated_tail': False,
@@ -239,7 +241,7 @@ def parse_slocraw(path: str) -> dict[str, Any]:
             elif rtype == REC_SYS_STAT:
                 stamp, rss, mcpu, wcpu, qd, rdrop, wdrop, tfaults = struct.unpack_from(
                     '<dfffIQQQ', payload, poff)
-                result['sys_stats'].append({
+                entry: dict[str, Any] = {
                     'stamp_s': stamp,
                     'rss_mb': rss,
                     'match_cpu_ms': mcpu,
@@ -248,6 +250,77 @@ def parse_slocraw(path: str) -> dict[str, Any]:
                     'recorder_dropped': rdrop,
                     'worker_dropped': wdrop,
                     'total_faults': tfaults,
+                }
+                if poff + 48 + 64 <= len(payload):
+                    ext = struct.unpack_from('<ffBBBB11fII', payload, poff + 48)
+                    entry.update({
+                        'system_cpu_pct': ext[0],
+                        'max_temp_c': ext[1],
+                        'governor_state': ext[2],
+                        'shed_level': ext[3],
+                        'temp_valid': bool(ext[4] & 1),
+                        'cpu_freq_valid': bool(ext[4] & 2),
+                        'disk_valid': bool(ext[4] & 4),
+                        'iowait_pct': ext[6],
+                        'cpu_freq_ratio': ext[7],
+                        'psi_cpu_some10': ext[8],
+                        'psi_mem_some10': ext[9],
+                        'psi_io_some10': ext[10],
+                        'mem_available_mb': ext[11],
+                        'swap_used_mb': ext[12],
+                        'disk_free_mb': ext[13],
+                        'loadavg_1m': ext[14],
+                        'wakeup_jitter_ms': ext[15],
+                        'clock_jump_ms': ext[16],
+                        'd_state_count': ext[17],
+                        'pgmajfault_delta': ext[18],
+                    })
+                result['sys_stats'].append(entry)
+            elif rtype == REC_SYS_PROC_SNAPSHOT:
+                (s_stamp,) = struct.unpack_from('<d', payload, poff)
+                poff += 8
+                trig_reason, poff = _read_str(payload, poff)
+                hv = struct.unpack_from('<15fIIB', payload, poff)
+                poff += struct.calcsize('<15fIIB')
+
+                def _read_procs(cur_off: int) -> tuple[list[dict[str, Any]], int]:
+                    (cnt,) = struct.unpack_from('<H', payload, cur_off)
+                    cur_off += 2
+                    items: list[dict[str, Any]] = []
+                    for _ in range(cnt):
+                        pid, tid, cpu_p, rss_m, st_b = struct.unpack_from(
+                            '<iiffB', payload, cur_off)
+                        cur_off += 17
+                        comm, cur_off = _read_str(payload, cur_off)
+                        cmd, cur_off = _read_str(payload, cur_off)
+                        items.append({
+                            'pid': pid, 'tid': tid, 'comm': comm, 'cmdline': cmd,
+                            'cpu_pct': round(cpu_p, 2), 'rss_mb': round(rss_m, 2),
+                            'state': chr(st_b),
+                        })
+                    return items, cur_off
+
+                top_cpu, poff = _read_procs(poff)
+                top_mem, poff = _read_procs(poff)
+                result['sys_proc_snapshots'].append({
+                    'stamp_s': s_stamp,
+                    'trigger_reason': trig_reason,
+                    'system_cpu_pct': round(hv[0], 2),
+                    'iowait_pct': round(hv[1], 2),
+                    'max_temp_c': round(hv[2], 2),
+                    'cpu_freq_ratio': round(hv[3], 3),
+                    'psi_cpu_some10': round(hv[4], 2),
+                    'psi_mem_some10': round(hv[5], 2),
+                    'psi_io_some10': round(hv[6], 2),
+                    'mem_available_mb': round(hv[8], 1),
+                    'swap_used_mb': round(hv[9], 1),
+                    'loadavg_1m': round(hv[10], 2),
+                    'disk_free_mb': round(hv[11], 1),
+                    'wakeup_jitter_ms': round(hv[12], 2),
+                    'clock_jump_ms': round(hv[13], 2),
+                    'd_state_count': hv[15],
+                    'top_cpu': top_cpu,
+                    'top_mem': top_mem,
                 })
             result['total_records'] += 1
         except (struct.error, ValueError):
@@ -266,7 +339,8 @@ def build_summary(rec: dict[str, Any]) -> dict[str, Any]:
     fault_by_sev = Counter(f['severity'] for f in rec['faults'])
     fault_by_code = Counter(f['code'] for f in rec['faults'])
     stats = rec['sys_stats']
-    sys_summary = {
+    ext_stats = [s for s in stats if 'system_cpu_pct' in s]
+    sys_summary: dict[str, Any] = {
         'samples': len(stats),
         'peak_rss_mb': round(max((s['rss_mb'] for s in stats), default=0.0), 2),
         'max_match_cpu_ms': round(max((s['match_cpu_ms'] for s in stats), default=0.0), 2),
@@ -275,6 +349,22 @@ def build_summary(rec: dict[str, Any]) -> dict[str, Any]:
         'max_recorder_dropped': max((s['recorder_dropped'] for s in stats), default=0),
         'max_worker_dropped': max((s['worker_dropped'] for s in stats), default=0),
     }
+    if ext_stats:
+        sys_summary.update({
+            'peak_system_cpu_pct': round(max(s['system_cpu_pct'] for s in ext_stats), 2),
+            'peak_iowait_pct': round(max(s['iowait_pct'] for s in ext_stats), 2),
+            'peak_temp_c': round(max(s['max_temp_c'] for s in ext_stats), 2),
+            'max_shed_level': max(s['shed_level'] for s in ext_stats),
+            'min_cpu_freq_ratio': round(min(s['cpu_freq_ratio'] for s in ext_stats), 3),
+            'peak_psi_cpu10': round(max(s['psi_cpu_some10'] for s in ext_stats), 2),
+            'peak_psi_mem10': round(max(s['psi_mem_some10'] for s in ext_stats), 2),
+            'peak_psi_io10': round(max(s['psi_io_some10'] for s in ext_stats), 2),
+            'min_mem_available_mb': round(min(s['mem_available_mb'] for s in ext_stats), 1),
+            'peak_swap_used_mb': round(max(s['swap_used_mb'] for s in ext_stats), 1),
+            'max_wakeup_jitter_ms': round(max(s['wakeup_jitter_ms'] for s in ext_stats), 2),
+            'max_clock_jump_ms': round(max(s['clock_jump_ms'] for s in ext_stats), 2),
+            'max_d_state_count': max(s['d_state_count'] for s in ext_stats),
+        })
     return {
         'format': 'SLOCRAW1',
         'version': rec['version'],
@@ -290,6 +380,7 @@ def build_summary(rec: dict[str, Any]) -> dict[str, Any]:
             'localizer_results': len(rec['localizer_results']),
             'faults': len(rec['faults']),
             'sys_stats': len(stats),
+            'sys_proc_snapshots': len(rec['sys_proc_snapshots']),
         },
         'scan_features': {
             'with_rel_times': sum(1 for s in scans if s['has_rel_times']),

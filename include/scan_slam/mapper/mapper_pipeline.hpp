@@ -65,6 +65,7 @@ struct MapperPipelineConfig
   int match_failure_streak_trigger{3};
   // 基础资源治理组件（默认开启，可置 false 关闭）
   bool enable_resource_governor{true};
+  bool enable_active_shedding{true};
   gov::GovernorConfig governor{};
 };
 
@@ -236,6 +237,8 @@ private:
   SlocdsRecorder recorder_{};
   ControlIpcServer control_ipc_{};
   std::unique_ptr<gov::ResourceGovernor> governor_;
+  std::atomic<int> governor_shed_level_{0};
+  std::atomic<double> latest_scan_stamp_s_{0.0};
 };
 
 }  // namespace sloc

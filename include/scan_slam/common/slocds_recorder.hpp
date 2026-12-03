@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "scan_slam/common/fault_event.hpp"
+#include "scan_slam/governor/proc_monitor.hpp"
 #include "scan_slam/common/se2.hpp"
 
 namespace sloc
@@ -63,6 +64,7 @@ enum class SlocRawRecordType : std::uint8_t
   kLocalizerResult = 6u,
   kFault = 7u,
   kSysStat = 8u,
+  kSysProcSnapshot = 9u,
 };
 
 struct RawScanFlag
@@ -160,6 +162,27 @@ struct RecordedSysStat
   std::uint64_t recorder_dropped{0u};
   std::uint64_t worker_dropped{0u};
   std::uint64_t total_faults{0u};
+  // 扩展整机健康与资源治理遥测（向后兼容 v1 48 字节负载）
+  float system_cpu_pct{0.0f};
+  float max_temp_c{0.0f};
+  std::uint8_t governor_state{0u};
+  std::uint8_t shed_level{0u};
+  bool temp_valid{false};
+  float iowait_pct{0.0f};
+  float cpu_freq_ratio{1.0f};
+  bool cpu_freq_valid{false};
+  float psi_cpu_some10{0.0f};
+  float psi_mem_some10{0.0f};
+  float psi_io_some10{0.0f};
+  float mem_available_mb{0.0f};
+  float swap_used_mb{0.0f};
+  float disk_free_mb{0.0f};
+  bool disk_valid{false};
+  float loadavg_1m{0.0f};
+  float wakeup_jitter_ms{0.0f};
+  float clock_jump_ms{0.0f};
+  std::uint32_t d_state_count{0u};
+  std::uint32_t pgmajfault_delta{0u};
 };
 
 float read_process_rss_mb();
@@ -175,6 +198,7 @@ struct SlocRawDataset
   std::vector<RecordedLocalizerResult> localizer_results{};
   std::vector<FaultEvent> faults{};
   std::vector<RecordedSysStat> sys_stats{};
+  std::vector<gov::SystemProcessSnapshot> sys_proc_snapshots{};
   std::uint64_t total_records{0u};
   std::uint64_t crc_errors{0u};
   bool truncated_tail{false};
@@ -231,6 +255,7 @@ public:
   void record_localizer_result(const RecordedLocalizerResult & res);
   void record_fault(const FaultEvent & ev);
   void record_sys_stat(const RecordedSysStat & st);
+  void record_sys_proc_snapshot(const gov::SystemProcessSnapshot & snap);
 
 private:
   void enqueue_frame(std::vector<std::uint8_t> frame);

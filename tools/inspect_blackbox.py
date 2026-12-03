@@ -32,6 +32,9 @@ MAX_BUNDLE_ODOMS = 200000
 MAX_BUNDLE_IMUS = 400000
 MAX_BUNDLE_SCANS = 50000
 MAX_BUNDLE_FAULTS = 10000
+MAX_BUNDLE_SYS_SNAPSHOTS = 512
+MAX_TOP_PROCS = 32
+FLAG_HAS_SYS_SNAPSHOTS = 1 << 3
 MAX_SCAN_POINTS = 2048
 MAX_META_STR_LEN = 8192
 
@@ -116,6 +119,16 @@ FAULT_CODE_NAMES = {
     13: 'BLACKBOX_SNAPSHOT_DROPPED',
     14: 'BLACKBOX_WRITE_FAILED',
     15: 'MANUAL_BLACKBOX_TRIGGER',
+    16: 'ROS_TF_EXTRINSIC_FAILED',
+    17: 'GOV_THERMAL_THROTTLE',
+    18: 'GOV_OVERLOAD_SHEDDING',
+    19: 'GOV_RUNAWAY_THREAD',
+    20: 'GOV_RSS_LIMIT_EXCEEDED',
+    21: 'SYS_CPU_FREQ_THROTTLED',
+    22: 'SYS_IO_STALL',
+    23: 'SYS_MEMORY_PRESSURE',
+    24: 'SYS_CLOCK_JUMP',
+    25: 'SYS_DISK_LOW',
     100: 'LOC_NO_MAP',
     101: 'LOC_MAP_LOAD_FAILED',
     102: 'LOC_SEMANTIC_ZONE_LOAD_FAILED',
@@ -242,6 +255,47 @@ class FaultRecord:
 
 
 @dataclass
+class ExternalProcRecord:
+    """Single external process/thread resource entry in a SLOCBB03 system snapshot."""
+
+    pid: int
+    tid: int
+    comm: str
+    cmdline: str
+    cpu_pct: float
+    rss_mb: float
+    state: str
+
+
+@dataclass
+class SysSnapshotRecord:
+    """System health + Top-N external process snapshot stored in SLOCBB03."""
+
+    stamp_s: float
+    trigger_reason: str
+    system_cpu_pct: float
+    iowait_pct: float
+    max_temp_c: float
+    cpu_freq_ratio: float
+    psi_cpu_some10: float
+    psi_mem_some10: float
+    psi_io_some10: float
+    mem_total_mb: float
+    mem_available_mb: float
+    swap_used_mb: float
+    loadavg_1m: float
+    disk_free_mb: float
+    wakeup_jitter_ms: float
+    clock_jump_ms: float
+    scan_dt_max_ms: float
+    d_state_count: int
+    pgmajfault_delta: int
+    valid_flags: int
+    top_cpu: List[ExternalProcRecord] = field(default_factory=list)
+    top_mem: List[ExternalProcRecord] = field(default_factory=list)
+
+
+@dataclass
 class BlackboxBundle:
     """Parsed SLOCBB03 self-describing blackbox accident bundle."""
 
@@ -257,6 +311,7 @@ class BlackboxBundle:
     imus: List[ImuRecord] = field(default_factory=list)
     scans: List[ScanRecord] = field(default_factory=list)
     faults: List[FaultRecord] = field(default_factory=list)
+    sys_snapshots: List[SysSnapshotRecord] = field(default_factory=list)
 
     @property
     def reason_name(self) -> str:
@@ -310,7 +365,7 @@ def load_slocbb(path: str) -> BlackboxBundle:
         raise ValueError(f'Truncated SLOCBB03 header: {path}')
 
     (
-        magic, version, _flags, trig_s, reason, role, seq_id,
+        magic, version, flags, trig_s, reason, role, seq_id,
         n_odoms, n_imus, n_scans, n_faults,
     ) = struct.unpack_from(header_fmt, data, 0)
     if magic != MAGIC:
@@ -405,6 +460,64 @@ def load_slocbb(path: str) -> BlackboxBundle:
             value1=fvals[4], value2=fvals[5], detail=detail,
         ))
 
+    sys_snapshots: List[SysSnapshotRecord] = []
+    if (flags & FLAG_HAS_SYS_SNAPSHOTS) != 0:
+        if offset + 4 > payload_len:
+            raise ValueError('Truncated SLOCBB03 while reading sys_snapshot count')
+        (n_sys,) = struct.unpack_from('<I', data, offset)
+        offset += 4
+        if n_sys > MAX_BUNDLE_SYS_SNAPSHOTS:
+            raise ValueError('SLOCBB03 sys_snapshot count out of bounds')
+        health_fmt = '<15fIIB'
+        health_size = struct.calcsize(health_fmt)
+        proc_fmt = '<iiffB'
+        proc_size = struct.calcsize(proc_fmt)
+
+        def _read_proc_list() -> List[ExternalProcRecord]:
+            nonlocal offset
+            if offset + 2 > payload_len:
+                raise ValueError('Truncated SLOCBB03 while reading proc count')
+            (cnt,) = struct.unpack_from('<H', data, offset)
+            offset += 2
+            if cnt > MAX_TOP_PROCS:
+                raise ValueError('SLOCBB03 proc entry count out of bounds')
+            entries: List[ExternalProcRecord] = []
+            for _ in range(cnt):
+                if offset + proc_size > payload_len:
+                    raise ValueError('Truncated SLOCBB03 while reading proc entry')
+                pid, tid, cpu_p, rss_m, st_b = struct.unpack_from(proc_fmt, data, offset)
+                offset += proc_size
+                comm, offset = _read_str16(data, offset, payload_len, 64)
+                cmd, offset = _read_str16(data, offset, payload_len, 128)
+                entries.append(ExternalProcRecord(
+                    pid=pid, tid=tid, comm=comm, cmdline=cmd,
+                    cpu_pct=cpu_p, rss_mb=rss_m, state=chr(st_b),
+                ))
+            return entries
+
+        for _ in range(n_sys):
+            if offset + 8 > payload_len:
+                raise ValueError('Truncated SLOCBB03 while reading sys_snapshot stamp')
+            (s_stamp,) = struct.unpack_from('<d', data, offset)
+            offset += 8
+            trig_reason, offset = _read_str16(data, offset, payload_len, 64)
+            if offset + health_size > payload_len:
+                raise ValueError('Truncated SLOCBB03 while reading sys_snapshot health')
+            hv = struct.unpack_from(health_fmt, data, offset)
+            offset += health_size
+            top_cpu = _read_proc_list()
+            top_mem = _read_proc_list()
+            sys_snapshots.append(SysSnapshotRecord(
+                stamp_s=s_stamp, trigger_reason=trig_reason,
+                system_cpu_pct=hv[0], iowait_pct=hv[1], max_temp_c=hv[2],
+                cpu_freq_ratio=hv[3], psi_cpu_some10=hv[4], psi_mem_some10=hv[5],
+                psi_io_some10=hv[6], mem_total_mb=hv[7], mem_available_mb=hv[8],
+                swap_used_mb=hv[9], loadavg_1m=hv[10], disk_free_mb=hv[11],
+                wakeup_jitter_ms=hv[12], clock_jump_ms=hv[13], scan_dt_max_ms=hv[14],
+                d_state_count=hv[15], pgmajfault_delta=hv[16], valid_flags=hv[17],
+                top_cpu=top_cpu, top_mem=top_mem,
+            ))
+
     if offset != payload_len:
         raise ValueError(f'Unexpected trailing bytes in SLOCBB03 ({payload_len - offset} bytes)')
 
@@ -412,6 +525,7 @@ def load_slocbb(path: str) -> BlackboxBundle:
         trigger_stamp_s=trig_s, reason=reason, role=role, seq_id=seq_id,
         sw_version=sw_version, map_hash=map_hash, active_zones=active_zones,
         config_json=config_json, odoms=odoms, imus=imus, scans=scans, faults=faults,
+        sys_snapshots=sys_snapshots,
     )
 
 
@@ -472,6 +586,33 @@ def format_summary(bundle: BlackboxBundle, window_frames: int = 8) -> str:
         lines.append(f'Fault Events   : {len(bundle.faults)} ({fc_str})')
     else:
         lines.append('Fault Events   : 0')
+
+    if bundle.sys_snapshots:
+        peak_cpu = max(sn.system_cpu_pct for sn in bundle.sys_snapshots)
+        peak_iow = max(sn.iowait_pct for sn in bundle.sys_snapshots)
+        peak_tmp = max(sn.max_temp_c for sn in bundle.sys_snapshots)
+        min_freq = min(sn.cpu_freq_ratio for sn in bundle.sys_snapshots)
+        min_mem = min(sn.mem_available_mb for sn in bundle.sys_snapshots)
+        max_jit = max(sn.wakeup_jitter_ms for sn in bundle.sys_snapshots)
+        lines.append(
+            f'Sys Snapshots  : {len(bundle.sys_snapshots)} '
+            f'(peak_cpu={peak_cpu:.1f}%, iowait={peak_iow:.1f}%, '
+            f'temp={peak_tmp:.1f}C, min_freq={min_freq:.2f}, '
+            f'min_mem={min_mem:.0f}MB, max_jitter={max_jit:.1f}ms)'
+        )
+        latest = bundle.sys_snapshots[-1]
+        if latest.top_cpu:
+            top_str = ', '.join(
+                f'{e.comm}({e.pid}/{e.tid}:{e.cpu_pct:.1f}%[{e.state}])'
+                for e in latest.top_cpu[:4]
+            )
+            lines.append(f'Top CPU Procs  : {top_str}')
+        if latest.top_mem:
+            mem_str = ', '.join(
+                f'{e.comm}({e.pid}:{e.rss_mb:.1f}MB)'
+                for e in latest.top_mem[:3]
+            )
+            lines.append(f'Top Mem Procs  : {mem_str}')
 
     trig_idx = find_trigger_frame_index(bundle)
     if trig_idx >= 0:
@@ -622,6 +763,30 @@ def export_slocraw(bundle: BlackboxBundle, slocraw_path: str) -> None:
                 '<dBBHdd', fe.stamp_s, fe.source, fe.severity, fe.code, fe.value1, fe.value2,
             ) + _slocraw_pack_str(fe.detail)
             events.append((fe.stamp_s, 3, _slocraw_pack_frame(7, 0, pl)))
+        for sn in bundle.sys_snapshots:
+            parts = [
+                struct.pack('<d', sn.stamp_s),
+                _slocraw_pack_str(sn.trigger_reason[:64]),
+                struct.pack(
+                    '<15fIIB',
+                    sn.system_cpu_pct, sn.iowait_pct, sn.max_temp_c, sn.cpu_freq_ratio,
+                    sn.psi_cpu_some10, sn.psi_mem_some10, sn.psi_io_some10,
+                    sn.mem_total_mb, sn.mem_available_mb, sn.swap_used_mb,
+                    sn.loadavg_1m, sn.disk_free_mb, sn.wakeup_jitter_ms,
+                    sn.clock_jump_ms, sn.scan_dt_max_ms,
+                    sn.d_state_count, sn.pgmajfault_delta, sn.valid_flags,
+                ),
+            ]
+            for plist in (sn.top_cpu, sn.top_mem):
+                parts.append(struct.pack('<H', len(plist)))
+                for e in plist:
+                    parts.append(struct.pack(
+                        '<iiffB', e.pid, e.tid, e.cpu_pct, e.rss_mb,
+                        ord(e.state[0]) if e.state else ord('?'),
+                    ))
+                    parts.append(_slocraw_pack_str(e.comm[:64]))
+                    parts.append(_slocraw_pack_str(e.cmdline[:128]))
+            events.append((sn.stamp_s, 4, _slocraw_pack_frame(9, 0, b''.join(parts))))
 
         events.sort(key=lambda item: (item[0], item[1]))
         for _, _, frame in events:
