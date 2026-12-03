@@ -18,9 +18,9 @@
 
 #include <chrono>
 #include <unordered_set>
+#include <utility>
 
 #include "scan_slam/common/thread_utils.hpp"
-#include <utility>
 
 namespace sloc::gov
 {
