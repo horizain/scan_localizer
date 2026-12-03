@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "scan_slam/common/se2.hpp"
+#include "scan_slam/common/slocds_recorder.hpp"
 #include "scan_slam/mapper/mapper_core.hpp"
 #include "scan_slam/mapper/mapper_pipeline.hpp"
 
@@ -71,6 +72,7 @@ struct DatasetFrame
   bool has_odom{false};
   Pose2 odom{};
   Scan scan;
+  std::vector<double> rel_times_s;
 };
 
 struct RelationGT
@@ -176,6 +178,37 @@ bool load_dataset(
   std::vector<ImuSample> & imus,
   std::string & err)
 {
+  frames.clear();
+  imus.clear();
+  if (sloc::is_slocraw_file(path)) {
+    sloc::SlocRawDataset raw;
+    if (!sloc::read_slocraw_file(path, raw, err)) {
+      return false;
+    }
+    imus.reserve(raw.imus.size());
+    for (const auto & im : raw.imus) {
+      ImuSample s{};
+      s.stamp_s = im.stamp_s;
+      s.wz = im.wz;
+      imus.push_back(s);
+    }
+    frames.reserve(raw.scans.size());
+    for (auto & sc : raw.scans) {
+      if (max_frames > 0 && static_cast<int>(frames.size()) >= max_frames) {
+        break;
+      }
+      DatasetFrame fr;
+      fr.stamp_s = sc.stamp_s;
+      fr.has_odom = sc.have_odom;
+      fr.odom = sc.odom_pose;
+      fr.scan = std::move(sc.scan);
+      fr.rel_times_s = std::move(sc.rel_times_s);
+      if (fr.scan.points.size() >= 10u) {
+        frames.push_back(std::move(fr));
+      }
+    }
+    return !frames.empty();
+  }
   std::ifstream ifs(path);
   if (!ifs.is_open()) {
     err = "cannot open dataset: " + path;
@@ -818,7 +851,7 @@ int main(int argc, char ** argv)
       }
       const auto t0 = std::chrono::steady_clock::now();
       const auto upd = pipeline.process_scan_with_odom(
-        fr.stamp_s, fr.scan, fr.has_odom && !args.no_odom, fr.odom);
+        fr.stamp_s, fr.scan, fr.has_odom && !args.no_odom, fr.odom, fr.rel_times_s);
       const auto t1 = std::chrono::steady_clock::now();
       frame_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
       stamps.push_back(fr.stamp_s);

@@ -87,14 +87,14 @@ def build_parser():
     sp_ss = sub.add_parser('save-session', help='Save binary .ssmap session')
     sp_ss.add_argument('--out', required=True, help='Output .ssmap file path')
 
-    sp_rs = sub.add_parser('record-start', help='Start async zero-ROS .slocds recording')
-    sp_rs.add_argument('--out', required=True, help='Output .slocds file path')
+    sp_rs = sub.add_parser('record-start', help='Start async zero-ROS SLOCRAW1 raw+algo recording')
+    sp_rs.add_argument('--out', required=True, help='Output SLOCRAW1 recording file path')
     sp_rs.add_argument(
         '--max-mb', type=float, default=0.0, help='Max file size in MB before rotate')
     sp_rs.add_argument(
-        '--max-files', type=int, default=5, help='Max rotated .slocds files to keep')
+        '--max-files', type=int, default=5, help='Max rotated recording files to keep')
 
-    sub.add_parser('record-stop', help='Stop active .slocds recording')
+    sub.add_parser('record-stop', help='Stop active SLOCRAW1 recording')
     sub.add_parser('faults', help='Query recent localization/mapping fault events JSON')
 
     sp_bb = sub.add_parser('blackbox-trigger', help='Manually trigger a blackbox snapshot')

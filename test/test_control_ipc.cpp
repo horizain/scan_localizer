@@ -70,7 +70,7 @@ std::string send_uds_line(const std::string & sock_path, const std::string & req
 
 TEST(ControlIpcTest, SlocdsRecorderWritesScanIntensityAndImuAsynchronously)
 {
-  const std::string out_path = "/tmp/test_slocds_recorder_out.slocds";
+  const std::string out_path = "/tmp/test_slocds_recorder_out.slocraw";
   std::filesystem::remove(out_path);
 
   sloc::SlocdsRecorder rec;
@@ -79,111 +79,104 @@ TEST(ControlIpcTest, SlocdsRecorderWritesScanIntensityAndImuAsynchronously)
   ASSERT_TRUE(rec.is_recording());
 
   sloc::Scan sc;
+  std::vector<double> rel_times;
   for (int i = 0; i < 10; ++i) {
     const double ang = -1.0 + 0.2 * static_cast<double>(i);
     sc.points.emplace_back(2.0 * std::cos(ang), 2.0 * std::sin(ang));
     sc.intensities.push_back(20.0f + 5.0f * static_cast<float>(i));
+    sc.origins.emplace_back(0.15, -0.05);
+    sc.sensor_ids.push_back(static_cast<std::uint8_t>(i % 2));
+    rel_times.push_back(0.002 * static_cast<double>(i));
   }
   rec.record_imu(1.005, 0.12);
-  rec.record_scan(1.010, sloc::Pose2(0.5, 0.2, 0.1), sc);
+  rec.record_scan(1.010, sloc::Pose2(0.5, 0.2, 0.1), sc, true, rel_times);
+
+  sloc::RecordedMapperResult mres{};
+  mres.stamp_s = 1.010;
+  mres.pose = sloc::Pose2(0.55, 0.21, 0.11);
+  mres.match_score = 0.91f;
+  mres.keyframe_inserted = true;
+  mres.match_accepted = true;
+  mres.map_write_allowed = true;
+  rec.record_mapper_result(mres);
   rec.stop();
 
   EXPECT_FALSE(rec.is_recording());
   EXPECT_EQ(rec.recorded_scans(), 1u);
+  EXPECT_EQ(rec.recorded_results(), 1u);
   EXPECT_EQ(rec.dropped_records(), 0u);
+  EXPECT_TRUE(sloc::is_slocraw_file(out_path));
 
-  std::ifstream ifs(out_path);
-  ASSERT_TRUE(ifs.is_open());
-  std::stringstream ss;
-  ss << ifs.rdbuf();
-  const std::string content = ss.str();
-  EXPECT_NE(content.find("IMU 1.005000 0.120000"), std::string::npos);
-  EXPECT_NE(content.find("SCAN 1.010000"), std::string::npos);
-  EXPECT_NE(content.find("INTENSITY 1.010000 10"), std::string::npos);
+  sloc::SlocRawDataset ds;
+  ASSERT_TRUE(sloc::read_slocraw_file(out_path, ds, err)) << err;
+  EXPECT_EQ(ds.crc_errors, 0u);
+  EXPECT_FALSE(ds.truncated_tail);
+  ASSERT_EQ(ds.imus.size(), 1u);
+  EXPECT_NEAR(ds.imus[0].stamp_s, 1.005, 1e-6);
+  EXPECT_NEAR(ds.imus[0].wz, 0.12, 1e-6);
+  ASSERT_EQ(ds.scans.size(), 1u);
+  ASSERT_EQ(ds.scans[0].scan.points.size(), 10u);
+  ASSERT_EQ(ds.scans[0].scan.intensities.size(), 10u);
+  ASSERT_EQ(ds.scans[0].scan.origins.size(), 10u);
+  ASSERT_EQ(ds.scans[0].scan.sensor_ids.size(), 10u);
+  ASSERT_EQ(ds.scans[0].rel_times_s.size(), 10u);
+  EXPECT_NEAR(ds.scans[0].rel_times_s[5], 0.010, 1e-5);
+  EXPECT_NEAR(ds.scans[0].scan.origins[0].x(), 0.15, 1e-5);
+  EXPECT_EQ(ds.scans[0].scan.sensor_ids[1], 1u);
+  ASSERT_EQ(ds.mapper_results.size(), 1u);
+  EXPECT_NEAR(ds.mapper_results[0].match_score, 0.91f, 1e-5f);
+  EXPECT_TRUE(ds.mapper_results[0].keyframe_inserted);
   std::filesystem::remove(out_path);
 }
 
 TEST(ControlIpcTest, SlocdsRecorderPreservesTrueAnglesAcrossMissingSectors)
 {
-  const std::string out_path = "/tmp/test_scan_slam_recorder_gap.slocds";
+  const std::string out_path = "/tmp/test_scan_slam_recorder_gap.slocraw";
   std::filesystem::remove(out_path);
 
   sloc::SlocdsRecorder rec;
   std::string err;
   ASSERT_TRUE(rec.start(out_path, err)) << err;
 
-  // 构造带 90 度大空洞（[-45°, +45°] 无回波）的扫描，验证录盘后不会把光束压缩进空洞
+  // 构造带 90 度大空洞（[-45°, +45°] 无回波）的扫描，验证 SLOCRAW1 100% 无损保留原始点云
   sloc::Scan sc;
   constexpr double kStep = 0.02;  // ~1.15 deg
   for (int i = 0; i < 40; ++i) {
-    const double a = -1.6 + static_cast<double>(i) * kStep;  // [-1.6, -0.82]
+    const double a = -1.6 + static_cast<double>(i) * kStep;
     sc.points.emplace_back(3.0 * std::cos(a), 3.0 * std::sin(a));
     sc.intensities.push_back(100.0f + static_cast<float>(i));
   }
   for (int i = 0; i < 40; ++i) {
-    const double a = 0.8 + static_cast<double>(i) * kStep;  // [+0.8, +1.58]
+    const double a = 0.8 + static_cast<double>(i) * kStep;
     sc.points.emplace_back(4.0 * std::cos(a), 4.0 * std::sin(a));
     sc.intensities.push_back(200.0f + static_cast<float>(i));
   }
   rec.record_scan(2.500, sloc::Pose2(1.0, -0.5, 0.25), sc);
   rec.stop();
 
-  std::ifstream ifs(out_path);
-  ASSERT_TRUE(ifs.is_open());
-  std::string line;
-  bool parsed_scan = false;
-  bool parsed_int = false;
-  int n_bins = 0;
-  double amin = 0.0, ainc = 0.0, rmax = 0.0;
-  std::vector<double> ranges;
-  std::vector<float> intens;
-  while (std::getline(ifs, line)) {
-    std::istringstream iss(line);
-    std::string tag;
-    iss >> tag;
-    if (tag == "SCAN") {
-      double st, ox, oy, oth;
-      ASSERT_TRUE(static_cast<bool>(iss >> st >> ox >> oy >> oth >> amin >> ainc >> rmax >> n_bins));
-      ranges.resize(static_cast<std::size_t>(n_bins));
-      for (int i = 0; i < n_bins; ++i) {
-        ASSERT_TRUE(static_cast<bool>(iss >> ranges[static_cast<std::size_t>(i)]));
-      }
-      parsed_scan = true;
-    } else if (tag == "INTENSITY") {
-      double st;
-      int ni = 0;
-      ASSERT_TRUE(static_cast<bool>(iss >> st >> ni));
-      ASSERT_EQ(ni, n_bins);
-      intens.resize(static_cast<std::size_t>(ni));
-      for (int i = 0; i < ni; ++i) {
-        ASSERT_TRUE(static_cast<bool>(iss >> intens[static_cast<std::size_t>(i)]));
-      }
-      parsed_int = true;
-    }
+  sloc::SlocRawDataset ds;
+  ASSERT_TRUE(sloc::read_slocraw_file(out_path, ds, err)) << err;
+  EXPECT_EQ(ds.crc_errors, 0u);
+  ASSERT_EQ(ds.scans.size(), 1u);
+  ASSERT_EQ(ds.scans[0].scan.points.size(), 80u);
+  ASSERT_EQ(ds.scans[0].scan.intensities.size(), 80u);
+  for (std::size_t i = 0; i < sc.points.size(); ++i) {
+    EXPECT_NEAR(ds.scans[0].scan.points[i].x(), sc.points[i].x(), 1e-5);
+    EXPECT_NEAR(ds.scans[0].scan.points[i].y(), sc.points[i].y(), 1e-5);
+    EXPECT_FLOAT_EQ(ds.scans[0].scan.intensities[i], sc.intensities[i]);
   }
-  ASSERT_TRUE(parsed_scan);
-  ASSERT_TRUE(parsed_int);
-  EXPECT_GT(n_bins, 140);  // 跨度 3.18 rad / 0.02 rad ≈ 160 槽（包含空洞槽）
 
-  int valid_cnt = 0;
-  for (int i = 0; i < n_bins; ++i) {
-    const double a = amin + static_cast<double>(i) * ainc;
-    const double r = ranges[static_cast<std::size_t>(i)];
-    if (a > -0.75 && a < 0.75) {
-      EXPECT_DOUBLE_EQ(r, 0.0) << "Gap sector must remain 0.0 at angle " << a;
-    }
-    if (r > 0.05) {
-      ++valid_cnt;
-      if (a < 0.0) {
-        EXPECT_NEAR(r, 3.0, 1e-3);
-        EXPECT_GE(intens[static_cast<std::size_t>(i)], 100.0f);
-      } else {
-        EXPECT_NEAR(r, 4.0, 1e-3);
-        EXPECT_GE(intens[static_cast<std::size_t>(i)], 200.0f);
-      }
-    }
+  // 验证断电半截尾帧可被安全跳过且已有记录完整无损
+  {
+    std::ofstream ofs(out_path, std::ios::out | std::ios::binary | std::ios::app);
+    const char partial[5] = {0x03, 0x00, 0x00, 0x00, 0x10};
+    ofs.write(partial, sizeof(partial));
   }
-  EXPECT_EQ(valid_cnt, 80);
+  sloc::SlocRawDataset ds_trunc;
+  ASSERT_TRUE(sloc::read_slocraw_file(out_path, ds_trunc, err)) << err;
+  EXPECT_TRUE(ds_trunc.truncated_tail);
+  EXPECT_EQ(ds_trunc.crc_errors, 0u);
+  EXPECT_EQ(ds_trunc.scans.size(), 1u);
   std::filesystem::remove(out_path);
 }
 
@@ -298,9 +291,16 @@ TEST(ControlIpcTest, SlocdsRecorderRotatesFilesOnByteLimitAndPreservesMeta)
   EXPECT_GE(rec.rotations(), 1u);
   EXPECT_TRUE(std::filesystem::exists(base));
   EXPECT_TRUE(std::filesystem::exists(base + ".1"));
-  std::ifstream ifs(base);
-  const std::string cur((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-  EXPECT_NE(cur.find("# META role=mapper"), std::string::npos);
+  sloc::SlocRawDataset ds;
+  ASSERT_TRUE(sloc::read_slocraw_file(base, ds, err)) << err;
+  EXPECT_EQ(ds.crc_errors, 0u);
+  bool found_role = false;
+  for (const auto & kv : ds.metas) {
+    if (kv.first == "role" && kv.second == "mapper") {
+      found_role = true;
+    }
+  }
+  EXPECT_TRUE(found_role);
 
   std::filesystem::remove(base);
   std::filesystem::remove(base + ".1");
