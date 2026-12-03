@@ -200,6 +200,27 @@ struct IntensityDiagnostics
   double loop_retrieval_total_ms{0.0};          // 后台纹理回环检索累计耗时 (ms)
 };
 
+namespace MapFaultFlag
+{
+constexpr std::uint32_t kNone = 0u;
+constexpr std::uint32_t kEmptyScan = 1u << 0;
+constexpr std::uint32_t kMatchFailed = 1u << 1;
+constexpr std::uint32_t kLowScore = 1u << 2;
+constexpr std::uint32_t kLowInlier = 1u << 3;
+constexpr std::uint32_t kLowOverlap = 1u << 4;
+constexpr std::uint32_t kAnomalousRotJump = 1u << 5;
+constexpr std::uint32_t kRapidTurnWriteGuard = 1u << 6;
+constexpr std::uint32_t kWriteBlocked = 1u << 7;
+constexpr std::uint32_t kPriorFusionSolveFailed = 1u << 8;
+constexpr std::uint32_t kGyroBiasSaturated = 1u << 9;
+constexpr std::uint32_t kIntensityMultipeakAbstain = 1u << 10;
+constexpr std::uint32_t kIntensityLoopBlockedByObs = 1u << 11;
+constexpr std::uint32_t kLocalLoopPcmRejected = 1u << 12;
+constexpr std::uint32_t kGlobalLoopConsistencyRejected = 1u << 13;
+constexpr std::uint32_t kPoseGraphNotConverged = 1u << 14;
+constexpr std::uint32_t kContinuousTimeFailed = 1u << 15;
+}  // namespace MapFaultFlag
+
 struct MapperUpdate
 {
   Pose2 pose{};
@@ -217,6 +238,7 @@ struct MapperUpdate
   bool map_write_allowed{true};
   int consecutive_match_failures{0};
   double gyro_bias{0.0};
+  std::uint32_t fault_flags{MapFaultFlag::kNone};
 };
 
 class MapperCore
@@ -309,6 +331,7 @@ public:
   OnlineCalibStatus onlineCalibStatus() const {return online_calib_.status();}
   double continuousTimeOffsetS() const {return ct_time_offset_s_;}
   IntensityDiagnostics intensityDiagnostics() const {return intensity_diag_;}
+  std::uint32_t lastAsyncLoopFaultFlags() const {return last_async_loop_fault_flags_;}
 
   // 在活跃子图连续 2D TSDF 上执行闭环 B-Spline 去畸变（供 MapperPipeline 在开启时调用）
   bool refineContinuousTimeScan(
@@ -396,6 +419,8 @@ private:
   IntensityLoopIndex intensity_loop_index_{};
   double ct_time_offset_s_{0.0};
   IntensityDiagnostics intensity_diag_{};
+  std::uint32_t last_loop_fault_flags_{MapFaultFlag::kNone};
+  std::uint32_t last_async_loop_fault_flags_{MapFaultFlag::kNone};
   Pose2 calib_odom_accum_{};
   std::deque<PendingGlobalLoop> pending_global_loops_;
   struct PendingLocalLoop { int submap_id{-1}; PoseEdge2D edge{}; };

@@ -117,6 +117,22 @@ double descriptorCosineSim(
   return std::clamp(dot, 0.0, 1.0);
 }
 
+
+std::uint32_t compute_match_fault_flags(
+  const MatchResult & mr, double known_overlap, bool match_ok,
+  bool rapid_turn_guard_trip, bool allow_map_write, const MapperConfig & cfg)
+{
+  std::uint32_t f = MapFaultFlag::kNone;
+  if (!match_ok) {
+    f |= MapFaultFlag::kMatchFailed;
+    if (!mr.valid || mr.score < cfg.min_match_score) {f |= MapFaultFlag::kLowScore;}
+    if (!mr.valid || mr.inlier_ratio < cfg.min_match_inlier_ratio) {f |= MapFaultFlag::kLowInlier;}
+    if (known_overlap < cfg.min_write_overlap_ratio) {f |= MapFaultFlag::kLowOverlap;}
+  }
+  if (rapid_turn_guard_trip) {f |= MapFaultFlag::kRapidTurnWriteGuard;}
+  if (!allow_map_write) {f |= MapFaultFlag::kWriteBlocked;}
+  return f;
+}
 }  // namespace
 
 MapperCore::MapperCore(const MapperConfig & cfg)
@@ -422,6 +438,7 @@ MapperUpdate MapperCore::processScanWithDelta(
   if (scan.points.empty()) {
     out.pose = current_pose_;
     out.gyro_bias = gyro_bias_;
+    out.fault_flags |= MapFaultFlag::kEmptyScan;
     out.total_loop_closures = static_cast<int>(graph_.numLoopEdges());
     out.num_finished_submaps = static_cast<int>(finished_submaps_.size());
     return out;
@@ -593,6 +610,9 @@ MapperUpdate MapperCore::processScanWithDelta(
   // 里程计航向异常跳变（如冻结缓冲后突发 >35° 转角）或常规窗口配准失败时，启用宽窗自恢复
   // （仅在 >35° 异常航向跳变时额外尝试零跳变种子 prev_in_sm，避免普通帧回吸）
   const bool anomalous_rot_jump = has_odom && (dth > 0.60);
+  if (anomalous_rot_jump) {
+    out.fault_flags |= MapFaultFlag::kAnomalousRotJump;
+  }
   bool used_recovery = false;
   if (anomalous_rot_jump || !match_ok) {
     MatchOptions rec_opt = mopt;
@@ -657,6 +677,7 @@ MapperUpdate MapperCore::processScanWithDelta(
           ir.reason == IntensityRefineReason::kWallDisagree)
         {
           ++intensity_diag_.frontend_multipeak_abstains;
+          out.fault_flags |= MapFaultFlag::kIntensityMultipeakAbstain;
         }
         if (ir.accepted) {
           ++intensity_diag_.frontend_accepted_frames;
@@ -715,8 +736,10 @@ MapperUpdate MapperCore::processScanWithDelta(
           double scale_b = 1.0;
           double warmup_bg_var = bg_var_pred;
           if (use_imu_step && imu_bias_ready) {
+            const double raw_b = gyro_bias_ + dx(3);
             const double next_b = std::clamp(
-              gyro_bias_ + dx(3), -cfg_.max_gyro_bias, cfg_.max_gyro_bias);
+              raw_b, -cfg_.max_gyro_bias, cfg_.max_gyro_bias);
+            if (std::abs(raw_b) > cfg_.max_gyro_bias + 1e-9) {out.fault_flags |= MapFaultFlag::kGyroBiasSaturated;}
             if (std::abs(dx(3)) > 1e-12) {
               scale_b = std::clamp((next_b - gyro_bias_) / dx(3), 0.0, 1.0);
             }
@@ -729,8 +752,9 @@ MapperUpdate MapperCore::processScanWithDelta(
             const double h_b = -step_imu_dt;
             const double s_b = h_b * h_b * bg_var_pred + R_world(2, 2) + cfg_.imu_rot_var_floor;
             const double k_b = (bg_var_pred * h_b) / std::max(1e-9, s_b);
-            gyro_bias_ = std::clamp(
-              gyro_bias_ + k_b * imu_innov, -cfg_.max_gyro_bias, cfg_.max_gyro_bias);
+            const double raw_b = gyro_bias_ + k_b * imu_innov;
+            if (std::abs(raw_b) > cfg_.max_gyro_bias + 1e-9) {out.fault_flags |= MapFaultFlag::kGyroBiasSaturated;}
+            gyro_bias_ = std::clamp(raw_b, -cfg_.max_gyro_bias, cfg_.max_gyro_bias);
             warmup_bg_var = std::clamp((1.0 - k_b * h_b) * bg_var_pred, 1e-7, 4.0);
           } else {
             scale_b = 0.0;
@@ -746,10 +770,12 @@ MapperUpdate MapperCore::processScanWithDelta(
             P4_(3, 3) = warmup_bg_var;
           }
         } else {
+          out.fault_flags |= MapFaultFlag::kPriorFusionSolveFailed;
           est_world = obs_world;
           P4_ = P4_pred;
         }
       } else {
+        out.fault_flags |= MapFaultFlag::kPriorFusionSolveFailed;
         est_world = obs_world;
         P4_ = P4_pred;
       }
@@ -786,6 +812,8 @@ MapperUpdate MapperCore::processScanWithDelta(
     match_ok &&
     (known_overlap >= cfg_.min_write_overlap_ratio) &&
     !rapid_turn_guard_trip;
+  out.fault_flags |= compute_match_fault_flags(
+    mr, known_overlap, match_ok, rapid_turn_guard_trip, allow_map_write, cfg_);
   out.map_write_allowed = allow_map_write;
   if (!allow_map_write || !shouldInsertKeyframe(current_pose_)) {
     out.total_loop_closures = static_cast<int>(graph_.numLoopEdges());
@@ -924,9 +952,14 @@ MapperUpdate MapperCore::processScanWithDelta(
       out.loop_check_due = true;
       out.global_loop_check_due = global_due;
     } else {
+      last_loop_fault_flags_ = MapFaultFlag::kNone;
       new_loops = detectAndAddLoopClosures(kf_id, global_due);
+      out.fault_flags |= last_loop_fault_flags_;
       if (new_loops > 0) {
-        graph_.optimize(cfg_.graph_opt);
+        const PoseGraphStats pgo_stats = graph_.optimize(cfg_.graph_opt);
+        if (!pgo_stats.converged) {
+          out.fault_flags |= MapFaultFlag::kPoseGraphNotConverged;
+        }
         current_pose_ = graph_.nodePose(kf_id);
         last_kf_pose_ = current_pose_;
         resetPoseCovarianceKeepBias();
@@ -1441,12 +1474,16 @@ bool MapperCore::verifyLocalLoopConsistency(
 
 int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & results)
 {
+  last_async_loop_fault_flags_ = MapFaultFlag::kNone;
   // 1. 回挂后台已构建完成的子图 MapField
   for (const auto & r : results) {
     intensity_diag_.loop_hints_evaluated +=
       static_cast<std::uint64_t>(std::max(0, r.intensity_hints_evaluated));
     intensity_diag_.loop_hints_blocked_by_obs +=
       static_cast<std::uint64_t>(std::max(0, r.intensity_hints_blocked_by_obs));
+    if (r.intensity_hints_blocked_by_obs > 0) {
+      last_async_loop_fault_flags_ |= MapFaultFlag::kIntensityLoopBlockedByObs;
+    }
     if (r.found && r.used_intensity_pose_hint) {
       ++intensity_diag_.loop_hints_accepted;
     }
@@ -1488,6 +1525,7 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
       std::vector<PoseEdge2D> edges_to_add;
       if (r.used_global_fallback) {
         if (!verifyGlobalLoopConsistency(e, r.matched_submap_id)) {
+          last_async_loop_fault_flags_ |= MapFaultFlag::kGlobalLoopConsistencyRejected;
           continue;
         }
         PoseEdge2D confirmed = e;
@@ -1495,6 +1533,7 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
         edges_to_add.push_back(std::move(confirmed));
       } else {
         if (!verifyLocalLoopConsistency(e, r.matched_submap_id, edges_to_add)) {
+          last_async_loop_fault_flags_ |= MapFaultFlag::kLocalLoopPcmRejected;
           continue;
         }
       }
@@ -1545,7 +1584,10 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
     rebuildSubmapSpatialHash();
     ++map_version_;
   } else {
-    (void)optimizeGraph();
+    const PoseGraphStats pgo_stats = optimizeGraph();
+    if (!pgo_stats.converged) {
+      last_async_loop_fault_flags_ |= MapFaultFlag::kPoseGraphNotConverged;
+    }
   }
   return added;
 }
@@ -1563,6 +1605,9 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, bool allow_global_fallback)
     static_cast<std::uint64_t>(std::max(0, res.intensity_hints_evaluated));
   intensity_diag_.loop_hints_blocked_by_obs +=
     static_cast<std::uint64_t>(std::max(0, res.intensity_hints_blocked_by_obs));
+  if (res.intensity_hints_blocked_by_obs > 0) {
+    last_loop_fault_flags_ |= MapFaultFlag::kIntensityLoopBlockedByObs;
+  }
   if (res.found && res.used_intensity_pose_hint) {
     ++intensity_diag_.loop_hints_accepted;
   }
@@ -1592,6 +1637,7 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, bool allow_global_fallback)
   std::vector<PoseEdge2D> edges_to_add;
   if (res.used_global_fallback) {
     if (!verifyGlobalLoopConsistency(res.edge, res.matched_submap_id)) {
+      last_loop_fault_flags_ |= MapFaultFlag::kGlobalLoopConsistencyRejected;
       return 0;
     }
     PoseEdge2D confirmed = res.edge;
@@ -1599,6 +1645,7 @@ int MapperCore::detectAndAddLoopClosures(int kf_id, bool allow_global_fallback)
     edges_to_add.push_back(std::move(confirmed));
   } else {
     if (!verifyLocalLoopConsistency(res.edge, res.matched_submap_id, edges_to_add)) {
+      last_loop_fault_flags_ |= MapFaultFlag::kLocalLoopPcmRejected;
       return 0;
     }
   }

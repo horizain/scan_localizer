@@ -136,6 +136,13 @@ struct FrameDiagnostics
   double short_ratio{0.0};
   double frontier_ratio{0.0};
   double mahal_dist{0.0};
+  bool odom_jump{false};
+  bool odom_jump_fallback{false};
+  bool kidnap_triggered{false};
+  bool ekf_solve_failed{false};
+  bool ekf_update_clamped{false};
+  bool gyro_bias_saturated{false};
+  bool global_timeout_lost{false};
 };
 
 struct CoreOutput

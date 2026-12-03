@@ -31,10 +31,14 @@
 #include <string>
 #include <vector>
 
+#include <memory>
+
 #include "scan_slam/common/control_ipc.hpp"
+#include "scan_slam/common/fault_event.hpp"
 #include "scan_slam/common/odom_sync_buffer.hpp"
-#include "scan_slam/common/slocds_recorder.hpp"
 #include "scan_slam/common/se2.hpp"
+#include "scan_slam/common/slocds_recorder.hpp"
+#include "scan_slam/localizer/blackbox_recorder.hpp"
 #include "scan_slam/mapper/async_loop_worker.hpp"
 #include "scan_slam/mapper/mapper_core.hpp"
 
@@ -49,6 +53,15 @@ struct MapperPipelineConfig
   double max_imu_dt_s{0.5};
   // 可选本机 UDS 旁路控制面路径（默认空关闭零开销；如 /tmp/scan_slam_mapper.sock）
   std::string control_socket_path{};
+  // 建图黑匣子配置（默认关闭，开启后记录建图全链路错误事件与前后激光/里程计事故包）
+  BlackboxConfig blackbox{[]() {
+      BlackboxConfig bb;
+      bb.enabled = false;
+      bb.role = "mapper";
+      bb.output_dir = "/tmp/scan_mapper_blackbox";
+      return bb;
+    }()};
+  int match_failure_streak_trigger{3};
 };
 
 struct MapperPipelineDiagnostics
@@ -72,6 +85,8 @@ struct MapperPipelineDiagnostics
   OnlineCalibStatus online_calib{};
   double ct_time_offset_s{0.0};
   IntensityDiagnostics intensity_diag{};
+  std::size_t blackbox_dumps{0};
+  std::uint64_t total_faults{0};
 };
 
 class MapperPipeline
@@ -148,8 +163,16 @@ public:
   MapperPipelineDiagnostics diagnostics() const;
   bool start_control_ipc(const std::string & socket_path, std::string & err);
   void stop_control_ipc();
-  bool start_recording(const std::string & out_path, std::string & err);
+  bool start_recording(
+    const std::string & out_path, std::string & err,
+    std::size_t max_file_bytes = 0u, std::size_t max_rotated_files = 5u);
   void stop_recording();
+  void trigger_blackbox(
+    BlackboxTrigger reason = BlackboxTrigger::kExternalRequest,
+    const std::string & detail = "");
+  void flush_blackbox(bool force_finalize = false);
+  std::vector<FaultEvent> recent_faults(std::size_t max_count = 64u) const;
+  std::uint64_t total_faults() const;
 
 private:
   int drain_and_apply_async_loops_locked();
@@ -178,8 +201,27 @@ private:
   mutable std::mutex map_cache_mtx_;
   mutable std::uint64_t cached_map_version_{0};
   mutable OccupancyGrid cached_global_map_{};
+  void emit_fault(
+    const FaultEvent & ev,
+    bool trigger_blackbox_bundle = false,
+    BlackboxTrigger trig = BlackboxTrigger::kNone);
+  void emit_map_fault_flags(
+    double stamp_s, std::uint32_t flags, const MapperUpdate * upd = nullptr);
+  std::string format_faults_json() const;
+
+  mutable std::mutex fault_mtx_;
+  std::deque<FaultEvent> recent_faults_;
+  std::uint64_t total_faults_{0};
+  double last_scan_stamp_s_{-1e18};
+  bool odom_ever_received_{false};
+  CalibAlarm last_calib_alarm_{CalibAlarm::kNone};
+  std::uint64_t last_worker_dropped_{0};
+  std::uint64_t last_recorder_dropped_{0};
+  std::uint64_t last_recorder_write_errors_{0};
+
   MapperCore core_;
   AsyncLoopWorker loop_worker_;
+  std::shared_ptr<BlackboxRecorder> blackbox_;
   SlocdsRecorder recorder_{};
   ControlIpcServer control_ipc_{};
 };
