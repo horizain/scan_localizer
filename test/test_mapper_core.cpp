@@ -1107,3 +1107,45 @@ TEST(MapperCoreTest, ExportRoiFinePatchMapPreservesGlobalCoordsAndResolution)
   }
   EXPECT_GT(occ_cnt, 10);
 }
+
+TEST(MapperCoreTest, ImuScaleAnomalyGuardDisablesCorruptedGyroAndPreservesYaw)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  std::mt19937 rng(77);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.005;
+
+  MapperConfig cfg;
+  cfg.use_imu = true;
+  cfg.enable_imu_scale_guard = true;
+  cfg.enable_loop_closure = false;
+  MapperCore mapper(cfg);
+
+  // 模拟现场实测故障：原地连续旋转（每次 5°），但 IMU 陀螺仪尺度错误只有真实值的 1/4
+  constexpr double kDt = 0.10;
+  constexpr double kStepYaw = 0.087266;  // 5 deg
+  Pose2 true_pose{6.0, 5.0, 0.0};
+  Pose2 odom{0.0, 0.0, 0.0};
+  bool saw_fault_flag = false;
+  for (int i = 0; i < 36; ++i) {
+    if (i > 0) {
+      true_pose.theta = wrap_angle(true_pose.theta + kStepYaw);
+      odom.theta = wrap_angle(odom.theta + kStepYaw);
+      mapper.onImuGyro(0.25 * (kStepYaw / kDt), kDt);
+    }
+    const auto scan = sim::make_scan(wh, true_pose, scfg, rng);
+    const auto upd = mapper.processScan(static_cast<double>(i) * kDt, scan, odom);
+    if ((upd.fault_flags & MapFaultFlag::kImuScaleAnomaly) != 0u) {
+      saw_fault_flag = true;
+    }
+  }
+  EXPECT_TRUE(mapper.imuScaleAnomalyDetected());
+  EXPECT_TRUE(saw_fault_flag);
+  EXPECT_NEAR(mapper.lastImuScaleRatio(), 0.25, 0.10);
+  EXPECT_NEAR(mapper.gyroBias(), 0.0, 1e-6);
+  // 熔断后航向跟踪应与真实 175° 旋转一致（误差 < 3°）
+  const double expected_yaw = wrap_angle(35.0 * kStepYaw);
+  EXPECT_LT(std::abs(wrap_angle(mapper.currentPose().theta - expected_yaw)), 0.055);
+}

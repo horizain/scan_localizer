@@ -362,3 +362,53 @@ TEST(SubmapGridTest, DynamicGhostRemovalSuppressesMovingObstaclesAndPreservesSta
   EXPECT_EQ(ghosts_frozen, 0);
   EXPECT_GT(walls_frozen, 100);
 }
+
+TEST(SubmapGridTest, DynamicFilterRecoversLaterDiscoveredWallAndPreservesFoamWall)
+{
+  SubmapConfig cfg;
+  cfg.resolution = 0.05;
+  cfg.enable_dynamic_filter = true;
+  SubmapGrid sm(0, Pose2{0.0, 0.0, 0.0}, cfg);
+
+  // 场景 1：某区域先被 20 帧自由空间射线扫白（且单帧内多束邻近射线经过同一栅格）
+  Scan far_wall;
+  for (int k = -2; k <= 2; ++k) {
+    far_wall.points.emplace_back(5.025, 0.025 + 0.01 * k);
+  }
+  for (int i = 0; i < 20; ++i) {
+    sm.insertScan(Pose2{0.0, 0.0, 0.0}, far_wall);
+  }
+  EXPECT_LT(sm.probabilityAtWorld(2.025, 0.025), 0.25);
+
+  // 随后在 (2.025, 0.025) 处出现真实静态墙（连续 8 帧命中），应通过连续命中机制解除抑制并恢复为障碍物
+  Scan new_wall;
+  new_wall.points.emplace_back(2.025, 0.025);
+  for (int i = 0; i < 8; ++i) {
+    sm.insertScan(Pose2{0.0, 0.0, 0.0}, new_wall);
+  }
+  EXPECT_GT(sm.probabilityAtWorld(2.025, 0.025), 0.65);
+
+  const OccupancyGrid g = sm.toOccupancyGrid();
+  const int ix = static_cast<int>(std::floor((2.025 - g.origin_x) / g.resolution));
+  const int iy = static_cast<int>(std::floor((0.025 - g.origin_y) / g.resolution));
+  ASSERT_GE(ix, 0);
+  ASSERT_LT(ix, g.width);
+  ASSERT_GE(iy, 0);
+  ASSERT_LT(iy, g.height);
+  EXPECT_EQ(g.cells[static_cast<std::size_t>(iy) * g.width + ix], 100);
+
+  // 场景 2：低反射泡沫墙（50% 间歇命中、50% 穿透）应保持为占据障碍物而非被擦白
+  SubmapGrid sm_foam(1, Pose2{0.0, 0.0, 0.0}, cfg);
+  Scan foam_hit;
+  foam_hit.points.emplace_back(2.525, 0.025);
+  Scan foam_miss;
+  foam_miss.points.emplace_back(5.025, 0.025);
+  for (int i = 0; i < 16; ++i) {
+    sm_foam.insertScan(Pose2{0.0, 0.0, 0.0}, (i % 2 == 0) ? foam_hit : foam_miss);
+  }
+  EXPECT_GT(sm_foam.probabilityAtWorld(2.525, 0.025), 0.65);
+  const OccupancyGrid g_foam = sm_foam.toOccupancyGrid();
+  const int fix = static_cast<int>(std::floor((2.525 - g_foam.origin_x) / g_foam.resolution));
+  const int fiy = static_cast<int>(std::floor((0.025 - g_foam.origin_y) / g_foam.resolution));
+  EXPECT_EQ(g_foam.cells[static_cast<std::size_t>(fiy) * g_foam.width + fix], 100);
+}

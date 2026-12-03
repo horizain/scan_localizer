@@ -55,6 +55,7 @@ struct SubmapConfig
   int dynamic_carve_miss_min{5};          // 冻结/导出净化鬼影所需最少穿透次数
   double dynamic_min_static_ratio{0.25};  // 静态障碍最低命中占比 hit/(hit+miss)
   double dynamic_hit_weight{0.20};        // 落入已确认空闲区的疑似动态点命中降权系数
+  int dynamic_recover_hit_streak{4};      // 连续命中帧数达到该阈值即解除动态抑制并保护为静态墙
 };
 
 class SubmapGrid
@@ -152,10 +153,11 @@ private:
   static double logOddsToProb(float l);
 
   void ensureBounds(double min_wx, double min_wy, double max_wx, double max_wy);
-  void updateCell(int ix, int iy, float delta_l, bool count_obs = true);
+  void updateCell(
+    int ix, int iy, float delta_l, bool count_obs = true, std::uint16_t scan_stamp = 0u);
   bool isDynamicGhostCell(std::size_t idx) const;
   void updateTsdfCell(int ix, int iy, float sd_m, float weight);
-  void traceRay(int x0, int y0, int x1, int y1);
+  void traceRay(int x0, int y0, int x1, int y1, std::uint16_t scan_stamp = 0u);
   void updateRayTsdf(double ox, double oy, double hx, double hy);
 
   int id_{0};
@@ -174,8 +176,11 @@ private:
   std::vector<float> log_odds_;
   std::vector<std::uint8_t> prob_u8_;  // 量化概率缓存 [0..254]（255 表示未观测，冻结后唯一保留）
   std::vector<std::uint8_t> observed_;
-  std::vector<std::uint8_t> hit_count_;   // 活跃期单格命中计数（0..255，冻结后释放）
-  std::vector<std::uint8_t> miss_count_;  // 活跃期单格自由空间穿透计数（0..255，冻结后释放）
+  std::vector<std::uint8_t> hit_count_;        // 活跃期单格命中计数（按帧去重，冻结后释放）
+  std::vector<std::uint8_t> miss_count_;       // 活跃期单格自由空间穿透计数（按帧去重，冻结后释放）
+  std::vector<std::uint8_t> hit_streak_;       // 活跃期连续命中帧计数（用于恢复真实墙体，冻结后释放）
+  std::vector<std::uint16_t> hit_scan_stamp_;  // 活跃期帧内命中去重邮戳（冻结后释放）
+  std::vector<std::uint16_t> miss_scan_stamp_; // 活跃期帧内穿透去重邮戳（冻结后释放）
   std::vector<float> tsdf_;            // 活跃期连续 2D TSDF 有符号距离 (m)，冻结后释放
   std::vector<float> tsdf_w_;          // 活跃期 TSDF 融合权重（0 表示未观测），冻结后释放
   std::vector<std::int8_t> tsdf_i8_;   // 冻结后保留的 1B/格量化 TSDF（供后端 MapField 亚像素精修）

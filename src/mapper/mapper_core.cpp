@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "scan_slam/mapper/mapper_core.hpp"
+#include "scan_slam/common/logging.hpp"
 
 #include <algorithm>
 #include <array>
@@ -185,6 +186,9 @@ void MapperCore::reset()
   imu_roll_ = 0.0;
   imu_pitch_ = 0.0;
   gyro_bias_ = 0.0;
+  imu_scale_fault_ = false;
+  imu_scale_anomaly_streak_ = 0;
+  last_imu_scale_ratio_ = 1.0;
   P4_ = Eigen::Matrix4d::Zero();
   P4_(0, 0) = 1e-4;
   P4_(1, 1) = 1e-4;
@@ -516,8 +520,9 @@ MapperUpdate MapperCore::processScanWithDelta(
     return out;
   }
 
-  // 1. 消费 IMU 航向增量并构建运动先验（启用 IMU 时以去零偏陀螺角增量替代轮式旋转）
-  const bool use_imu_step = cfg_.use_imu && has_imu_delta_ && imu_dt_accum_ > 1e-4;
+  // 1. 消费 IMU 航向增量并构建运动先验（启用 IMU 且未触发尺度异常熔断时替代轮式旋转）
+  const bool has_raw_imu_step = cfg_.use_imu && has_imu_delta_ && imu_dt_accum_ > 1e-4;
+  const bool use_imu_step = has_raw_imu_step && !imu_scale_fault_;
   const double step_imu_dyaw = imu_dyaw_;
   const double step_imu_dt = imu_dt_accum_;
   imu_dyaw_ = 0.0;
@@ -792,6 +797,44 @@ MapperUpdate MapperCore::processScanWithDelta(
   out.match_accepted = match_ok;
   out.consecutive_match_failures = consecutive_match_failures_;
 
+  // IMU 陀螺尺度严重失配自检（例如满量程 LSB 错配导致 0.25x/4x 或符号反转）：
+  // 当激光旋转观测与轮式里程计一致确认发生显著旋转，但 IMU 角增量比例持续越界时自动熔断 IMU。
+  if (cfg_.use_imu && cfg_.enable_imu_scale_guard && !imu_scale_fault_ &&
+    has_raw_imu_step && match_ok)
+  {
+    const double scan_dyaw = wrap_angle((sm_to_world * mr.pose).theta - prev_pose.theta);
+    const double abs_scan_dyaw = std::abs(scan_dyaw);
+    const bool odom_agrees = !has_odom || (
+      std::abs(eff_odom_delta.theta) >= 0.02 &&
+      std::abs(wrap_angle(scan_dyaw - eff_odom_delta.theta)) <=
+      0.35 * abs_scan_dyaw + 0.015);
+    const bool lidar_confident = has_odom || (mr.inlier_ratio >= 0.65);
+    if (abs_scan_dyaw >= 0.03 && odom_agrees && lidar_confident) {
+      const double raw_ratio = step_imu_dyaw / scan_dyaw;
+      const double deb_ratio =
+        wrap_angle(step_imu_dyaw - gyro_bias_ * step_imu_dt) / scan_dyaw;
+      const bool raw_bad = (raw_ratio < 0.55 || raw_ratio > 1.65);
+      const bool deb_bad = (deb_ratio < 0.55 || deb_ratio > 1.65);
+      // 仅当陀螺零偏处于合理静态范围 (<=0.15 rad/s) 时允许去偏比例豁免，防止被尺度误差拉爆的假零偏掩盖异常
+      const bool bad_scale = raw_bad && (deb_bad || std::abs(gyro_bias_) > 0.15);
+      if (bad_scale) {
+        ++imu_scale_anomaly_streak_;
+        last_imu_scale_ratio_ = raw_ratio;
+        const int trip_n = has_odom ? 5 : 8;
+        if (imu_scale_anomaly_streak_ >= trip_n) {
+          imu_scale_fault_ = true;
+          gyro_bias_ = 0.0;
+          P4_(3, 3) = cfg_.gyro_bias_init_var;
+          kf_imu_dyaw_ = 0.0;
+          kf_imu_dt_ = 0.0;
+          out.fault_flags |= MapFaultFlag::kImuScaleAnomaly;
+        }
+      } else {
+        imu_scale_anomaly_streak_ = 0;
+      }
+    }
+  }
+
   current_pose_ = est_world;
   if (has_odom && online_calib_.config().enabled) {
     calib_odom_accum_ = calib_odom_accum_ * odom_delta;
@@ -833,7 +876,13 @@ MapperUpdate MapperCore::processScanWithDelta(
   odom_edge.is_loop_closure = false;
   odom_edge.information = buildOdomEdgeInformation(prev_kf_pose, match_cov, cfg_);
   graph_.addEdge(odom_edge);
-  if (cfg_.use_imu && kf_imu_dt_ > 1e-4 && kf_imu_dt_ <= 10.0 && P4_(3, 3) <= 0.02) {
+  const double kf_imu_odom_diff =
+    std::abs(wrap_angle(kf_imu_dyaw_ - odom_edge.measurement.theta));
+  const bool imu_edge_consistent =
+    kf_imu_odom_diff <= std::max(0.08, 0.35 * std::abs(odom_edge.measurement.theta));
+  if (cfg_.use_imu && !imu_scale_fault_ && imu_edge_consistent &&
+    kf_imu_dt_ > 1e-4 && kf_imu_dt_ <= 10.0 && P4_(3, 3) <= 0.02)
+  {
     PoseEdge2D imu_edge;
     imu_edge.from_id = prev_kf_id;
     imu_edge.to_id = kf_id;
@@ -1851,14 +1900,14 @@ OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(const GlobalMapSnapshot & s
   const std::size_t strip_cap =
     static_cast<std::size_t>(W) * static_cast<std::size_t>(strip_h_max);
   std::vector<float> sum_lo(strip_cap, 0.0f);
-  std::vector<std::uint16_t> hit_cnt(strip_cap, 0u);
+  std::vector<float> sum_w(strip_cap, 0.0f);
 
   for (int strip_y0 = 0; strip_y0 < H; strip_y0 += kStripRows) {
     const int strip_y1 = std::min(H - 1, strip_y0 + kStripRows - 1);
     const std::size_t strip_cells =
       static_cast<std::size_t>(strip_y1 - strip_y0 + 1) * static_cast<std::size_t>(W);
     std::fill_n(sum_lo.begin(), strip_cells, 0.0f);
-    std::fill_n(hit_cnt.begin(), strip_cells, static_cast<std::uint16_t>(0u));
+    std::fill_n(sum_w.begin(), strip_cells, 0.0f);
 
     for (const auto & it : items) {
       const int gy0 = std::max(strip_y0, static_cast<int>(std::floor((it.min_wy - oy) * inv_res)));
@@ -1891,8 +1940,11 @@ OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(const GlobalMapSnapshot & s
               it.p8[static_cast<std::size_t>(sy) * static_cast<std::size_t>(it.sw) + sx];
             if (v != 255u) {
               const std::size_t local_idx = local_row + static_cast<std::size_t>(gx);
-              sum_lo[local_idx] += u8_to_lo[v];
-              ++hit_cnt[local_idx];
+              const float lo_v = u8_to_lo[v];
+              // 适度提高已确认占据子图的融合权重，防止早期远距/漂移白区子图把后发现的墙体稀释为自由区
+              const float w_v = (lo_v >= lo_occ) ? 1.5f : 1.0f;
+              sum_lo[local_idx] += lo_v * w_v;
+              sum_w[local_idx] += w_v;
             }
           }
           sx_f += step_sx;
@@ -1904,10 +1956,10 @@ OccupancyGrid MapperCore::buildGlobalMapFromSnapshot(const GlobalMapSnapshot & s
     const std::size_t global_offset =
       static_cast<std::size_t>(strip_y0) * static_cast<std::size_t>(W);
     for (std::size_t i = 0; i < strip_cells; ++i) {
-      if (hit_cnt[i] == 0u) {
+      if (sum_w[i] <= 0.0f) {
         continue;
       }
-      const float avg_lo = sum_lo[i] / static_cast<float>(hit_cnt[i]);
+      const float avg_lo = sum_lo[i] / sum_w[i];
       if (avg_lo >= lo_occ) {
         grid.cells[global_offset + i] = 100;
       } else if (avg_lo <= lo_free) {
@@ -1925,7 +1977,10 @@ OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const
     return OccupancyGrid{};
   }
   if (force_reproject) {
-    SubmapGrid global_grid(-1, Pose2{}, cfg_.submap);
+    // 全轨迹终态重投影跨数百至数千关键帧，关闭单子图级动态擦除避免 uint8 穿透计数饱和误删静态墙与泡沫墙
+    SubmapConfig reproj_cfg = cfg_.submap;
+    reproj_cfg.enable_dynamic_filter = false;
+    SubmapGrid global_grid(-1, Pose2{}, reproj_cfg);
     for (const auto & kf : keyframes_) {
       global_grid.insertScan(graph_.nodePose(kf.id), kf.scan);
     }
