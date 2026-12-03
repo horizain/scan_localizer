@@ -716,3 +716,72 @@ TEST(MapperPipelineTest, IntensityDiagnosticsTracksIndependentFrontendAndLoopTim
   EXPECT_GT(diag.intensity_diag.frontend_total_ms, 0.0);
   EXPECT_GE(diag.intensity_diag.loop_retrieval_total_ms, 0.0);
 }
+
+TEST(MapperPipelineTest, AutoRecordDefaultEnabledEnforcesFiveFileCapAndConfigurableOff)
+{
+  namespace fs = std::filesystem;
+  const fs::path rec_dir = fs::temp_directory_path() / "sloc_mapper_auto_rec_cap_test";
+  fs::remove_all(rec_dir);
+
+  // 1. 验证默认开启且默认保留最近 5 个包
+  sloc::MapperPipelineConfig def_cfg;
+  EXPECT_TRUE(def_cfg.auto_record.enabled);
+  EXPECT_EQ(def_cfg.auto_record.max_files, 5u);
+
+  // 2. 连续启动 7 次建图会话，验证自动录出有效 SLOCRAW1 且目录严格保留最近 5 个包
+  std::string last_rec_path;
+  for (int run = 0; run < 7; ++run) {
+    sloc::MapperPipelineConfig cfg;
+    cfg.enable_resource_governor = false;
+    cfg.auto_record.enabled = true;
+    cfg.auto_record.output_dir = rec_dir.string();
+    cfg.auto_record.max_files = 5u;
+    cfg.auto_record.max_file_mb = 64u;
+    cfg.auto_record.max_total_mb = 256u;
+
+    sloc::MapperPipeline pipe(cfg);
+    EXPECT_TRUE(pipe.is_recording());
+    last_rec_path = pipe.recording_path();
+    EXPECT_FALSE(last_rec_path.empty());
+
+    sloc::Scan sc;
+    for (int k = 0; k < 36; ++k) {
+      const double a = k * (2.0 * M_PI / 36.0);
+      sc.points.emplace_back(3.0 * std::cos(a), 3.0 * std::sin(a));
+    }
+    pipe.push_odom(1.0 + run, sloc::Pose2{0.0, 0.0, 0.0});
+    (void)pipe.process_scan(1.0 + run, sc);
+    pipe.stop_recording();
+  }
+
+  std::size_t file_count = 0u;
+  for (const auto & ent : fs::directory_iterator(rec_dir)) {
+    if (ent.is_regular_file() &&
+      ent.path().filename().string().find(".slocraw") != std::string::npos)
+    {
+      ++file_count;
+    }
+  }
+  EXPECT_EQ(file_count, 5u);
+
+  sloc::SlocRawDataset ds;
+  std::string err;
+  ASSERT_TRUE(sloc::read_slocraw_file(last_rec_path, ds, err)) << err;
+  EXPECT_EQ(ds.crc_errors, 0u);
+  EXPECT_GE(ds.scans.size(), 1u);
+
+  // 3. 验证配置关闭后零自动录制、不创建任何文件
+  const fs::path off_dir = fs::temp_directory_path() / "sloc_mapper_auto_rec_off_test";
+  fs::remove_all(off_dir);
+  {
+    sloc::MapperPipelineConfig cfg_off;
+    cfg_off.enable_resource_governor = false;
+    cfg_off.auto_record.enabled = false;
+    cfg_off.auto_record.output_dir = off_dir.string();
+    sloc::MapperPipeline pipe_off(cfg_off);
+    EXPECT_FALSE(pipe_off.is_recording());
+  }
+  EXPECT_FALSE(fs::exists(off_dir));
+
+  fs::remove_all(rec_dir);
+}

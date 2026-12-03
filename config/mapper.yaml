@@ -87,3 +87,11 @@ scan_mapper:
     governor_interval_ms: 1000
     governor_only_current_process: true
     governor_enable_external_monitor: true
+
+    # 建图数据默认自动录制（SLOCRAW1 无损原始+算法流，滚动保留最近 5 个数据包）
+    auto_record_enabled: true
+    auto_record_dir: "/tmp/scan_mapper_recordings"
+    auto_record_max_files: 5
+    auto_record_max_file_mb: 128
+    auto_record_max_total_mb: 512
+    auto_record_compress_rotated: true
