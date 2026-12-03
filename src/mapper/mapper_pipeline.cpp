@@ -183,7 +183,8 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
   const std::vector<double> & rel_times_s)
 {
   if (recorder_.is_recording()) {
-    recorder_.record_scan(stamp_s, have_odom ? odom_at_scan : Pose2{}, scan);
+    recorder_.record_scan(
+      stamp_s, have_odom ? odom_at_scan : Pose2{}, scan, have_odom, rel_times_s);
   }
   const ScopedThreadName scoped_name("smap_match");
   std::lock_guard<std::mutex> state_lk(state_mtx_);
@@ -346,6 +347,29 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
 
   if (has_last_scan_odom_) {
     map_to_odom_ = core_.currentPose() * last_scan_odom_.inverse();
+  }
+  if (recorder_.is_recording()) {
+    RecordedMapperResult mres{};
+    mres.stamp_s = stamp_s;
+    mres.pose = upd.pose;
+    mres.map_to_odom = map_to_odom_;
+    mres.match_score = static_cast<float>(upd.match_score);
+    mres.match_inlier_ratio = static_cast<float>(upd.match_inlier_ratio);
+    mres.known_overlap_ratio = static_cast<float>(upd.known_overlap_ratio);
+    mres.match_cpu_ms = static_cast<float>(last_match_cpu_ms_);
+    mres.gyro_bias = static_cast<float>(upd.gyro_bias);
+    mres.keyframe_id = upd.keyframe_id;
+    mres.num_keyframes = static_cast<std::uint32_t>(core_.numKeyframes());
+    mres.num_finished_submaps = static_cast<std::uint32_t>(upd.num_finished_submaps);
+    mres.num_loop_closures = static_cast<std::uint32_t>(upd.total_loop_closures);
+    mres.new_loop_closures = static_cast<std::uint32_t>(upd.new_loop_closures);
+    mres.consecutive_match_failures =
+      static_cast<std::uint32_t>(std::max(0, upd.consecutive_match_failures));
+    mres.fault_flags = upd.fault_flags;
+    mres.keyframe_inserted = upd.keyframe_inserted;
+    mres.match_accepted = upd.match_accepted;
+    mres.map_write_allowed = upd.map_write_allowed;
+    recorder_.record_mapper_result(mres);
   }
 
   // 4. 派发新冻结子图后台 MapField 构建（FIFO 不丢弃）并按周期提交异步闭环快照
@@ -661,6 +685,12 @@ bool MapperPipeline::start_recording(
     return false;
   }
   recorder_.record_meta("role", "mapper");
+  recorder_.record_meta("format", "SLOCRAW1");
+  recorder_.record_meta("resolution_m", std::to_string(cfg_.core.submap.resolution));
+  recorder_.record_meta("scan_voxel_size_m", std::to_string(cfg_.core.scan_voxel_size_m));
+  recorder_.record_meta("final_map_reproject", cfg_.core.final_map_reproject ? "true" : "false");
+  recorder_.record_meta("enable_loop_closure", cfg_.core.enable_loop_closure ? "true" : "false");
+  recorder_.record_meta("async_loop_closure", cfg_.core.async_loop_closure ? "true" : "false");
   return true;
 }
 
@@ -703,6 +733,7 @@ std::string MapperPipeline::handle_control_json(const std::string & req_json)
         << ",\"total_faults\":" << d.total_faults
         << ",\"recording\":" << (recorder_.is_recording() ? "true" : "false")
         << ",\"recorded_scans\":" << recorder_.recorded_scans()
+        << ",\"recorded_results\":" << recorder_.recorded_results()
         << ",\"recorded_faults\":" << recorder_.recorded_faults()
         << ",\"recorder_dropped\":" << recorder_.dropped_records()
         << "}";

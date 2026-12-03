@@ -827,10 +827,40 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
       scan_stack_buf_.clear();
     }
     if (recorder_.is_recording()) {
-      recorder_.record_scan(stamp_s, have_odom ? odom_at_scan : Pose2{}, scan);
+      recorder_.record_scan(
+        stamp_s, have_odom ? odom_at_scan : Pose2{}, scan, have_odom);
     }
     out = core_->on_scan(active_scan);
     last_match_cpu_ms_ = match_cpu.elapsed_ms();
+    if (recorder_.is_recording()) {
+      RecordedLocalizerResult lres{};
+      lres.stamp_s = stamp_s;
+      lres.pose = out.pose;
+      lres.map_to_odom = core_->map_to_odom();
+      lres.score = static_cast<float>(out.score);
+      lres.inlier_ratio = static_cast<float>(out.inlier_ratio);
+      lres.raw_score = static_cast<float>(out.diag.raw_score);
+      lres.raw_inlier = static_cast<float>(out.diag.raw_inlier);
+      lres.wall_visibility = static_cast<float>(out.diag.wall_visibility);
+      lres.frontier_visibility = static_cast<float>(out.diag.frontier_visibility);
+      lres.short_ratio = static_cast<float>(out.diag.short_ratio);
+      lres.frontier_ratio = static_cast<float>(out.diag.frontier_ratio);
+      lres.mahal_dist = static_cast<float>(out.diag.mahal_dist);
+      lres.match_cpu_ms = static_cast<float>(last_match_cpu_ms_);
+      lres.gyro_bias = static_cast<float>(core_->gyro_bias());
+      lres.reject_streak = out.reject_streak;
+      lres.reject_flags = out.diag.reject_flags;
+      lres.state = static_cast<std::uint8_t>(out.state);
+      lres.accepted = out.accepted;
+      lres.fine_on = fine_on_;
+      lres.odom_jump = out.diag.odom_jump;
+      lres.kidnap_triggered = out.diag.kidnap_triggered;
+      lres.ekf_solve_failed = out.diag.ekf_solve_failed;
+      lres.ekf_update_clamped = out.diag.ekf_update_clamped;
+      lres.gyro_bias_saturated = out.diag.gyro_bias_saturated;
+      lres.global_timeout_lost = out.diag.global_timeout_lost;
+      recorder_.record_localizer_result(lres);
+    }
     const double scan_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t_scan0).count();
     if (scan_ms_out != nullptr) {
@@ -1297,6 +1327,7 @@ bool LocalizerPipeline::start_recording(
     return false;
   }
   recorder_.record_meta("role", "localizer");
+  recorder_.record_meta("format", "SLOCRAW1");
   const std::string mh = map_hash();
   if (!mh.empty()) {
     recorder_.record_meta("map_hash", mh);
@@ -1333,6 +1364,7 @@ std::string LocalizerPipeline::handle_control_json(const std::string & req_json)
         << ",\"total_faults\":" << d.total_faults
         << ",\"recording\":" << (recorder_.is_recording() ? "true" : "false")
         << ",\"recorded_scans\":" << recorder_.recorded_scans()
+        << ",\"recorded_results\":" << recorder_.recorded_results()
         << ",\"recorded_faults\":" << recorder_.recorded_faults()
         << ",\"recorder_dropped\":" << recorder_.dropped_records()
         << "}";

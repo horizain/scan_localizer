@@ -852,13 +852,27 @@ TEST(BlackboxRecorderTest, MapperPipelineRecordsAllIdentifiableFaultsToBlackboxA
   EXPECT_NE(jtxt.find("MAP_ANOMALOUS_ROT_JUMP"), std::string::npos);
   EXPECT_NE(jtxt.find("MAP_LOAD_SESSION_FAILED"), std::string::npos);
 
-  std::ifstream rfs(rec_path);
-  const std::string rtxt(
-    (std::istreambuf_iterator<char>(rfs)), std::istreambuf_iterator<char>());
-  EXPECT_NE(rtxt.find("# META role=mapper"), std::string::npos);
-  EXPECT_NE(rtxt.find("ODOM "), std::string::npos);
-  EXPECT_NE(rtxt.find("FAULT "), std::string::npos);
-  EXPECT_NE(rtxt.find("MAP_LOAD_SESSION_FAILED"), std::string::npos);
+  sloc::SlocRawDataset raw_ds;
+  ASSERT_TRUE(sloc::read_slocraw_file(rec_path.string(), raw_ds, err)) << err;
+  EXPECT_EQ(raw_ds.crc_errors, 0u);
+  EXPECT_FALSE(raw_ds.odoms.empty());
+  EXPECT_FALSE(raw_ds.scans.empty());
+  EXPECT_FALSE(raw_ds.mapper_results.empty());
+  EXPECT_FALSE(raw_ds.faults.empty());
+  bool found_role_meta = false;
+  for (const auto & kv : raw_ds.metas) {
+    if (kv.first == "role" && kv.second == "mapper") {
+      found_role_meta = true;
+    }
+  }
+  EXPECT_TRUE(found_role_meta);
+  bool found_load_fail = false;
+  for (const auto & fev : raw_ds.faults) {
+    if (fev.code == sloc::FaultCode::kMapLoadSessionFailed) {
+      found_load_fail = true;
+    }
+  }
+  EXPECT_TRUE(found_load_fail);
 }
 
 

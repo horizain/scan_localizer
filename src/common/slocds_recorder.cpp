@@ -20,12 +20,12 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
-#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
-#include <sstream>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -36,6 +36,21 @@ namespace sloc
 {
 namespace
 {
+
+constexpr std::size_t kFileHeaderBytes = 16u;
+constexpr std::size_t kRecordHeaderBytes = 8u;
+constexpr std::size_t kRecordCrcBytes = 4u;
+constexpr std::uint32_t kMaxPayloadBytes = 16u * 1024u * 1024u;
+
+double finite_or_zero(double v)
+{
+  return std::isfinite(v) ? v : 0.0;
+}
+
+float finite_or_zero_f(float v)
+{
+  return std::isfinite(v) ? v : 0.0f;
+}
 
 std::string sanitize_single_line(const std::string & in)
 {
@@ -52,11 +67,6 @@ std::string sanitize_single_line(const std::string & in)
   return out;
 }
 
-double finite_or_zero(double v)
-{
-  return std::isfinite(v) ? v : 0.0;
-}
-
 void fsync_path_best_effort(const std::string & path)
 {
 #ifdef __unix__
@@ -70,10 +80,383 @@ void fsync_path_best_effort(const std::string & path)
 #endif
 }
 
+std::uint32_t ieee_crc32(const std::uint8_t * data, std::size_t len)
+{
+  static const std::array<std::uint32_t, 256> kTable = []() {
+      std::array<std::uint32_t, 256> t{};
+      for (std::uint32_t i = 0; i < 256u; ++i) {
+        std::uint32_t c = i;
+        for (int k = 0; k < 8; ++k) {
+          c = (c & 1u) ? (0xEDB88320u ^ (c >> 1u)) : (c >> 1u);
+        }
+        t[i] = c;
+      }
+      return t;
+    }();
+  std::uint32_t crc = 0xFFFFFFFFu;
+  for (std::size_t i = 0; i < len; ++i) {
+    crc = kTable[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8u);
+  }
+  return crc ^ 0xFFFFFFFFu;
+}
+
+template<typename T>
+void append_le(std::vector<std::uint8_t> & buf, T val)
+{
+  static_assert(std::is_trivially_copyable_v<T>);
+  std::uint8_t raw[sizeof(T)];
+  std::memcpy(raw, &val, sizeof(T));
+  buf.insert(buf.end(), raw, raw + sizeof(T));
+}
+
+template<typename T>
+bool read_le(const std::uint8_t * data, std::size_t len, std::size_t & off, T & out)
+{
+  static_assert(std::is_trivially_copyable_v<T>);
+  if (off + sizeof(T) > len) {
+    return false;
+  }
+  std::memcpy(&out, data + off, sizeof(T));
+  off += sizeof(T);
+  return true;
+}
+
+void append_str(std::vector<std::uint8_t> & buf, const std::string & s)
+{
+  const std::uint32_t n = static_cast<std::uint32_t>(
+    std::min<std::size_t>(s.size(), 65535u));
+  append_le<std::uint32_t>(buf, n);
+  buf.insert(buf.end(), s.begin(), s.begin() + static_cast<std::ptrdiff_t>(n));
+}
+
+bool read_str(
+  const std::uint8_t * data, std::size_t len, std::size_t & off, std::string & out)
+{
+  std::uint32_t n = 0u;
+  if (!read_le<std::uint32_t>(data, len, off, n) || off + n > len) {
+    return false;
+  }
+  out.assign(reinterpret_cast<const char *>(data + off), n);
+  off += n;
+  return true;
+}
+
+std::vector<std::uint8_t> build_file_header()
+{
+  std::vector<std::uint8_t> hdr;
+  hdr.reserve(kFileHeaderBytes);
+  hdr.insert(hdr.end(), kSlocRawMagic, kSlocRawMagic + 8);
+  append_le<std::uint16_t>(hdr, kSlocRawFormatVersion);
+  append_le<std::uint16_t>(hdr, 0u);
+  append_le<std::uint32_t>(hdr, 0u);
+  return hdr;
+}
+
+std::vector<std::uint8_t> pack_frame(
+  SlocRawRecordType type,
+  std::uint8_t flags,
+  const std::vector<std::uint8_t> & payload)
+{
+  std::vector<std::uint8_t> frame;
+  frame.reserve(kRecordHeaderBytes + payload.size() + kRecordCrcBytes);
+  frame.push_back(static_cast<std::uint8_t>(type));
+  frame.push_back(flags);
+  append_le<std::uint16_t>(frame, 0u);
+  append_le<std::uint32_t>(frame, static_cast<std::uint32_t>(payload.size()));
+  frame.insert(frame.end(), payload.begin(), payload.end());
+  const std::uint32_t crc = ieee_crc32(frame.data(), frame.size());
+  append_le<std::uint32_t>(frame, crc);
+  return frame;
+}
+
+std::vector<std::uint8_t> encode_meta_frame(const std::string & k, const std::string & v)
+{
+  std::vector<std::uint8_t> payload;
+  payload.reserve(8u + k.size() + v.size());
+  append_str(payload, k);
+  append_str(payload, v);
+  return pack_frame(SlocRawRecordType::kMeta, 0u, payload);
+}
+
 }  // namespace
 
-SlocdsRecorder::SlocdsRecorder(std::size_t max_queued_lines)
-: max_queued_lines_(std::max<std::size_t>(64u, max_queued_lines))
+bool is_slocraw_file(const std::string & path)
+{
+  std::ifstream ifs(path, std::ios::in | std::ios::binary);
+  if (!ifs.is_open()) {
+    return false;
+  }
+  char magic[8] = {};
+  ifs.read(magic, 8);
+  return ifs.gcount() == 8 && std::memcmp(magic, kSlocRawMagic, 8) == 0;
+}
+
+bool read_slocraw_file(
+  const std::string & path,
+  SlocRawDataset & out,
+  std::string & err)
+{
+  out = SlocRawDataset{};
+  std::ifstream ifs(path, std::ios::in | std::ios::binary);
+  if (!ifs.is_open()) {
+    err = "read_slocraw_file: cannot open " + path;
+    return false;
+  }
+  std::uint8_t hdr[kFileHeaderBytes] = {};
+  ifs.read(reinterpret_cast<char *>(hdr), kFileHeaderBytes);
+  if (ifs.gcount() != static_cast<std::streamsize>(kFileHeaderBytes) ||
+    std::memcmp(hdr, kSlocRawMagic, 8) != 0)
+  {
+    err = "read_slocraw_file: invalid SLOCRAW1 magic header";
+    return false;
+  }
+  std::size_t hoff = 8u;
+  std::uint16_t ver = 0u;
+  if (!read_le<std::uint16_t>(hdr, kFileHeaderBytes, hoff, ver) || ver != kSlocRawFormatVersion) {
+    err = "read_slocraw_file: unsupported format version";
+    return false;
+  }
+  out.format_version = ver;
+
+  std::vector<std::uint8_t> frame_buf;
+  while (true) {
+    std::uint8_t rhdr[kRecordHeaderBytes] = {};
+    ifs.read(reinterpret_cast<char *>(rhdr), kRecordHeaderBytes);
+    const std::streamsize got_h = ifs.gcount();
+    if (got_h == 0) {
+      break;
+    }
+    if (got_h < static_cast<std::streamsize>(kRecordHeaderBytes)) {
+      out.truncated_tail = true;
+      break;
+    }
+    const auto rtype = static_cast<SlocRawRecordType>(rhdr[0]);
+    const std::uint8_t rflags = rhdr[1];
+    std::size_t roff = 4u;
+    std::uint32_t plen = 0u;
+    read_le<std::uint32_t>(rhdr, kRecordHeaderBytes, roff, plen);
+    if (plen > kMaxPayloadBytes) {
+      out.crc_errors += 1u;
+      err = "read_slocraw_file: absurd record payload length";
+      return false;
+    }
+
+    frame_buf.resize(kRecordHeaderBytes + plen);
+    std::memcpy(frame_buf.data(), rhdr, kRecordHeaderBytes);
+    if (plen > 0u) {
+      ifs.read(reinterpret_cast<char *>(frame_buf.data() + kRecordHeaderBytes), plen);
+      if (ifs.gcount() != static_cast<std::streamsize>(plen)) {
+        out.truncated_tail = true;
+        break;
+      }
+    }
+    std::uint8_t crc_raw[kRecordCrcBytes] = {};
+    ifs.read(reinterpret_cast<char *>(crc_raw), kRecordCrcBytes);
+    if (ifs.gcount() != static_cast<std::streamsize>(kRecordCrcBytes)) {
+      out.truncated_tail = true;
+      break;
+    }
+    std::uint32_t stored_crc = 0u;
+    std::size_t coff = 0u;
+    read_le<std::uint32_t>(crc_raw, kRecordCrcBytes, coff, stored_crc);
+    const std::uint32_t calc_crc = ieee_crc32(frame_buf.data(), frame_buf.size());
+    if (calc_crc != stored_crc) {
+      out.crc_errors += 1u;
+      continue;
+    }
+
+    const std::uint8_t * p = frame_buf.data() + kRecordHeaderBytes;
+    std::size_t off = 0u;
+    bool ok = true;
+    switch (rtype) {
+      case SlocRawRecordType::kMeta: {
+          std::string k, v;
+          ok = read_str(p, plen, off, k) && read_str(p, plen, off, v);
+          if (ok) {
+            out.metas.emplace_back(std::move(k), std::move(v));
+          }
+          break;
+        }
+      case SlocRawRecordType::kOdom: {
+          SlocRawOdomRecord r{};
+          ok = read_le(p, plen, off, r.stamp_s) &&
+            read_le(p, plen, off, r.pose.x) &&
+            read_le(p, plen, off, r.pose.y) &&
+            read_le(p, plen, off, r.pose.theta) &&
+            read_le(p, plen, off, r.vx) &&
+            read_le(p, plen, off, r.vy) &&
+            read_le(p, plen, off, r.wz);
+          if (ok) {
+            out.odoms.push_back(r);
+          }
+          break;
+        }
+      case SlocRawRecordType::kImu: {
+          SlocRawImuRecord r{};
+          ok = read_le(p, plen, off, r.stamp_s) && read_le(p, plen, off, r.wz);
+          if (ok) {
+            out.imus.push_back(r);
+          }
+          break;
+        }
+      case SlocRawRecordType::kRawScan: {
+          SlocRawScanRecord r{};
+          r.have_odom = (rflags & RawScanFlag::kHaveOdom) != 0u;
+          std::uint32_t npts = 0u;
+          ok = read_le(p, plen, off, r.stamp_s) &&
+            read_le(p, plen, off, r.odom_pose.x) &&
+            read_le(p, plen, off, r.odom_pose.y) &&
+            read_le(p, plen, off, r.odom_pose.theta) &&
+            read_le(p, plen, off, npts);
+          if (ok && npts > 200000u) {
+            ok = false;
+          }
+          if (ok) {
+            r.scan.points.resize(npts);
+            for (std::uint32_t i = 0; i < npts && ok; ++i) {
+              float x = 0.0f, y = 0.0f;
+              ok = read_le(p, plen, off, x) && read_le(p, plen, off, y);
+              r.scan.points[i] = Vec2(static_cast<double>(x), static_cast<double>(y));
+            }
+          }
+          if (ok && (rflags & RawScanFlag::kHasIntensities) != 0u) {
+            r.scan.intensities.resize(npts);
+            for (std::uint32_t i = 0; i < npts && ok; ++i) {
+              ok = read_le(p, plen, off, r.scan.intensities[i]);
+            }
+          }
+          if (ok && (rflags & RawScanFlag::kHasRelTimes) != 0u) {
+            r.rel_times_s.resize(npts);
+            for (std::uint32_t i = 0; i < npts && ok; ++i) {
+              float dt = 0.0f;
+              ok = read_le(p, plen, off, dt);
+              r.rel_times_s[i] = static_cast<double>(dt);
+            }
+          }
+          if (ok && (rflags & RawScanFlag::kHasOrigins) != 0u) {
+            r.scan.origins.resize(npts);
+            for (std::uint32_t i = 0; i < npts && ok; ++i) {
+              float ox = 0.0f, oy = 0.0f;
+              ok = read_le(p, plen, off, ox) && read_le(p, plen, off, oy);
+              r.scan.origins[i] = Vec2(static_cast<double>(ox), static_cast<double>(oy));
+            }
+          }
+          if (ok && (rflags & RawScanFlag::kHasSensorIds) != 0u) {
+            r.scan.sensor_ids.resize(npts);
+            for (std::uint32_t i = 0; i < npts && ok; ++i) {
+              ok = read_le(p, plen, off, r.scan.sensor_ids[i]);
+            }
+          }
+          if (ok) {
+            out.scans.push_back(std::move(r));
+          }
+          break;
+        }
+      case SlocRawRecordType::kMapperResult: {
+          RecordedMapperResult r{};
+          std::uint8_t bflags = 0u;
+          ok = read_le(p, plen, off, r.stamp_s) &&
+            read_le(p, plen, off, r.pose.x) &&
+            read_le(p, plen, off, r.pose.y) &&
+            read_le(p, plen, off, r.pose.theta) &&
+            read_le(p, plen, off, r.map_to_odom.x) &&
+            read_le(p, plen, off, r.map_to_odom.y) &&
+            read_le(p, plen, off, r.map_to_odom.theta) &&
+            read_le(p, plen, off, r.match_score) &&
+            read_le(p, plen, off, r.match_inlier_ratio) &&
+            read_le(p, plen, off, r.known_overlap_ratio) &&
+            read_le(p, plen, off, r.match_cpu_ms) &&
+            read_le(p, plen, off, r.gyro_bias) &&
+            read_le(p, plen, off, r.keyframe_id) &&
+            read_le(p, plen, off, r.num_keyframes) &&
+            read_le(p, plen, off, r.num_finished_submaps) &&
+            read_le(p, plen, off, r.num_loop_closures) &&
+            read_le(p, plen, off, r.new_loop_closures) &&
+            read_le(p, plen, off, r.consecutive_match_failures) &&
+            read_le(p, plen, off, r.fault_flags) &&
+            read_le(p, plen, off, bflags);
+          if (ok) {
+            r.keyframe_inserted = (bflags & (1u << 0)) != 0u;
+            r.match_accepted = (bflags & (1u << 1)) != 0u;
+            r.map_write_allowed = (bflags & (1u << 2)) != 0u;
+            out.mapper_results.push_back(r);
+          }
+          break;
+        }
+      case SlocRawRecordType::kLocalizerResult: {
+          RecordedLocalizerResult r{};
+          std::uint16_t bflags = 0u;
+          ok = read_le(p, plen, off, r.stamp_s) &&
+            read_le(p, plen, off, r.pose.x) &&
+            read_le(p, plen, off, r.pose.y) &&
+            read_le(p, plen, off, r.pose.theta) &&
+            read_le(p, plen, off, r.map_to_odom.x) &&
+            read_le(p, plen, off, r.map_to_odom.y) &&
+            read_le(p, plen, off, r.map_to_odom.theta) &&
+            read_le(p, plen, off, r.score) &&
+            read_le(p, plen, off, r.inlier_ratio) &&
+            read_le(p, plen, off, r.raw_score) &&
+            read_le(p, plen, off, r.raw_inlier) &&
+            read_le(p, plen, off, r.wall_visibility) &&
+            read_le(p, plen, off, r.frontier_visibility) &&
+            read_le(p, plen, off, r.short_ratio) &&
+            read_le(p, plen, off, r.frontier_ratio) &&
+            read_le(p, plen, off, r.mahal_dist) &&
+            read_le(p, plen, off, r.match_cpu_ms) &&
+            read_le(p, plen, off, r.gyro_bias) &&
+            read_le(p, plen, off, r.reject_streak) &&
+            read_le(p, plen, off, r.reject_flags) &&
+            read_le(p, plen, off, r.state) &&
+            read_le(p, plen, off, bflags);
+          if (ok) {
+            r.accepted = (bflags & (1u << 0)) != 0u;
+            r.fine_on = (bflags & (1u << 1)) != 0u;
+            r.odom_jump = (bflags & (1u << 2)) != 0u;
+            r.kidnap_triggered = (bflags & (1u << 3)) != 0u;
+            r.ekf_solve_failed = (bflags & (1u << 4)) != 0u;
+            r.ekf_update_clamped = (bflags & (1u << 5)) != 0u;
+            r.gyro_bias_saturated = (bflags & (1u << 6)) != 0u;
+            r.global_timeout_lost = (bflags & (1u << 7)) != 0u;
+            out.localizer_results.push_back(r);
+          }
+          break;
+        }
+      case SlocRawRecordType::kFault: {
+          FaultEvent ev{};
+          std::uint8_t src_u = 0u, sev_u = 0u;
+          std::uint16_t code_u = 0u;
+          std::string msg;
+          ok = read_le(p, plen, off, ev.stamp_s) &&
+            read_le(p, plen, off, src_u) &&
+            read_le(p, plen, off, sev_u) &&
+            read_le(p, plen, off, code_u) &&
+            read_le(p, plen, off, ev.value1) &&
+            read_le(p, plen, off, ev.value2) &&
+            read_str(p, plen, off, msg);
+          if (ok) {
+            ev.source = static_cast<FaultSource>(src_u);
+            ev.severity = static_cast<FaultSeverity>(sev_u);
+            ev.code = static_cast<FaultCode>(code_u);
+            ev.set_detail(msg.c_str());
+            out.faults.push_back(ev);
+          }
+          break;
+        }
+      default:
+        // 未知记录类型向前兼容忽略
+        break;
+    }
+    if (ok) {
+      out.total_records += 1u;
+    } else {
+      out.crc_errors += 1u;
+    }
+  }
+  return true;
+}
+
+SlocdsRecorder::SlocdsRecorder(std::size_t max_queued_records)
+: max_queued_records_(std::max<std::size_t>(64u, max_queued_records))
 {
 }
 
@@ -99,14 +482,21 @@ bool SlocdsRecorder::start(
   if (p.has_parent_path()) {
     std::filesystem::create_directories(p.parent_path(), ec);
   }
-  const std::string header = std::string("# SLOCDS_V2 version=") + version_string() + "\n";
+  const std::vector<std::uint8_t> header = build_file_header();
+  const std::vector<std::uint8_t> ver_meta =
+    encode_meta_frame("software_version", version_string());
   {
-    std::ofstream probe(path, std::ios::out | std::ios::trunc);
+    std::ofstream probe(path, std::ios::out | std::ios::binary | std::ios::trunc);
     if (!probe.is_open()) {
       err = "SlocdsRecorder::start: cannot open output file: " + path;
       return false;
     }
-    probe.write(header.data(), static_cast<std::streamsize>(header.size()));
+    probe.write(
+      reinterpret_cast<const char *>(header.data()),
+      static_cast<std::streamsize>(header.size()));
+    probe.write(
+      reinterpret_cast<const char *>(ver_meta.data()),
+      static_cast<std::streamsize>(ver_meta.size()));
     probe.flush();
     if (!probe.good()) {
       err = "SlocdsRecorder::start: failed writing header to: " + path;
@@ -118,15 +508,17 @@ bool SlocdsRecorder::start(
     std::lock_guard<std::mutex> lk(mtx_);
     queue_.clear();
     cached_metas_.clear();
+    cached_metas_.emplace_back("software_version", version_string());
     output_path_ = path;
   }
   recorded_scans_.store(0u, std::memory_order_relaxed);
   recorded_imus_.store(0u, std::memory_order_relaxed);
   recorded_odoms_.store(0u, std::memory_order_relaxed);
+  recorded_results_.store(0u, std::memory_order_relaxed);
   recorded_faults_.store(0u, std::memory_order_relaxed);
   dropped_records_.store(0u, std::memory_order_relaxed);
   write_errors_.store(0u, std::memory_order_relaxed);
-  bytes_written_.store(header.size(), std::memory_order_relaxed);
+  bytes_written_.store(header.size() + ver_meta.size(), std::memory_order_relaxed);
   rotations_.store(0u, std::memory_order_relaxed);
   stop_requested_.store(false, std::memory_order_release);
   recording_.store(true, std::memory_order_release);
@@ -154,14 +546,14 @@ std::string SlocdsRecorder::output_path() const
   return output_path_;
 }
 
-void SlocdsRecorder::enqueue_line(std::string line)
+void SlocdsRecorder::enqueue_frame(std::vector<std::uint8_t> frame)
 {
   std::lock_guard<std::mutex> lk(mtx_);
-  if (queue_.size() >= max_queued_lines_) {
+  if (queue_.size() >= max_queued_records_) {
     dropped_records_.fetch_add(1u, std::memory_order_relaxed);
     return;
   }
-  queue_.push_back(std::move(line));
+  queue_.push_back(std::move(frame));
   cv_.notify_one();
 }
 
@@ -172,14 +564,15 @@ void SlocdsRecorder::record_meta(const std::string & key, const std::string & va
   }
   const std::string sk = sanitize_single_line(key);
   const std::string sv = sanitize_single_line(value);
+  std::vector<std::uint8_t> frame = encode_meta_frame(sk, sv);
   {
     std::lock_guard<std::mutex> lk(mtx_);
     cached_metas_.emplace_back(sk, sv);
-    if (queue_.size() >= max_queued_lines_) {
+    if (queue_.size() >= max_queued_records_) {
       dropped_records_.fetch_add(1u, std::memory_order_relaxed);
       return;
     }
-    queue_.push_back("# META " + sk + "=" + sv + "\n");
+    queue_.push_back(std::move(frame));
   }
   cv_.notify_one();
 }
@@ -190,120 +583,76 @@ void SlocdsRecorder::record_odom(
   if (!recording_.load(std::memory_order_acquire)) {
     return;
   }
-  char buf[192];
-  std::snprintf(
-    buf, sizeof(buf), "ODOM %.6f %.6f %.6f %.6f %.4f %.4f %.4f\n",
-    finite_or_zero(stamp_s), finite_or_zero(odom_pose.x),
-    finite_or_zero(odom_pose.y), finite_or_zero(odom_pose.theta),
-    finite_or_zero(vx), finite_or_zero(vy), finite_or_zero(wz));
+  std::vector<std::uint8_t> payload;
+  payload.reserve(44u);
+  append_le<double>(payload, finite_or_zero(stamp_s));
+  append_le<double>(payload, finite_or_zero(odom_pose.x));
+  append_le<double>(payload, finite_or_zero(odom_pose.y));
+  append_le<double>(payload, finite_or_zero(odom_pose.theta));
+  append_le<float>(payload, static_cast<float>(finite_or_zero(vx)));
+  append_le<float>(payload, static_cast<float>(finite_or_zero(vy)));
+  append_le<float>(payload, static_cast<float>(finite_or_zero(wz)));
   recorded_odoms_.fetch_add(1u, std::memory_order_relaxed);
-  enqueue_line(std::string(buf));
+  enqueue_frame(pack_frame(SlocRawRecordType::kOdom, 0u, payload));
 }
 
-void SlocdsRecorder::record_scan(double stamp_s, const Pose2 & odom_pose, const Scan & scan)
+void SlocdsRecorder::record_scan(
+  double stamp_s, const Pose2 & odom_pose, const Scan & scan,
+  bool have_odom, const std::vector<double> & rel_times_s)
 {
   if (!recording_.load(std::memory_order_acquire) || scan.points.empty()) {
     return;
   }
-  // 将笛卡尔点云按极角重排为标准 SCAN + 可选 INTENSITY 流，100% 兼容 dataset_eval 与盲测脚本
-  struct Beam
-  {
-    double ang;
-    double r;
-    float inten;
-  };
+  const std::size_t n = scan.points.size();
   const bool has_int = scan.hasIntensities();
-  std::vector<Beam> beams;
-  beams.reserve(scan.points.size());
-  double rmax = 1.0;
-  for (std::size_t i = 0; i < scan.points.size(); ++i) {
-    const Vec2 & pt = scan.points[i];
-    if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) {
-      continue;
-    }
-    const double r = pt.norm();
-    if (r < 0.02) {
-      continue;
-    }
-    rmax = std::max(rmax, r + 0.5);
-    const float iv = has_int ? scan.intensities[i] : 0.0f;
-    beams.push_back({std::atan2(pt.y(), pt.x()), r, std::isfinite(iv) ? iv : 0.0f});
-  }
-  if (beams.size() < 2u) {
-    return;
-  }
-  std::sort(
-    beams.begin(), beams.end(),
-    [](const Beam & a, const Beam & b) {return a.ang < b.ang;});
-  const double amin = beams.front().ang;
-  const double amax = beams.back().ang;
-  const double span = amax - amin;
-  if (span < 1e-4) {
-    return;
-  }
+  const bool has_rt = !rel_times_s.empty() && rel_times_s.size() == n;
+  const bool has_ori = !scan.origins.empty() && scan.origins.size() == n;
+  const bool has_sid = !scan.sensor_ids.empty() && scan.sensor_ids.size() == n;
 
-  // 从相邻有效光束角间距的下四分位数恢复原始等角分辨率，空缺扇区填 0.0，避免门洞/盲区导致整帧角度非线性拉伸
-  std::vector<double> d_angs;
-  d_angs.reserve(beams.size());
-  for (std::size_t i = 1; i < beams.size(); ++i) {
-    const double da = beams[i].ang - beams[i - 1].ang;
-    if (da > 1e-4) {
-      d_angs.push_back(da);
-    }
-  }
-  double ainc = 0.0043633;  // 默认 ~0.25 deg
-  if (!d_angs.empty()) {
-    const std::size_t q_idx = d_angs.size() / 4u;
-    std::nth_element(
-      d_angs.begin(), d_angs.begin() + static_cast<std::ptrdiff_t>(q_idx),
-      d_angs.end());
-    ainc = std::clamp(d_angs[q_idx], 0.001, 0.25);
-  }
-  constexpr std::size_t kMaxGridBins = 4096u;
-  std::size_t num_bins = static_cast<std::size_t>(std::llround(span / ainc)) + 1u;
-  if (num_bins < 2u) {
-    num_bins = 2u;
-  } else if (num_bins > kMaxGridBins) {
-    num_bins = kMaxGridBins;
-  }
-  ainc = span / static_cast<double>(num_bins - 1u);
+  std::uint8_t flags = RawScanFlag::kNone;
+  if (have_odom) {flags |= RawScanFlag::kHaveOdom;}
+  if (has_int) {flags |= RawScanFlag::kHasIntensities;}
+  if (has_rt) {flags |= RawScanFlag::kHasRelTimes;}
+  if (has_ori) {flags |= RawScanFlag::kHasOrigins;}
+  if (has_sid) {flags |= RawScanFlag::kHasSensorIds;}
 
-  std::vector<double> grid_r(num_bins, 0.0);
-  std::vector<float> grid_i(has_int ? num_bins : 0u, 0.0f);
-  for (const auto & b : beams) {
-    const std::int64_t idx_ll = static_cast<std::int64_t>(std::llround((b.ang - amin) / ainc));
-    const std::size_t idx = static_cast<std::size_t>(
-      std::clamp<std::int64_t>(idx_ll, 0, static_cast<std::int64_t>(num_bins - 1u)));
-    if (grid_r[idx] <= 0.0 || b.r < grid_r[idx]) {
-      grid_r[idx] = b.r;
-      if (has_int) {
-        grid_i[idx] = b.inten;
-      }
-    }
-  }
+  const std::size_t bytes_per_pt =
+    8u + (has_int ? 4u : 0u) + (has_rt ? 4u : 0u) + (has_ori ? 8u : 0u) + (has_sid ? 1u : 0u);
+  std::vector<std::uint8_t> payload;
+  payload.reserve(36u + n * bytes_per_pt);
+  append_le<double>(payload, finite_or_zero(stamp_s));
+  append_le<double>(payload, finite_or_zero(odom_pose.x));
+  append_le<double>(payload, finite_or_zero(odom_pose.y));
+  append_le<double>(payload, finite_or_zero(odom_pose.theta));
+  append_le<std::uint32_t>(payload, static_cast<std::uint32_t>(n));
 
-  std::ostringstream oss;
-  oss << std::fixed << std::setprecision(6)
-      << "SCAN " << finite_or_zero(stamp_s) << " "
-      << finite_or_zero(odom_pose.x) << " " << finite_or_zero(odom_pose.y) << " "
-      << finite_or_zero(odom_pose.theta) << " "
-      << std::setprecision(7) << amin << " " << ainc << " "
-      << std::setprecision(3) << rmax << " " << num_bins;
-  oss << std::setprecision(4);
-  for (const double rv : grid_r) {
-    oss << " " << rv;
+  for (std::size_t i = 0; i < n; ++i) {
+    append_le<float>(payload, static_cast<float>(finite_or_zero(scan.points[i].x())));
+    append_le<float>(payload, static_cast<float>(finite_or_zero(scan.points[i].y())));
   }
-  oss << "\n";
   if (has_int) {
-    oss << std::setprecision(6) << "INTENSITY " << finite_or_zero(stamp_s) << " " << num_bins
-        << std::setprecision(3);
-    for (const float iv : grid_i) {
-      oss << " " << iv;
+    for (std::size_t i = 0; i < n; ++i) {
+      append_le<float>(payload, finite_or_zero_f(scan.intensities[i]));
     }
-    oss << "\n";
+  }
+  if (has_rt) {
+    for (std::size_t i = 0; i < n; ++i) {
+      append_le<float>(payload, static_cast<float>(finite_or_zero(rel_times_s[i])));
+    }
+  }
+  if (has_ori) {
+    for (std::size_t i = 0; i < n; ++i) {
+      append_le<float>(payload, static_cast<float>(finite_or_zero(scan.origins[i].x())));
+      append_le<float>(payload, static_cast<float>(finite_or_zero(scan.origins[i].y())));
+    }
+  }
+  if (has_sid) {
+    for (std::size_t i = 0; i < n; ++i) {
+      append_le<std::uint8_t>(payload, scan.sensor_ids[i]);
+    }
   }
   recorded_scans_.fetch_add(1u, std::memory_order_relaxed);
-  enqueue_line(oss.str());
+  enqueue_frame(pack_frame(SlocRawRecordType::kRawScan, flags, payload));
 }
 
 void SlocdsRecorder::record_imu(double stamp_s, double wz)
@@ -311,10 +660,89 @@ void SlocdsRecorder::record_imu(double stamp_s, double wz)
   if (!recording_.load(std::memory_order_acquire) || !std::isfinite(wz)) {
     return;
   }
-  char buf[96];
-  std::snprintf(buf, sizeof(buf), "IMU %.6f %.6f\n", finite_or_zero(stamp_s), wz);
+  std::vector<std::uint8_t> payload;
+  payload.reserve(16u);
+  append_le<double>(payload, finite_or_zero(stamp_s));
+  append_le<double>(payload, wz);
   recorded_imus_.fetch_add(1u, std::memory_order_relaxed);
-  enqueue_line(std::string(buf));
+  enqueue_frame(pack_frame(SlocRawRecordType::kImu, 0u, payload));
+}
+
+void SlocdsRecorder::record_mapper_result(const RecordedMapperResult & res)
+{
+  if (!recording_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::vector<std::uint8_t> payload;
+  payload.reserve(105u);
+  append_le<double>(payload, finite_or_zero(res.stamp_s));
+  append_le<double>(payload, finite_or_zero(res.pose.x));
+  append_le<double>(payload, finite_or_zero(res.pose.y));
+  append_le<double>(payload, finite_or_zero(res.pose.theta));
+  append_le<double>(payload, finite_or_zero(res.map_to_odom.x));
+  append_le<double>(payload, finite_or_zero(res.map_to_odom.y));
+  append_le<double>(payload, finite_or_zero(res.map_to_odom.theta));
+  append_le<float>(payload, finite_or_zero_f(res.match_score));
+  append_le<float>(payload, finite_or_zero_f(res.match_inlier_ratio));
+  append_le<float>(payload, finite_or_zero_f(res.known_overlap_ratio));
+  append_le<float>(payload, finite_or_zero_f(res.match_cpu_ms));
+  append_le<float>(payload, finite_or_zero_f(res.gyro_bias));
+  append_le<std::int32_t>(payload, res.keyframe_id);
+  append_le<std::uint32_t>(payload, res.num_keyframes);
+  append_le<std::uint32_t>(payload, res.num_finished_submaps);
+  append_le<std::uint32_t>(payload, res.num_loop_closures);
+  append_le<std::uint32_t>(payload, res.new_loop_closures);
+  append_le<std::uint32_t>(payload, res.consecutive_match_failures);
+  append_le<std::uint32_t>(payload, res.fault_flags);
+  std::uint8_t bflags = 0u;
+  if (res.keyframe_inserted) {bflags |= (1u << 0);}
+  if (res.match_accepted) {bflags |= (1u << 1);}
+  if (res.map_write_allowed) {bflags |= (1u << 2);}
+  append_le<std::uint8_t>(payload, bflags);
+  recorded_results_.fetch_add(1u, std::memory_order_relaxed);
+  enqueue_frame(pack_frame(SlocRawRecordType::kMapperResult, 0u, payload));
+}
+
+void SlocdsRecorder::record_localizer_result(const RecordedLocalizerResult & res)
+{
+  if (!recording_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::vector<std::uint8_t> payload;
+  payload.reserve(111u);
+  append_le<double>(payload, finite_or_zero(res.stamp_s));
+  append_le<double>(payload, finite_or_zero(res.pose.x));
+  append_le<double>(payload, finite_or_zero(res.pose.y));
+  append_le<double>(payload, finite_or_zero(res.pose.theta));
+  append_le<double>(payload, finite_or_zero(res.map_to_odom.x));
+  append_le<double>(payload, finite_or_zero(res.map_to_odom.y));
+  append_le<double>(payload, finite_or_zero(res.map_to_odom.theta));
+  append_le<float>(payload, finite_or_zero_f(res.score));
+  append_le<float>(payload, finite_or_zero_f(res.inlier_ratio));
+  append_le<float>(payload, finite_or_zero_f(res.raw_score));
+  append_le<float>(payload, finite_or_zero_f(res.raw_inlier));
+  append_le<float>(payload, finite_or_zero_f(res.wall_visibility));
+  append_le<float>(payload, finite_or_zero_f(res.frontier_visibility));
+  append_le<float>(payload, finite_or_zero_f(res.short_ratio));
+  append_le<float>(payload, finite_or_zero_f(res.frontier_ratio));
+  append_le<float>(payload, finite_or_zero_f(res.mahal_dist));
+  append_le<float>(payload, finite_or_zero_f(res.match_cpu_ms));
+  append_le<float>(payload, finite_or_zero_f(res.gyro_bias));
+  append_le<std::int32_t>(payload, res.reject_streak);
+  append_le<std::uint32_t>(payload, res.reject_flags);
+  append_le<std::uint8_t>(payload, res.state);
+  std::uint16_t bflags = 0u;
+  if (res.accepted) {bflags |= (1u << 0);}
+  if (res.fine_on) {bflags |= (1u << 1);}
+  if (res.odom_jump) {bflags |= (1u << 2);}
+  if (res.kidnap_triggered) {bflags |= (1u << 3);}
+  if (res.ekf_solve_failed) {bflags |= (1u << 4);}
+  if (res.ekf_update_clamped) {bflags |= (1u << 5);}
+  if (res.gyro_bias_saturated) {bflags |= (1u << 6);}
+  if (res.global_timeout_lost) {bflags |= (1u << 7);}
+  append_le<std::uint16_t>(payload, bflags);
+  recorded_results_.fetch_add(1u, std::memory_order_relaxed);
+  enqueue_frame(pack_frame(SlocRawRecordType::kLocalizerResult, 0u, payload));
 }
 
 void SlocdsRecorder::record_fault(const FaultEvent & ev)
@@ -322,22 +750,18 @@ void SlocdsRecorder::record_fault(const FaultEvent & ev)
   if (!recording_.load(std::memory_order_acquire) || ev.code == FaultCode::kNone) {
     return;
   }
-  std::ostringstream oss;
-  oss << std::fixed << std::setprecision(6)
-      << "FAULT " << finite_or_zero(ev.stamp_s) << " "
-      << fault_source_name(ev.source) << " "
-      << fault_severity_name(ev.severity) << " "
-      << static_cast<std::uint16_t>(ev.code) << " "
-      << fault_code_name(ev.code) << " "
-      << std::setprecision(4) << finite_or_zero(ev.value1) << " "
-      << finite_or_zero(ev.value2);
-  const std::string det = sanitize_single_line(ev.detail_str());
-  if (!det.empty()) {
-    oss << " " << det;
-  }
-  oss << "\n";
+  const std::string msg = sanitize_single_line(ev.detail.data());
+  std::vector<std::uint8_t> payload;
+  payload.reserve(32u + msg.size());
+  append_le<double>(payload, finite_or_zero(ev.stamp_s));
+  append_le<std::uint8_t>(payload, static_cast<std::uint8_t>(ev.source));
+  append_le<std::uint8_t>(payload, static_cast<std::uint8_t>(ev.severity));
+  append_le<std::uint16_t>(payload, static_cast<std::uint16_t>(ev.code));
+  append_le<double>(payload, finite_or_zero(ev.value1));
+  append_le<double>(payload, finite_or_zero(ev.value2));
+  append_str(payload, msg);
   recorded_faults_.fetch_add(1u, std::memory_order_relaxed);
-  enqueue_line(oss.str());
+  enqueue_frame(pack_frame(SlocRawRecordType::kFault, 0u, payload));
 }
 
 bool SlocdsRecorder::rotate_files(
@@ -345,88 +769,105 @@ bool SlocdsRecorder::rotate_files(
   std::size_t max_rotated_files,
   std::vector<std::pair<std::string, std::string>> & metas)
 {
-  namespace fs = std::filesystem;
   std::error_code ec;
-  fsync_path_best_effort(path);
-  for (std::size_t k = max_rotated_files; k >= 1u; --k) {
-    const fs::path dst(path + "." + std::to_string(k));
-    if (k == max_rotated_files) {
-      fs::remove(dst, ec);
-    }
-    if (k > 1u) {
-      const fs::path src(path + "." + std::to_string(k - 1u));
-      if (fs::exists(src, ec) && !ec) {
-        fs::rename(src, dst, ec);
+  if (max_rotated_files <= 1u) {
+    std::filesystem::remove(path, ec);
+  } else {
+    const std::string oldest = path + "." + std::to_string(max_rotated_files - 1u);
+    std::filesystem::remove(oldest, ec);
+    for (std::size_t idx = max_rotated_files - 1u; idx >= 2u; --idx) {
+      const std::string src = path + "." + std::to_string(idx - 1u);
+      const std::string dst = path + "." + std::to_string(idx);
+      if (std::filesystem::exists(src, ec)) {
+        std::filesystem::rename(src, dst, ec);
       }
-    } else {
-      fs::rename(fs::path(path), dst, ec);
+    }
+    if (std::filesystem::exists(path, ec)) {
+      std::filesystem::rename(path, path + ".1", ec);
     }
   }
-  {
-    std::lock_guard<std::mutex> lk(mtx_);
-    metas = cached_metas_;
+  std::ofstream fresh(path, std::ios::out | std::ios::binary | std::ios::trunc);
+  if (!fresh.is_open()) {
+    write_errors_.fetch_add(1u, std::memory_order_relaxed);
+    return false;
+  }
+  const std::vector<std::uint8_t> header = build_file_header();
+  fresh.write(
+    reinterpret_cast<const char *>(header.data()),
+    static_cast<std::streamsize>(header.size()));
+  for (const auto & kv : metas) {
+    const std::vector<std::uint8_t> mf = encode_meta_frame(kv.first, kv.second);
+    fresh.write(
+      reinterpret_cast<const char *>(mf.data()),
+      static_cast<std::streamsize>(mf.size()));
+  }
+  fresh.flush();
+  if (!fresh.good()) {
+    write_errors_.fetch_add(1u, std::memory_order_relaxed);
+    return false;
   }
   rotations_.fetch_add(1u, std::memory_order_relaxed);
   return true;
 }
 
 void SlocdsRecorder::writer_loop(
-  std::string path, std::size_t max_file_bytes, std::size_t max_rotated_files)
+  std::string path,
+  std::size_t max_file_bytes,
+  std::size_t max_rotated_files)
 {
-  const ScopedThreadName scoped_name("sloc_rec");
-  std::ofstream ofs(path, std::ios::out | std::ios::app);
+  set_current_thread_name("sloc_rec");
+  std::ofstream ofs(path, std::ios::out | std::ios::binary | std::ios::app);
   if (!ofs.is_open()) {
     write_errors_.fetch_add(1u, std::memory_order_relaxed);
-    recording_.store(false, std::memory_order_release);
     return;
   }
-  std::size_t cur_file_bytes = static_cast<std::size_t>(
-    bytes_written_.load(std::memory_order_relaxed));
-
+  std::size_t current_file_bytes = static_cast<std::size_t>(ofs.tellp());
+  std::size_t since_flush = 0u;
   while (true) {
-    std::deque<std::string> batch;
+    std::deque<std::vector<std::uint8_t>> batch;
     {
       std::unique_lock<std::mutex> lk(mtx_);
-      cv_.wait(lk, [&]() {
-          return !queue_.empty() || stop_requested_.load(std::memory_order_acquire);
+      cv_.wait(
+        lk, [&]() {
+          return stop_requested_.load(std::memory_order_acquire) || !queue_.empty();
         });
       batch.swap(queue_);
     }
-    for (const auto & line : batch) {
-      if (max_file_bytes > 0u && cur_file_bytes + line.size() > max_file_bytes &&
-        cur_file_bytes > 0u)
+    for (const auto & frame : batch) {
+      if (max_file_bytes > 0u && current_file_bytes > 0u &&
+        current_file_bytes + frame.size() > max_file_bytes)
       {
         ofs.flush();
         ofs.close();
-        std::vector<std::pair<std::string, std::string>> metas;
-        rotate_files(path, max_rotated_files, metas);
-        ofs.open(path, std::ios::out | std::ios::trunc);
-        if (!ofs.is_open()) {
-          write_errors_.fetch_add(1u, std::memory_order_relaxed);
-          recording_.store(false, std::memory_order_release);
+        fsync_path_best_effort(path);
+        std::vector<std::pair<std::string, std::string>> metas_copy;
+        {
+          std::lock_guard<std::mutex> lk(mtx_);
+          metas_copy = cached_metas_;
+        }
+        if (!rotate_files(path, max_rotated_files, metas_copy)) {
           return;
         }
-        cur_file_bytes = 0u;
-        const std::string hdr = std::string("# SLOCDS_V2 version=") + version_string() + "\n";
-        ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
-        cur_file_bytes += hdr.size();
-        bytes_written_.fetch_add(hdr.size(), std::memory_order_relaxed);
-        for (const auto & kv : metas) {
-          const std::string ml = "# META " + kv.first + "=" + kv.second + "\n";
-          ofs.write(ml.data(), static_cast<std::streamsize>(ml.size()));
-          cur_file_bytes += ml.size();
-          bytes_written_.fetch_add(ml.size(), std::memory_order_relaxed);
+        ofs.open(path, std::ios::out | std::ios::binary | std::ios::app);
+        if (!ofs.is_open()) {
+          write_errors_.fetch_add(1u, std::memory_order_relaxed);
+          return;
         }
+        current_file_bytes = static_cast<std::size_t>(ofs.tellp());
+        since_flush = 0u;
       }
-      ofs.write(line.data(), static_cast<std::streamsize>(line.size()));
-      cur_file_bytes += line.size();
-      bytes_written_.fetch_add(line.size(), std::memory_order_relaxed);
-    }
-    if (!batch.empty()) {
-      ofs.flush();
+      ofs.write(
+        reinterpret_cast<const char *>(frame.data()),
+        static_cast<std::streamsize>(frame.size()));
       if (!ofs.good()) {
         write_errors_.fetch_add(1u, std::memory_order_relaxed);
-        ofs.clear();
+      } else {
+        bytes_written_.fetch_add(frame.size(), std::memory_order_relaxed);
+        current_file_bytes += frame.size();
+      }
+      if (++since_flush >= 32u) {
+        ofs.flush();
+        since_flush = 0u;
       }
     }
     if (stop_requested_.load(std::memory_order_acquire)) {
