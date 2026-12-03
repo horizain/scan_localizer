@@ -507,14 +507,16 @@ bool read_slocraw_file(
             read_le(p, plen, off, st.recorder_dropped) &&
             read_le(p, plen, off, st.worker_dropped) &&
             read_le(p, plen, off, st.total_faults);
-          if (ok && off + 64u <= plen) {
-            std::uint8_t vflags = 0u;
-            std::uint8_t reserved = 0u;
+          if (ok && off + 10u <= plen) {
             ok = read_le(p, plen, off, st.system_cpu_pct) &&
               read_le(p, plen, off, st.max_temp_c) &&
               read_le(p, plen, off, st.governor_state) &&
-              read_le(p, plen, off, st.shed_level) &&
-              read_le(p, plen, off, vflags) &&
+              read_le(p, plen, off, st.shed_level);
+          }
+          if (ok && off + 54u <= plen) {
+            std::uint8_t vflags = 0u;
+            std::uint8_t reserved = 0u;
+            ok = read_le(p, plen, off, vflags) &&
               read_le(p, plen, off, reserved) &&
               read_le(p, plen, off, st.iowait_pct) &&
               read_le(p, plen, off, st.cpu_freq_ratio) &&

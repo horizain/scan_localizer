@@ -251,29 +251,34 @@ def parse_slocraw(path: str) -> dict[str, Any]:
                     'worker_dropped': wdrop,
                     'total_faults': tfaults,
                 }
-                if poff + 48 + 64 <= len(payload):
-                    ext = struct.unpack_from('<ffBBBB11fII', payload, poff + 48)
+                if poff + 58 <= len(payload):
+                    sys_cpu, max_temp, gov_st, shed_lvl = struct.unpack_from(
+                        '<ffBB', payload, poff + 48)
                     entry.update({
-                        'system_cpu_pct': ext[0],
-                        'max_temp_c': ext[1],
-                        'governor_state': ext[2],
-                        'shed_level': ext[3],
-                        'temp_valid': bool(ext[4] & 1),
-                        'cpu_freq_valid': bool(ext[4] & 2),
-                        'disk_valid': bool(ext[4] & 4),
-                        'iowait_pct': ext[6],
-                        'cpu_freq_ratio': ext[7],
-                        'psi_cpu_some10': ext[8],
-                        'psi_mem_some10': ext[9],
-                        'psi_io_some10': ext[10],
-                        'mem_available_mb': ext[11],
-                        'swap_used_mb': ext[12],
-                        'disk_free_mb': ext[13],
-                        'loadavg_1m': ext[14],
-                        'wakeup_jitter_ms': ext[15],
-                        'clock_jump_ms': ext[16],
-                        'd_state_count': ext[17],
-                        'pgmajfault_delta': ext[18],
+                        'system_cpu_pct': sys_cpu,
+                        'max_temp_c': max_temp,
+                        'governor_state': gov_st,
+                        'shed_level': shed_lvl,
+                    })
+                if poff + 112 <= len(payload):
+                    ext2 = struct.unpack_from('<BB11fII', payload, poff + 58)
+                    entry.update({
+                        'temp_valid': bool(ext2[0] & 1),
+                        'cpu_freq_valid': bool(ext2[0] & 2),
+                        'disk_valid': bool(ext2[0] & 4),
+                        'iowait_pct': ext2[2],
+                        'cpu_freq_ratio': ext2[3],
+                        'psi_cpu_some10': ext2[4],
+                        'psi_mem_some10': ext2[5],
+                        'psi_io_some10': ext2[6],
+                        'mem_available_mb': ext2[7],
+                        'swap_used_mb': ext2[8],
+                        'disk_free_mb': ext2[9],
+                        'loadavg_1m': ext2[10],
+                        'wakeup_jitter_ms': ext2[11],
+                        'clock_jump_ms': ext2[12],
+                        'd_state_count': ext2[13],
+                        'pgmajfault_delta': ext2[14],
                     })
                 result['sys_stats'].append(entry)
             elif rtype == REC_SYS_PROC_SNAPSHOT:
@@ -339,7 +344,6 @@ def build_summary(rec: dict[str, Any]) -> dict[str, Any]:
     fault_by_sev = Counter(f['severity'] for f in rec['faults'])
     fault_by_code = Counter(f['code'] for f in rec['faults'])
     stats = rec['sys_stats']
-    ext_stats = [s for s in stats if 'system_cpu_pct' in s]
     sys_summary: dict[str, Any] = {
         'samples': len(stats),
         'peak_rss_mb': round(max((s['rss_mb'] for s in stats), default=0.0), 2),
@@ -349,21 +353,24 @@ def build_summary(rec: dict[str, Any]) -> dict[str, Any]:
         'max_recorder_dropped': max((s['recorder_dropped'] for s in stats), default=0),
         'max_worker_dropped': max((s['worker_dropped'] for s in stats), default=0),
     }
-    if ext_stats:
+    sys_summary['peak_system_cpu_pct'] = round(
+        max((s.get('system_cpu_pct', 0.0) for s in stats), default=0.0), 2)
+    sys_summary['peak_temp_c'] = round(
+        max((s.get('max_temp_c', 0.0) for s in stats), default=0.0), 2)
+    sys_summary['max_shed_level'] = max((s.get('shed_level', 0) for s in stats), default=0)
+    full_stats = [s for s in stats if 'iowait_pct' in s]
+    if full_stats:
         sys_summary.update({
-            'peak_system_cpu_pct': round(max(s['system_cpu_pct'] for s in ext_stats), 2),
-            'peak_iowait_pct': round(max(s['iowait_pct'] for s in ext_stats), 2),
-            'peak_temp_c': round(max(s['max_temp_c'] for s in ext_stats), 2),
-            'max_shed_level': max(s['shed_level'] for s in ext_stats),
-            'min_cpu_freq_ratio': round(min(s['cpu_freq_ratio'] for s in ext_stats), 3),
-            'peak_psi_cpu10': round(max(s['psi_cpu_some10'] for s in ext_stats), 2),
-            'peak_psi_mem10': round(max(s['psi_mem_some10'] for s in ext_stats), 2),
-            'peak_psi_io10': round(max(s['psi_io_some10'] for s in ext_stats), 2),
-            'min_mem_available_mb': round(min(s['mem_available_mb'] for s in ext_stats), 1),
-            'peak_swap_used_mb': round(max(s['swap_used_mb'] for s in ext_stats), 1),
-            'max_wakeup_jitter_ms': round(max(s['wakeup_jitter_ms'] for s in ext_stats), 2),
-            'max_clock_jump_ms': round(max(s['clock_jump_ms'] for s in ext_stats), 2),
-            'max_d_state_count': max(s['d_state_count'] for s in ext_stats),
+            'peak_iowait_pct': round(max(s['iowait_pct'] for s in full_stats), 2),
+            'min_cpu_freq_ratio': round(min(s['cpu_freq_ratio'] for s in full_stats), 3),
+            'peak_psi_cpu10': round(max(s['psi_cpu_some10'] for s in full_stats), 2),
+            'peak_psi_mem10': round(max(s['psi_mem_some10'] for s in full_stats), 2),
+            'peak_psi_io10': round(max(s['psi_io_some10'] for s in full_stats), 2),
+            'min_mem_available_mb': round(min(s['mem_available_mb'] for s in full_stats), 1),
+            'peak_swap_used_mb': round(max(s['swap_used_mb'] for s in full_stats), 1),
+            'max_wakeup_jitter_ms': round(max(s['wakeup_jitter_ms'] for s in full_stats), 2),
+            'max_clock_jump_ms': round(max(s['clock_jump_ms'] for s in full_stats), 2),
+            'max_d_state_count': max(s['d_state_count'] for s in full_stats),
         })
     return {
         'format': 'SLOCRAW1',

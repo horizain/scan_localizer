@@ -328,6 +328,10 @@ TEST(ControlIpcTest, SlocdsRecorderWritesSysStatAndCompressesRotatedSegments)
   st.recorder_dropped = 0u;
   st.worker_dropped = 1u;
   st.total_faults = 2u;
+  st.system_cpu_pct = 78.5f;
+  st.max_temp_c = 69.2f;
+  st.governor_state = 1u;
+  st.shed_level = 1u;
   rec.record_sys_stat(st);
   for (int i = 0; i < 16; ++i) {
     rec.record_odom(12.4 + 0.1 * i, sloc::Pose2(0.1 * i, 0.0, 0.0), 0.5, 0.0, 0.0);

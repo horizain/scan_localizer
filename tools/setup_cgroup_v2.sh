@@ -13,117 +13,96 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# One-click cgroup v2 setup/check helper for scan_slam ResourceGovernor on RK3399 / Linux robots.
+# One-command cgroup v2 delegation setup for scan_slam's built-in ResourceGovernor
+# on RK3399 / RK3588 / Ubuntu 24.04 robots.
+#
+# Usage:
+#   ./tools/setup_cgroup_v2.sh --check               # Read-only status check
+#   sudo ./tools/setup_cgroup_v2.sh --user <robot>   # Delegate /sys/fs/cgroup/robot_governor
+#   sudo ./tools/setup_cgroup_v2.sh --service scan-slam.service  # Add systemd Delegate= drop-in
 
 set -euo pipefail
 
-CGROUP_ROOT="${SLOC_CGROUP_ROOT:-/sys/fs/cgroup}"
-GOV_GROUP="${SLOC_GOV_GROUP:-${CGROUP_ROOT}/robot_governor}"
+CGROUP_ROOT="/sys/fs/cgroup/robot_governor"
+TARGET_USER="${SUDO_USER:-$USER}"
+SERVICE_NAME=""
+CHECK_ONLY=0
 
-usage() {
-  cat <<'EOF'
-Usage:
-  setup_cgroup_v2.sh --check
-  sudo setup_cgroup_v2.sh --user <username>
-  sudo setup_cgroup_v2.sh --service <systemd-unit-name>
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check)
+      CHECK_ONLY=1
+      shift
+      ;;
+    --user)
+      TARGET_USER="$2"
+      shift 2
+      ;;
+    --cgroup-root)
+      CGROUP_ROOT="$2"
+      shift 2
+      ;;
+    --service)
+      SERVICE_NAME="$2"
+      shift 2
+      ;;
+    -h|--help)
+      grep '^#' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
 
-Options:
-  --check              Read-only check of cgroup v2 mount, controllers, and permissions.
-  --user <username>    Create /sys/fs/cgroup/robot_governor, enable cpu/cpuset controllers,
-                       and delegate ownership to <username>.
-  --service <unit>     Install systemd drop-in (/etc/systemd/system/<unit>.d/10-governor.conf)
-                       with Delegate=cpu cpuset memory so the service can manage cgroup v2.
-EOF
-}
+echo "[cgroup-v2] Checking unified hierarchy at /sys/fs/cgroup..."
+if [[ ! -f /sys/fs/cgroup/cgroup.controllers ]]; then
+  echo "[WARN] cgroup v2 unified hierarchy not detected; ResourceGovernor will use sched_setaffinity + nice fallback."
+  exit 0
+fi
 
-do_check() {
-  echo "=== scan_slam cgroup v2 check ==="
-  if [[ ! -f "${CGROUP_ROOT}/cgroup.controllers" ]]; then
-    echo "[WARN] cgroup v2 unified hierarchy not detected at ${CGROUP_ROOT}"
-    echo "       ResourceGovernor will automatically fall back to sched_setaffinity + setpriority."
-    return 0
-  fi
-  local ctrls
-  ctrls="$(cat "${CGROUP_ROOT}/cgroup.controllers" 2>/dev/null || true)"
-  echo "[OK]   cgroup v2 mounted at ${CGROUP_ROOT}"
-  echo "[INFO] available root controllers: ${ctrls}"
-  if [[ -d "${GOV_GROUP}" ]]; then
-    if [[ -w "${GOV_GROUP}" ]]; then
-      echo "[OK]   ${GOV_GROUP} exists and is writable by $(id -un)"
-    else
-      echo "[WARN] ${GOV_GROUP} exists but is NOT writable by $(id -un)"
-    fi
+CONTROLLERS=$(cat /sys/fs/cgroup/cgroup.controllers)
+echo "[cgroup-v2] Available controllers: ${CONTROLLERS}"
+
+if [[ ${CHECK_ONLY} -eq 1 ]]; then
+  if [[ -d "${CGROUP_ROOT}" && -w "${CGROUP_ROOT}" ]]; then
+    echo "[OK] ${CGROUP_ROOT} exists and is writable by $(id -un)."
   else
-    echo "[INFO] ${GOV_GROUP} does not exist yet (run with --user or --service to enable)"
+    echo "[INFO] ${CGROUP_ROOT} not yet writable by $(id -un); run with sudo to enable cpu.max hard throttling."
   fi
-}
+  exit 0
+fi
 
-do_user() {
-  local target_user="$1"
-  if [[ "$(id -u)" -ne 0 ]]; then
-    echo "[ERROR] --user requires root privileges (use sudo)." >&2
-    exit 1
-  fi
-  if [[ ! -f "${CGROUP_ROOT}/cgroup.controllers" ]]; then
-    echo "[ERROR] cgroup v2 not mounted at ${CGROUP_ROOT}." >&2
-    exit 1
-  fi
-  mkdir -p "${GOV_GROUP}"
-  # Enable cpu and cpuset controllers on root subtree if available
-  for ctrl in cpu cpuset; do
-    if grep -qw "${ctrl}" "${CGROUP_ROOT}/cgroup.controllers"; then
-      echo "+${ctrl}" > "${CGROUP_ROOT}/cgroup.subtree_control" 2>/dev/null || true
-    fi
-  done
-  chown -R "${target_user}:${target_user}" "${GOV_GROUP}"
-  echo "[OK] Delegated ${GOV_GROUP} to ${target_user}"
-}
-
-do_service() {
-  local unit="$1"
-  if [[ "$(id -u)" -ne 0 ]]; then
-    echo "[ERROR] --service requires root privileges (use sudo)." >&2
-    exit 1
-  fi
-  if [[ "${unit}" != *.service ]]; then
-    unit="${unit}.service"
-  fi
-  local dropin_dir="/etc/systemd/system/${unit}.d"
-  local dropin_file="${dropin_dir}/10-scan-slam-governor.conf"
-  mkdir -p "${dropin_dir}"
-  cat > "${dropin_file}" <<'EOF'
-[Service]
-Delegate=cpu cpuset memory
-EOF
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload
-  fi
-  echo "[OK] Installed systemd cgroup v2 delegation drop-in: ${dropin_file}"
-}
-
-if [[ $# -lt 1 ]]; then
-  usage
+if [[ $(id -u) -ne 0 ]]; then
+  echo "[ERROR] Please run with sudo to configure cgroup v2 ownership or systemd delegation." >&2
   exit 1
 fi
 
-case "$1" in
-  --check)
-    do_check
-    ;;
-  --user)
-    [[ $# -ge 2 ]] || { usage; exit 1; }
-    do_user "$2"
-    ;;
-  --service)
-    [[ $# -ge 2 ]] || { usage; exit 1; }
-    do_service "$2"
-    ;;
-  -h|--help)
-    usage
-    ;;
-  *)
-    echo "[ERROR] Unknown argument: $1" >&2
-    usage
-    exit 1
-    ;;
-esac
+# Enable cpu, cpuset, memory subtree controllers at root (best-effort)
+for ctrl in cpu cpuset memory; do
+  if echo "${CONTROLLERS}" | grep -qw "${ctrl}"; then
+    echo "+${ctrl}" > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true
+  fi
+done
+
+mkdir -p "${CGROUP_ROOT}"
+for ctrl in cpu cpuset memory; do
+  echo "+${ctrl}" > "${CGROUP_ROOT}/cgroup.subtree_control" 2>/dev/null || true
+done
+
+chown -R "${TARGET_USER}:${TARGET_USER}" "${CGROUP_ROOT}"
+chmod 0775 "${CGROUP_ROOT}"
+echo "[OK] Delegated ${CGROUP_ROOT} to user '${TARGET_USER}'."
+
+if [[ -n "${SERVICE_NAME}" ]]; then
+  DROPIN_DIR="/etc/systemd/system/${SERVICE_NAME}.d"
+  mkdir -p "${DROPIN_DIR}"
+  cat <<'EOF' > "${DROPIN_DIR}/10-scan-slam-governor.conf"
+[Service]
+Delegate=cpu cpuset memory
+EOF
+  systemctl daemon-reload 2>/dev/null || true
+  echo "[OK] Installed systemd Delegate=cpu cpuset memory drop-in for ${SERVICE_NAME}."
+fi

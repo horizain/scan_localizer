@@ -150,6 +150,10 @@ public:
     const std::string & detail = "");
   std::vector<FaultEvent> recent_faults(std::size_t max_count = 64u) const;
   std::uint64_t total_faults() const;
+  int active_shed_level() const {return governor_shed_level_.load(std::memory_order_acquire);}
+  void set_active_shed_level_for_test(int level) {
+    governor_shed_level_.store(level, std::memory_order_release);
+  }
 
   bool load_map_yaml(
     const std::string & yaml_path, bool keep_pose = true,
@@ -260,8 +264,8 @@ private:
   std::string handle_control_json(const std::string & req_json);
   SlocdsRecorder recorder_{};
   ControlIpcServer control_ipc_{};
-  std::unique_ptr<gov::ResourceGovernor> governor_;
   std::atomic<int> governor_shed_level_{0};
+  std::unique_ptr<gov::ResourceGovernor> governor_;
   std::atomic<double> latest_scan_stamp_s_{0.0};
   ScanFilterConfig effective_filter_cfg_{};
   LocState last_zone_eval_state_{LocState::UNINIT};
