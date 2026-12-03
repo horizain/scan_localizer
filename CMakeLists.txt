@@ -68,6 +68,7 @@ set(SLOC_COMMON_SRCS
   src/common/scan_filter.cpp
   src/common/intensity_layer.cpp
   src/common/control_ipc.cpp
+  src/common/pipeline_ops_helper.cpp
   src/common/slocds_recorder.cpp
   src/common/version.cpp
 )
@@ -79,10 +80,12 @@ set(SLOC_MATCHING_SRCS
 )
 set(SLOC_LOCALIZER_SRCS
   src/localizer/async_global_worker.cpp
+  src/localizer/blackbox_codec.cpp
   src/localizer/blackbox_recorder.cpp
   src/localizer/hypothesis_tracker.cpp
   src/localizer/localizer_core.cpp
   src/localizer/localizer_pipeline.cpp
+  src/localizer/localizer_pipeline_ipc.cpp
   src/localizer/online_calib_monitor.cpp
   src/localizer/pose_persistence.cpp
   src/localizer/semantic_zone.cpp

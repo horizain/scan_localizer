@@ -30,6 +30,7 @@
 
 #include "Eigen/Geometry"
 #include "scan_slam/common/logging.hpp"
+#include "scan_slam/ros/ros_diag_helper.hpp"
 #include "scan_slam/common/map_io.hpp"
 #include "scan_slam/common/version.hpp"
 
@@ -1396,32 +1397,7 @@ void LocalizerNode::publishOutputs(
     kv.value = std::to_string(snap.worker_dropped);
     st.values.push_back(kv);
     if (snap.governor_enabled) {
-      const auto & gs = snap.governor_status;
-      const auto & gh = gs.health;
-      if (st.level == DiagnosticStatus::OK && gs.shed_level >= 1) {
-        st.level = DiagnosticStatus::WARN;
-        st.message += " (governor shedding)";
-      }
-      auto add_kv = [&](const char * k, const std::string & v) {
-          diagnostic_msgs::msg::KeyValue item;
-          item.key = k;
-          item.value = v;
-          st.values.push_back(std::move(item));
-        };
-      add_kv("governor_state", gov::governor_state_name(gs.state));
-      add_kv("shed_level", std::to_string(gs.shed_level));
-      add_kv("system_cpu_pct", std::to_string(gs.system_cpu_pct));
-      add_kv("max_temp_c", std::to_string(gs.max_temp_c));
-      add_kv("cpu_freq_ratio", std::to_string(gh.cpu_freq_ratio));
-      add_kv("iowait_pct", std::to_string(gh.iowait_pct));
-      add_kv("psi_cpu10", std::to_string(gh.psi_cpu_some10));
-      add_kv("psi_mem10", std::to_string(gh.psi_mem_some10));
-      add_kv("psi_io10", std::to_string(gh.psi_io_some10));
-      add_kv("mem_avail_mb", std::to_string(gh.mem_available_mb));
-      add_kv("disk_free_mb", std::to_string(gh.disk_free_mb));
-      add_kv("wakeup_jitter_ms", std::to_string(gh.wakeup_jitter_ms));
-      add_kv("d_state_count", std::to_string(gh.d_state_count));
-      add_kv("external_captures", std::to_string(gs.external_captures));
+      append_governor_diagnostics(st, snap.governor_status);
     }
     kv.key = "blackbox_dumps";
     kv.value = std::to_string(snap.blackbox_dumps);
