@@ -150,6 +150,9 @@ TEST(ResourceGovernorTest, PipelinesDefaultEnabledAndConfigurableOff)
     EXPECT_TRUE(mcfg.enable_resource_governor);
     sloc::MapperPipeline mpipe(mcfg);
     EXPECT_TRUE(mpipe.diagnostics().governor_enabled);
+    EXPECT_EQ(mpipe.active_shed_level(), 0);
+    mpipe.set_active_shed_level_for_test(2);
+    EXPECT_EQ(mpipe.active_shed_level(), 2);
   }
   {
     sloc::PipelineConfig lcfg;

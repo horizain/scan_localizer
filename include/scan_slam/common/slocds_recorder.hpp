@@ -160,6 +160,10 @@ struct RecordedSysStat
   std::uint64_t recorder_dropped{0u};
   std::uint64_t worker_dropped{0u};
   std::uint64_t total_faults{0u};
+  float system_cpu_pct{0.0f};
+  float max_temp_c{0.0f};
+  std::uint8_t governor_state{0u};
+  std::uint8_t shed_level{0u};
 };
 
 float read_process_rss_mb();

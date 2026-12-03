@@ -507,6 +507,12 @@ bool read_slocraw_file(
             read_le(p, plen, off, st.recorder_dropped) &&
             read_le(p, plen, off, st.worker_dropped) &&
             read_le(p, plen, off, st.total_faults);
+          if (ok && off + 10u <= plen) {
+            ok = read_le(p, plen, off, st.system_cpu_pct) &&
+              read_le(p, plen, off, st.max_temp_c) &&
+              read_le(p, plen, off, st.governor_state) &&
+              read_le(p, plen, off, st.shed_level);
+          }
           if (ok) {
             out.sys_stats.push_back(st);
           }
@@ -850,7 +856,7 @@ void SlocdsRecorder::record_sys_stat(const RecordedSysStat & st)
     return;
   }
   std::vector<std::uint8_t> payload;
-  payload.reserve(48u);
+  payload.reserve(58u);
   append_le<double>(payload, finite_or_zero(st.stamp_s));
   append_le<float>(payload, finite_or_zero_f(st.rss_mb));
   append_le<float>(payload, finite_or_zero_f(st.match_cpu_ms));
@@ -859,6 +865,10 @@ void SlocdsRecorder::record_sys_stat(const RecordedSysStat & st)
   append_le<std::uint64_t>(payload, st.recorder_dropped);
   append_le<std::uint64_t>(payload, st.worker_dropped);
   append_le<std::uint64_t>(payload, st.total_faults);
+  append_le<float>(payload, finite_or_zero_f(st.system_cpu_pct));
+  append_le<float>(payload, finite_or_zero_f(st.max_temp_c));
+  append_le<std::uint8_t>(payload, st.governor_state);
+  append_le<std::uint8_t>(payload, st.shed_level);
   enqueue_frame(pack_frame(SlocRawRecordType::kSysStat, 0u, payload));
 }
 

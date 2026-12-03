@@ -88,6 +88,7 @@ LocalizerPipeline::LocalizerPipeline(PipelineConfig cfg)
   if (cfg_.enable_resource_governor) {
     governor_ = std::make_unique<gov::ResourceGovernor>(cfg_.governor);
     governor_->set_shed_callback([this](int shed_level, gov::GovernorState st) {
+      governor_shed_level_.store(shed_level, std::memory_order_release);
       const double ts = std::chrono::duration<double>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
       if (st == gov::GovernorState::kThermalThrottle) {
@@ -863,7 +864,26 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
       recorder_.record_scan(
         stamp_s, have_odom ? odom_at_scan : Pose2{}, scan, have_odom);
     }
-    out = core_->on_scan(active_scan);
+    if (cfg_.enable_active_shedding && !fine_on_ &&
+      governor_shed_level_.load(std::memory_order_acquire) >= 2 &&
+      active_scan.points.size() > 160u)
+    {
+      Scan shed_scan;
+      const std::size_t n = active_scan.points.size();
+      const bool has_ori = active_scan.origins.size() == n;
+      const bool has_int = active_scan.hasIntensities();
+      const bool has_sid = active_scan.sensor_ids.size() == n;
+      shed_scan.points.reserve((n + 1u) / 2u);
+      for (std::size_t i = 0; i < n; i += 2u) {
+        shed_scan.points.push_back(active_scan.points[i]);
+        if (has_ori) {shed_scan.origins.push_back(active_scan.origins[i]);}
+        if (has_int) {shed_scan.intensities.push_back(active_scan.intensities[i]);}
+        if (has_sid) {shed_scan.sensor_ids.push_back(active_scan.sensor_ids[i]);}
+      }
+      out = core_->on_scan(shed_scan);
+    } else {
+      out = core_->on_scan(active_scan);
+    }
     last_match_cpu_ms_ = match_cpu.elapsed_ms();
     if (recorder_.is_recording()) {
       RecordedLocalizerResult lres{};
@@ -905,6 +925,13 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
         st.recorder_dropped = recorder_.dropped_records();
         st.worker_dropped = global_worker_ ? global_worker_->dropped_count() : 0u;
         st.total_faults = total_faults();
+        if (governor_) {
+          const auto gst = governor_->last_status();
+          st.system_cpu_pct = static_cast<float>(gst.system_cpu_pct);
+          st.max_temp_c = static_cast<float>(gst.max_temp_c);
+          st.governor_state = static_cast<std::uint8_t>(gst.state);
+          st.shed_level = static_cast<std::uint8_t>(std::max(0, gst.shed_level));
+        }
         recorder_.record_sys_stat(st);
       }
     }
