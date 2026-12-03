@@ -553,6 +553,81 @@ def _nearest_odom(
     return od.x, od.y, od.theta
 
 
+def _slocraw_pack_str(text: str) -> bytes:
+    raw = text.encode('utf-8')[:65535]
+    return struct.pack('<I', len(raw)) + raw
+
+
+def _slocraw_pack_frame(rtype: int, flags: int, payload: bytes) -> bytes:
+    hdr = struct.pack('<BBHI', rtype, flags, 0, len(payload))
+    body = hdr + payload
+    crc = zlib.crc32(body) & 0xFFFFFFFF
+    return body + struct.pack('<I', crc)
+
+
+def export_slocraw(bundle: BlackboxBundle, slocraw_path: str) -> None:
+    """Convert a SLOCBB03 incident bundle losslessly into a SLOCRAW1 recording."""
+    odom_stamps = [od.stamp_s for od in bundle.odoms]
+    with open(slocraw_path, 'wb') as f:
+        f.write(struct.pack('<8sHHI', b'SLOCRAW1', 1, 0, 0))
+        metas = [
+            ('software_version', bundle.sw_version),
+            ('role', bundle.role_name),
+            ('source_format', 'SLOCBB03'),
+            ('trigger', bundle.reason_name),
+        ]
+        if bundle.map_hash:
+            metas.append(('map_hash', bundle.map_hash))
+        if bundle.config_json:
+            metas.append(('config_json', bundle.config_json))
+        for k, v in metas:
+            f.write(_slocraw_pack_frame(1, 0, _slocraw_pack_str(k) + _slocraw_pack_str(v)))
+
+        events: List[Tuple[float, int, bytes]] = []
+        for od in bundle.odoms:
+            pl = struct.pack('<ddddfff', od.stamp_s, od.x, od.y, od.theta, od.vx, od.vy, od.wz)
+            events.append((od.stamp_s, 0, _slocraw_pack_frame(2, 0, pl)))
+        for im in bundle.imus:
+            pl = struct.pack('<dd', im.stamp_s, im.wz)
+            events.append((im.stamp_s, 1, _slocraw_pack_frame(3, 0, pl)))
+        for sc in bundle.scans:
+            if not sc.points:
+                continue
+            ox, oy, oth = 0.0, 0.0, 0.0
+            have_odom = False
+            if bundle.odoms:
+                pos = bisect_left(odom_stamps, sc.stamp_s)
+                if pos == 0:
+                    od = bundle.odoms[0]
+                elif pos >= len(bundle.odoms):
+                    od = bundle.odoms[-1]
+                else:
+                    prev_od = bundle.odoms[pos - 1]
+                    next_od = bundle.odoms[pos]
+                    od = prev_od if abs(sc.stamp_s - prev_od.stamp_s) <= abs(
+                        next_od.stamp_s - sc.stamp_s) else next_od
+                ox, oy, oth = od.x, od.y, od.theta
+                have_odom = True
+            has_int = len(sc.intensities) == len(sc.points)
+            flags = (1 if have_odom else 0) | (2 if has_int else 0)
+            pl = bytearray(struct.pack('<ddddI', sc.stamp_s, ox, oy, oth, len(sc.points)))
+            for px, py in sc.points:
+                pl += struct.pack('<ff', float(px), float(py))
+            if has_int:
+                for iv in sc.intensities:
+                    pl += struct.pack('<f', float(iv))
+            events.append((sc.stamp_s, 2, _slocraw_pack_frame(4, flags, bytes(pl))))
+        for fe in bundle.faults:
+            pl = struct.pack(
+                '<dBBHdd', fe.stamp_s, fe.source, fe.severity, fe.code, fe.value1, fe.value2,
+            ) + _slocraw_pack_str(fe.detail)
+            events.append((fe.stamp_s, 3, _slocraw_pack_frame(7, 0, pl)))
+
+        events.sort(key=lambda item: (item[0], item[1]))
+        for _, _, frame in events:
+            f.write(frame)
+
+
 def export_slocds(bundle: BlackboxBundle, slocds_path: str) -> None:
     """Convert a SLOCBB03 bundle into a replayable .slocds file for offline debugging."""
     odom_stamps = [od.stamp_s for od in bundle.odoms]
@@ -803,6 +878,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         '--export-slocds', dest='slocds_out', default=None,
         help='Export replayable .slocds dataset file for offline debugging/verification',
     )
+    parser.add_argument(
+        '--export-slocraw', dest='slocraw_out', default=None,
+        help='Export lossless SLOCRAW1 recording file directly from SLOCBB03 bundle',
+    )
     parser.add_argument('--plot', dest='plot_out', default=None, help='Render 2x2 diagnostic PNG')
     parser.add_argument(
         '--verify-only', action='store_true',
@@ -837,6 +916,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.slocds_out:
         export_slocds(bundle, args.slocds_out)
         print(f'Exported Replayable .slocds -> {args.slocds_out}')
+    if args.slocraw_out:
+        export_slocraw(bundle, args.slocraw_out)
+        print(f'Exported Lossless SLOCRAW1 -> {args.slocraw_out}')
     if args.plot_out:
         render_diagnostic_plot(
             bundle, args.plot_out, map_yaml=args.map_yaml, frame_idx=args.frame_idx

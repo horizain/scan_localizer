@@ -114,6 +114,11 @@ target_include_directories(scan_slam_core
     ${SLOC_GEN_DIR}
 )
 target_link_libraries(scan_slam_core PUBLIC Eigen3::Eigen Threads::Threads)
+find_package(ZLIB QUIET)
+if(ZLIB_FOUND)
+  target_link_libraries(scan_slam_core PRIVATE ZLIB::ZLIB)
+  target_compile_definitions(scan_slam_core PRIVATE SLOC_HAS_ZLIB=1)
+endif()
 set_property(TARGET scan_slam_core PROPERTY POSITION_INDEPENDENT_CODE ON)
 target_compile_options(scan_slam_core PRIVATE ${SCAN_SLAM_WARN_FLAGS})
 

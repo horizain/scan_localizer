@@ -96,6 +96,7 @@ struct EvalArgs
   std::string json_out_path;
   std::string map_out_base;
   std::string traj_out_path;
+  std::string algo_csv_path;
   std::string profile{"pro"};
   bool sync_mode{false};
   bool no_odom{false};
@@ -686,6 +687,8 @@ bool parse_args(int argc, char ** argv, EvalArgs & a)
       a.map_out_base = need_val(arg);
     } else if (arg == "--traj-out") {
       a.traj_out_path = need_val(arg);
+    } else if (arg == "--algo-csv") {
+      a.algo_csv_path = need_val(arg);
     } else if (arg == "--profile") {
       a.profile = need_val(arg);
     } else if (arg == "--sync") {
@@ -783,6 +786,17 @@ int main(int argc, char ** argv)
       }
     };
 
+  std::ofstream algo_csv;
+  if (!args.algo_csv_path.empty()) {
+    algo_csv.open(args.algo_csv_path);
+    if (algo_csv.is_open()) {
+      algo_csv << "stamp_s,pose_x,pose_y,pose_theta,m2o_x,m2o_y,m2o_theta,"
+               << "match_score,match_inlier_ratio,known_overlap_ratio,match_cpu_ms,"
+               << "gyro_bias,keyframe_id,num_keyframes,num_finished_submaps,"
+               << "num_loop_closures,new_loop_closures,consecutive_match_failures,"
+               << "fault_flags,keyframe_inserted,match_accepted,map_write_allowed\n";
+    }
+  }
   if (args.sync_mode) {
     MapperCore core(pcfg.core);
     int last_kf = -1;
@@ -805,7 +819,23 @@ int main(int argc, char ** argv)
         core.processScan(fr.stamp_s, fr.scan, fr.odom) :
         core.processScanWithDelta(fr.stamp_s, fr.scan, Pose2{}, false);
       const auto t1 = std::chrono::steady_clock::now();
-      frame_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+      const double fms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+      frame_ms.push_back(fms);
+      if (algo_csv.is_open()) {
+        const Pose2 m2o = fr.has_odom ? (upd.pose * fr.odom.inverse()) : Pose2{};
+        algo_csv << std::fixed << std::setprecision(6)
+                 << fr.stamp_s << "," << upd.pose.x << "," << upd.pose.y << ","
+                 << upd.pose.theta << "," << m2o.x << "," << m2o.y << "," << m2o.theta << ","
+                 << upd.match_score << "," << upd.match_inlier_ratio << ","
+                 << upd.known_overlap_ratio << "," << fms << "," << upd.gyro_bias << ","
+                 << upd.keyframe_id << "," << core.numKeyframes() << ","
+                 << upd.num_finished_submaps << "," << upd.total_loop_closures << ","
+                 << upd.new_loop_closures << "," << upd.consecutive_match_failures << ","
+                 << upd.fault_flags << ","
+                 << (upd.keyframe_inserted ? "True" : "False") << ","
+                 << (upd.match_accepted ? "True" : "False") << ","
+                 << (upd.map_write_allowed ? "True" : "False") << "\n";
+      }
       stamps.push_back(fr.stamp_s);
       online_poses.push_back(upd.pose);
       if (upd.keyframe_inserted && upd.keyframe_id >= 0) {
@@ -853,7 +883,23 @@ int main(int argc, char ** argv)
       const auto upd = pipeline.process_scan_with_odom(
         fr.stamp_s, fr.scan, fr.has_odom && !args.no_odom, fr.odom, fr.rel_times_s);
       const auto t1 = std::chrono::steady_clock::now();
-      frame_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+      const double fms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+      frame_ms.push_back(fms);
+      if (algo_csv.is_open()) {
+        const auto m2o = pipeline.map_to_odom();
+        algo_csv << std::fixed << std::setprecision(6)
+                 << fr.stamp_s << "," << upd.pose.x << "," << upd.pose.y << ","
+                 << upd.pose.theta << "," << m2o.x << "," << m2o.y << "," << m2o.theta << ","
+                 << upd.match_score << "," << upd.match_inlier_ratio << ","
+                 << upd.known_overlap_ratio << "," << fms << "," << upd.gyro_bias << ","
+                 << upd.keyframe_id << "," << pipeline.diagnostics().num_keyframes << ","
+                 << upd.num_finished_submaps << "," << upd.total_loop_closures << ","
+                 << upd.new_loop_closures << "," << upd.consecutive_match_failures << ","
+                 << upd.fault_flags << ","
+                 << (upd.keyframe_inserted ? "True" : "False") << ","
+                 << (upd.match_accepted ? "True" : "False") << ","
+                 << (upd.map_write_allowed ? "True" : "False") << "\n";
+      }
       stamps.push_back(fr.stamp_s);
       online_poses.push_back(upd.pose);
       if (upd.keyframe_inserted && upd.keyframe_id >= 0) {

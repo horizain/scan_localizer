@@ -307,4 +307,48 @@ TEST(ControlIpcTest, SlocdsRecorderRotatesFilesOnByteLimitAndPreservesMeta)
   std::filesystem::remove(base + ".2");
 }
 
+TEST(ControlIpcTest, SlocdsRecorderWritesSysStatAndCompressesRotatedSegments)
+{
+  const std::string base = "/tmp/test_slocraw_sysstat_gz.slocraw";
+  std::filesystem::remove(base);
+  std::filesystem::remove(base + ".1");
+  std::filesystem::remove(base + ".1.gz");
+  std::filesystem::remove(base + ".2");
+  std::filesystem::remove(base + ".2.gz");
+
+  sloc::SlocdsRecorder rec;
+  std::string err;
+  ASSERT_TRUE(rec.start(base, err, 256u, 2u, true)) << err;
+  sloc::RecordedSysStat st{};
+  st.stamp_s = 12.34;
+  st.rss_mb = 42.5f;
+  st.match_cpu_ms = 3.2f;
+  st.worker_cpu_ms = 1.1f;
+  st.queue_depth = 5u;
+  st.recorder_dropped = 0u;
+  st.worker_dropped = 1u;
+  st.total_faults = 2u;
+  rec.record_sys_stat(st);
+  for (int i = 0; i < 16; ++i) {
+    rec.record_odom(12.4 + 0.1 * i, sloc::Pose2(0.1 * i, 0.0, 0.0), 0.5, 0.0, 0.0);
+  }
+  rec.record_sys_stat(st);
+  rec.stop();
+
+  EXPECT_GE(rec.rotations(), 1u);
+  EXPECT_TRUE(
+    std::filesystem::exists(base + ".1.gz") || std::filesystem::exists(base + ".1"));
+  sloc::SlocRawDataset ds;
+  ASSERT_TRUE(sloc::read_slocraw_file(base, ds, err)) << err;
+  EXPECT_EQ(ds.crc_errors, 0u);
+  EXPECT_FALSE(ds.sys_stats.empty());
+  EXPECT_NEAR(ds.sys_stats.back().rss_mb, 42.5f, 1e-3f);
+
+  std::filesystem::remove(base);
+  std::filesystem::remove(base + ".1");
+  std::filesystem::remove(base + ".1.gz");
+  std::filesystem::remove(base + ".2");
+  std::filesystem::remove(base + ".2.gz");
+}
+
 }  // namespace

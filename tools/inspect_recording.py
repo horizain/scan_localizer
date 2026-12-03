@@ -12,14 +12,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Offline inspector, CRC32 verifier, and diagnostic CSV exporter for SLOCRAW1 recordings."""
+"""Offline inspector, CRC32 verifier, CSV exporter, and replay-diff tool for SLOCRAW1."""
 
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 from collections import Counter
 import csv
+import gzip
 import json
+import math
 import struct
 import sys
 from typing import Any
@@ -39,6 +42,7 @@ REC_RAW_SCAN = 4
 REC_MAPPER_RESULT = 5
 REC_LOCALIZER_RESULT = 6
 REC_FAULT = 7
+REC_SYS_STAT = 8
 
 FLAG_HAVE_ODOM = 1 << 0
 FLAG_HAS_INTENSITIES = 1 << 1
@@ -78,10 +82,23 @@ def _read_str(buf: bytes, off: int) -> tuple[str, int]:
     return buf[off:off + n].decode('utf-8', errors='replace'), off + n
 
 
-def parse_slocraw(path: str) -> dict[str, Any]:
-    """Parse and CRC32-verify a SLOCRAW1 recording file."""
+def _wrap_angle(a: float) -> float:
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+def _load_bytes(path: str) -> bytes:
     with open(path, 'rb') as f:
-        data = f.read()
+        head = f.read(2)
+    if head == b'\x1f\x8b':
+        with gzip.open(path, 'rb') as gz:
+            return gz.read()
+    with open(path, 'rb') as f:
+        return f.read()
+
+
+def parse_slocraw(path: str) -> dict[str, Any]:
+    """Parse and CRC32-verify a SLOCRAW1 (or .gz compressed) recording file."""
+    data = _load_bytes(path)
     if len(data) < FILE_HEADER_SIZE:
         raise ValueError('file too small for SLOCRAW1 header')
     magic, version, _flags, _res = struct.unpack_from(FILE_HEADER_FMT, data, 0)
@@ -97,6 +114,7 @@ def parse_slocraw(path: str) -> dict[str, Any]:
         'mapper_results': [],
         'localizer_results': [],
         'faults': [],
+        'sys_stats': [],
         'total_records': 0,
         'crc_errors': 0,
         'truncated_tail': False,
@@ -139,9 +157,7 @@ def parse_slocraw(path: str) -> dict[str, Any]:
                 result['imus'].append({'stamp_s': stamp, 'wz': wz})
             elif rtype == REC_RAW_SCAN:
                 stamp, ox, oy, oth, npts = struct.unpack_from('<ddddI', payload, poff)
-                poff += 36
-                xy_bytes = npts * 8
-                poff += xy_bytes
+                poff += 36 + npts * 8
                 has_int = bool(rflags & FLAG_HAS_INTENSITIES)
                 has_rt = bool(rflags & FLAG_HAS_REL_TIMES)
                 has_ori = bool(rflags & FLAG_HAS_ORIGINS)
@@ -220,6 +236,19 @@ def parse_slocraw(path: str) -> dict[str, Any]:
                     'threshold': thr,
                     'message': msg,
                 })
+            elif rtype == REC_SYS_STAT:
+                stamp, rss, mcpu, wcpu, qd, rdrop, wdrop, tfaults = struct.unpack_from(
+                    '<dfffIQQQ', payload, poff)
+                result['sys_stats'].append({
+                    'stamp_s': stamp,
+                    'rss_mb': rss,
+                    'match_cpu_ms': mcpu,
+                    'worker_cpu_ms': wcpu,
+                    'queue_depth': qd,
+                    'recorder_dropped': rdrop,
+                    'worker_dropped': wdrop,
+                    'total_faults': tfaults,
+                })
             result['total_records'] += 1
         except (struct.error, ValueError):
             result['crc_errors'] += 1
@@ -227,7 +256,7 @@ def parse_slocraw(path: str) -> dict[str, Any]:
 
 
 def build_summary(rec: dict[str, Any]) -> dict[str, Any]:
-    """Compute high-level integrity, timing, and fault summary from parsed SLOCRAW1."""
+    """Compute high-level integrity, timing, sys-stat, and fault summary from SLOCRAW1."""
     scans = rec['scans']
     dts = [
         scans[i]['stamp_s'] - scans[i - 1]['stamp_s']
@@ -236,6 +265,16 @@ def build_summary(rec: dict[str, Any]) -> dict[str, Any]:
     dur = (scans[-1]['stamp_s'] - scans[0]['stamp_s']) if len(scans) >= 2 else 0.0
     fault_by_sev = Counter(f['severity'] for f in rec['faults'])
     fault_by_code = Counter(f['code'] for f in rec['faults'])
+    stats = rec['sys_stats']
+    sys_summary = {
+        'samples': len(stats),
+        'peak_rss_mb': round(max((s['rss_mb'] for s in stats), default=0.0), 2),
+        'max_match_cpu_ms': round(max((s['match_cpu_ms'] for s in stats), default=0.0), 2),
+        'max_worker_cpu_ms': round(max((s['worker_cpu_ms'] for s in stats), default=0.0), 2),
+        'peak_queue_depth': max((s['queue_depth'] for s in stats), default=0),
+        'max_recorder_dropped': max((s['recorder_dropped'] for s in stats), default=0),
+        'max_worker_dropped': max((s['worker_dropped'] for s in stats), default=0),
+    }
     return {
         'format': 'SLOCRAW1',
         'version': rec['version'],
@@ -250,6 +289,7 @@ def build_summary(rec: dict[str, Any]) -> dict[str, Any]:
             'mapper_results': len(rec['mapper_results']),
             'localizer_results': len(rec['localizer_results']),
             'faults': len(rec['faults']),
+            'sys_stats': len(stats),
         },
         'scan_features': {
             'with_rel_times': sum(1 for s in scans if s['has_rel_times']),
@@ -259,6 +299,7 @@ def build_summary(rec: dict[str, Any]) -> dict[str, Any]:
         },
         'duration_s': round(dur, 3),
         'max_scan_dt_s': round(max(dts), 4) if dts else 0.0,
+        'sys_stats': sys_summary,
         'faults_by_severity': dict(fault_by_sev),
         'faults_by_code': dict(fault_by_code),
     }
@@ -277,19 +318,148 @@ def export_results_csv(rec: dict[str, Any], csv_path: str) -> int:
     return len(rows)
 
 
+def _as_bool(v: Any) -> bool:
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() in ('1', 'true', 'yes')
+
+
+def compare_with_replay_csv(
+    rec: dict[str, Any],
+    replay_csv_path: str,
+    max_dt_s: float = 0.02,
+) -> dict[str, Any]:
+    """Compare recorded online algorithm results against an offline replayed CSV."""
+    online = rec['mapper_results'] if rec['mapper_results'] else rec['localizer_results']
+    is_mapper = bool(rec['mapper_results'])
+    replayed: list[dict[str, Any]] = []
+    with open(replay_csv_path, 'r', encoding='utf-8') as f:
+        for row in csv.DictReader(f):
+            replayed.append(row)
+    if not online or not replayed:
+        return {'matched_frames': 0, 'error': 'empty online or replayed results'}
+
+    rep_stamps = [float(r['stamp_s']) for r in replayed]
+    pos_diffs: list[float] = []
+    yaw_diffs_deg: list[float] = []
+    on_scores: list[float] = []
+    rep_scores: list[float] = []
+    on_rej = 0
+    rep_rej = 0
+    on_blk = 0
+    rep_blk = 0
+    recovered = 0
+    regressed = 0
+    divergences: list[dict[str, Any]] = []
+
+    for o in online:
+        ts = o['stamp_s']
+        idx = bisect_left(rep_stamps, ts)
+        cand_idx = None
+        best_dt = max_dt_s + 1.0
+        for ci in (idx - 1, idx):
+            if 0 <= ci < len(replayed):
+                dt = abs(rep_stamps[ci] - ts)
+                if dt < best_dt:
+                    best_dt = dt
+                    cand_idx = ci
+        if cand_idx is None or best_dt > max_dt_s:
+            continue
+        r = replayed[cand_idx]
+        dx = float(r['pose_x']) - o['pose_x']
+        dy = float(r['pose_y']) - o['pose_y']
+        dpos = math.hypot(dx, dy)
+        dyaw_deg = abs(math.degrees(_wrap_angle(float(r['pose_theta']) - o['pose_theta'])))
+        pos_diffs.append(dpos)
+        yaw_diffs_deg.append(dyaw_deg)
+
+        s_key = 'match_score' if is_mapper else 'score'
+        acc_key = 'match_accepted' if is_mapper else 'accepted'
+        on_s = float(o[s_key])
+        rep_s = float(r[s_key])
+        on_scores.append(on_s)
+        rep_scores.append(rep_s)
+        on_ok = _as_bool(o[acc_key])
+        rep_ok = _as_bool(r[acc_key])
+        if not on_ok:
+            on_rej += 1
+        if not rep_ok:
+            rep_rej += 1
+        if is_mapper:
+            on_w = _as_bool(o['map_write_allowed'])
+            rep_w = _as_bool(r['map_write_allowed'])
+            if not on_w:
+                on_blk += 1
+            if not rep_w:
+                rep_blk += 1
+            on_bad = (not on_ok) or (not on_w)
+            rep_bad = (not rep_ok) or (not rep_w)
+        else:
+            on_bad = not on_ok
+            rep_bad = not rep_ok
+        if on_bad and not rep_bad:
+            recovered += 1
+        elif (not on_bad) and rep_bad:
+            regressed += 1
+        divergences.append({
+            'stamp_s': round(ts, 4),
+            'pos_diff_m': round(dpos, 4),
+            'yaw_diff_deg': round(dyaw_deg, 3),
+            'online_score': round(on_s, 4),
+            'replayed_score': round(rep_s, 4),
+            'online_accepted': on_ok,
+            'replayed_accepted': rep_ok,
+        })
+
+    if not pos_diffs:
+        return {'matched_frames': 0, 'error': 'no frames matched within max_dt_s'}
+
+    sorted_pos = sorted(pos_diffs)
+    p95_idx = min(len(sorted_pos) - 1, int(0.95 * (len(sorted_pos) - 1)))
+    divergences.sort(key=lambda d: d['pos_diff_m'], reverse=True)
+    return {
+        'matched_frames': len(pos_diffs),
+        'pos_diff_mean_m': round(sum(pos_diffs) / len(pos_diffs), 4),
+        'pos_diff_p95_m': round(sorted_pos[p95_idx], 4),
+        'pos_diff_max_m': round(sorted_pos[-1], 4),
+        'yaw_diff_max_deg': round(max(yaw_diffs_deg), 3),
+        'online_mean_score': round(sum(on_scores) / len(on_scores), 4),
+        'replayed_mean_score': round(sum(rep_scores) / len(rep_scores), 4),
+        'online_rejected_frames': on_rej,
+        'replayed_rejected_frames': rep_rej,
+        'online_write_blocked_frames': on_blk,
+        'replayed_write_blocked_frames': rep_blk,
+        'recovered_frames': recovered,
+        'regressed_frames': regressed,
+        'top_divergences': divergences[:5],
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point."""
     parser = argparse.ArgumentParser(
-        description='Inspect, CRC32-verify, and export diagnostics from SLOCRAW1 recordings')
-    parser.add_argument('recording', help='Path to SLOCRAW1 recording file')
+        description='Inspect, CRC32-verify, export, and diff SLOCRAW1 recordings')
+    parser.add_argument('recording', help='Path to SLOCRAW1 (or .gz) recording file')
     parser.add_argument('--json-out', default='', help='Optional path to write JSON summary')
     parser.add_argument(
         '--csv-out', default='',
         help='Optional path to export online algorithm results timeline CSV')
+    parser.add_argument(
+        '--compare-csv', default='',
+        help='Optional path to replayed algorithm CSV to diff against recorded online results')
+    parser.add_argument(
+        '--diff-out', default='',
+        help='Optional path to write online-vs-replay diff JSON')
     args = parser.parse_args(argv)
 
     rec = parse_slocraw(args.recording)
     summary = build_summary(rec)
+    if args.compare_csv:
+        diff = compare_with_replay_csv(rec, args.compare_csv)
+        summary['replay_diff'] = diff
+        if args.diff_out:
+            with open(args.diff_out, 'w', encoding='utf-8') as f:
+                json.dump(diff, f, indent=2, ensure_ascii=False)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     if args.json_out:
         with open(args.json_out, 'w', encoding='utf-8') as f:

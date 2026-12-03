@@ -370,6 +370,19 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
     mres.match_accepted = upd.match_accepted;
     mres.map_write_allowed = upd.map_write_allowed;
     recorder_.record_mapper_result(mres);
+    if (last_sys_stat_stamp_s_ < -1e17 || (stamp_s - last_sys_stat_stamp_s_) >= 1.0) {
+      last_sys_stat_stamp_s_ = stamp_s;
+      RecordedSysStat st{};
+      st.stamp_s = stamp_s;
+      st.rss_mb = read_process_rss_mb();
+      st.match_cpu_ms = static_cast<float>(last_match_cpu_ms_);
+      st.worker_cpu_ms = static_cast<float>(loop_worker_.last_cpu_ms());
+      st.queue_depth = static_cast<std::uint32_t>(recorder_.queue_depth());
+      st.recorder_dropped = recorder_.dropped_records();
+      st.worker_dropped = loop_worker_.dropped_count();
+      st.total_faults = total_faults();
+      recorder_.record_sys_stat(st);
+    }
   }
 
   // 4. 派发新冻结子图后台 MapField 构建（FIFO 不丢弃）并按周期提交异步闭环快照
@@ -679,9 +692,12 @@ void MapperPipeline::stop_control_ipc()
 
 bool MapperPipeline::start_recording(
   const std::string & out_path, std::string & err,
-  std::size_t max_file_bytes, std::size_t max_rotated_files)
+  std::size_t max_file_bytes, std::size_t max_rotated_files,
+  bool compress_rotated)
 {
-  if (!recorder_.start(out_path, err, max_file_bytes, max_rotated_files)) {
+  if (!recorder_.start(
+      out_path, err, max_file_bytes, max_rotated_files, compress_rotated))
+  {
     return false;
   }
   recorder_.record_meta("role", "mapper");
@@ -697,6 +713,17 @@ bool MapperPipeline::start_recording(
 void MapperPipeline::stop_recording()
 {
   recorder_.stop();
+}
+
+void MapperPipeline::record_meta(const std::string & key, const std::string & value)
+{
+  recorder_.record_meta(key, value);
+}
+
+void MapperPipeline::report_external_fault(
+  const FaultEvent & ev, bool trigger_blackbox_bundle)
+{
+  emit_fault(ev, trigger_blackbox_bundle);
 }
 
 std::string MapperPipeline::handle_control_json(const std::string & req_json)

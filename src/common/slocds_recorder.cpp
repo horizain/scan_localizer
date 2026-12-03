@@ -25,6 +25,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
+#ifdef SLOC_HAS_ZLIB
+#include <zlib.h>
+#endif
 #include <limits>
 #include <utility>
 #include <vector>
@@ -178,7 +182,58 @@ std::vector<std::uint8_t> encode_meta_frame(const std::string & k, const std::st
   return pack_frame(SlocRawRecordType::kMeta, 0u, payload);
 }
 
+#ifdef SLOC_HAS_ZLIB
+bool compress_file_to_gz(const std::string & src_path, const std::string & gz_path)
+{
+  std::ifstream ifs(src_path, std::ios::in | std::ios::binary);
+  if (!ifs.is_open()) {
+    return false;
+  }
+  gzFile gz = gzopen(gz_path.c_str(), "wb1");
+  if (gz == nullptr) {
+    return false;
+  }
+  std::array<char, 32768> buf{};
+  bool ok = true;
+  while (ifs.good()) {
+    ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+    const std::streamsize n = ifs.gcount();
+    if (n > 0) {
+      if (gzwrite(gz, buf.data(), static_cast<unsigned int>(n)) != static_cast<int>(n)) {
+        ok = false;
+        break;
+      }
+    }
+  }
+  if (gzclose(gz) != Z_OK) {
+    ok = false;
+  }
+  if (ok) {
+    fsync_path_best_effort(gz_path);
+    std::error_code ec;
+    std::filesystem::remove(src_path, ec);
+  }
+  return ok;
+}
+#endif
+
 }  // namespace
+
+float read_process_rss_mb()
+{
+  std::ifstream ifs("/proc/self/status");
+  std::string line;
+  while (std::getline(ifs, line)) {
+    if (line.rfind("VmRSS:", 0) == 0) {
+      std::istringstream iss(line.substr(6));
+      double kb = 0.0;
+      if (iss >> kb) {
+        return static_cast<float>(kb / 1024.0);
+      }
+    }
+  }
+  return 0.0f;
+}
 
 bool is_slocraw_file(const std::string & path)
 {
@@ -442,6 +497,21 @@ bool read_slocraw_file(
           }
           break;
         }
+      case SlocRawRecordType::kSysStat: {
+          RecordedSysStat st{};
+          ok = read_le(p, plen, off, st.stamp_s) &&
+            read_le(p, plen, off, st.rss_mb) &&
+            read_le(p, plen, off, st.match_cpu_ms) &&
+            read_le(p, plen, off, st.worker_cpu_ms) &&
+            read_le(p, plen, off, st.queue_depth) &&
+            read_le(p, plen, off, st.recorder_dropped) &&
+            read_le(p, plen, off, st.worker_dropped) &&
+            read_le(p, plen, off, st.total_faults);
+          if (ok) {
+            out.sys_stats.push_back(st);
+          }
+          break;
+        }
       default:
         // 未知记录类型向前兼容忽略
         break;
@@ -469,7 +539,8 @@ bool SlocdsRecorder::start(
   const std::string & path,
   std::string & err,
   std::size_t max_file_bytes,
-  std::size_t max_rotated_files)
+  std::size_t max_rotated_files,
+  bool compress_rotated)
 {
   if (path.empty()) {
     err = "SlocdsRecorder::start: empty output path";
@@ -524,7 +595,7 @@ bool SlocdsRecorder::start(
   recording_.store(true, std::memory_order_release);
   writer_thread_ = std::thread(
     &SlocdsRecorder::writer_loop, this, path, max_file_bytes,
-    std::max<std::size_t>(1u, max_rotated_files));
+    std::max<std::size_t>(1u, max_rotated_files), compress_rotated);
   return true;
 }
 
@@ -541,6 +612,12 @@ void SlocdsRecorder::stop()
   if (writer_thread_.joinable()) {
     writer_thread_.join();
   }
+}
+
+std::size_t SlocdsRecorder::queue_depth() const
+{
+  std::lock_guard<std::mutex> lk(mtx_);
+  return queue_.size();
 }
 
 std::string SlocdsRecorder::output_path() const
@@ -767,9 +844,28 @@ void SlocdsRecorder::record_fault(const FaultEvent & ev)
   enqueue_frame(pack_frame(SlocRawRecordType::kFault, 0u, payload));
 }
 
+void SlocdsRecorder::record_sys_stat(const RecordedSysStat & st)
+{
+  if (!recording_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::vector<std::uint8_t> payload;
+  payload.reserve(48u);
+  append_le<double>(payload, finite_or_zero(st.stamp_s));
+  append_le<float>(payload, finite_or_zero_f(st.rss_mb));
+  append_le<float>(payload, finite_or_zero_f(st.match_cpu_ms));
+  append_le<float>(payload, finite_or_zero_f(st.worker_cpu_ms));
+  append_le<std::uint32_t>(payload, st.queue_depth);
+  append_le<std::uint64_t>(payload, st.recorder_dropped);
+  append_le<std::uint64_t>(payload, st.worker_dropped);
+  append_le<std::uint64_t>(payload, st.total_faults);
+  enqueue_frame(pack_frame(SlocRawRecordType::kSysStat, 0u, payload));
+}
+
 bool SlocdsRecorder::rotate_files(
   const std::string & path,
   std::size_t max_rotated_files,
+  bool compress_rotated,
   std::vector<std::pair<std::string, std::string>> & metas)
 {
   std::error_code ec;
@@ -778,15 +874,27 @@ bool SlocdsRecorder::rotate_files(
   } else {
     const std::string oldest = path + "." + std::to_string(max_rotated_files - 1u);
     std::filesystem::remove(oldest, ec);
+    std::filesystem::remove(oldest + ".gz", ec);
     for (std::size_t idx = max_rotated_files - 1u; idx >= 2u; --idx) {
       const std::string src = path + "." + std::to_string(idx - 1u);
       const std::string dst = path + "." + std::to_string(idx);
       if (std::filesystem::exists(src, ec)) {
         std::filesystem::rename(src, dst, ec);
       }
+      if (std::filesystem::exists(src + ".gz", ec)) {
+        std::filesystem::rename(src + ".gz", dst + ".gz", ec);
+      }
     }
     if (std::filesystem::exists(path, ec)) {
-      std::filesystem::rename(path, path + ".1", ec);
+      const std::string seg1 = path + ".1";
+      std::filesystem::rename(path, seg1, ec);
+#ifdef SLOC_HAS_ZLIB
+      if (compress_rotated && !ec) {
+        (void)compress_file_to_gz(seg1, seg1 + ".gz");
+      }
+#else
+      (void)compress_rotated;
+#endif
     }
   }
   std::ofstream fresh(path, std::ios::out | std::ios::binary | std::ios::trunc);
@@ -816,7 +924,8 @@ bool SlocdsRecorder::rotate_files(
 void SlocdsRecorder::writer_loop(
   std::string path,
   std::size_t max_file_bytes,
-  std::size_t max_rotated_files)
+  std::size_t max_rotated_files,
+  bool compress_rotated)
 {
   set_current_thread_name("sloc_rec");
   std::ofstream ofs(path, std::ios::out | std::ios::binary | std::ios::app);
@@ -848,7 +957,7 @@ void SlocdsRecorder::writer_loop(
           std::lock_guard<std::mutex> lk(mtx_);
           metas_copy = cached_metas_;
         }
-        if (!rotate_files(path, max_rotated_files, metas_copy)) {
+        if (!rotate_files(path, max_rotated_files, compress_rotated, metas_copy)) {
           return;
         }
         ofs.open(path, std::ios::out | std::ios::binary | std::ios::app);
