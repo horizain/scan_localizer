@@ -454,3 +454,28 @@ TEST(SubmapGridTest, FreeRayCapPreservesCorridorWallAndMinHitsFiltersFarGhost)
   EXPECT_EQ(cell_at(12.025, 0.025), 100);
   EXPECT_NE(cell_at(14.025, 1.025), 100);
 }
+
+TEST(SubmapGridTest, ReleaseCachedMapFieldReclaimsMemoryForLruEviction)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  std::mt19937 rng(55);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+
+  SubmapGrid sm(0, Pose2{6.0, 5.0, 0.0});
+  sm.insertScan(Pose2{6.0, 5.0, 0.0}, sim::make_scan(wh, Pose2{6.0, 5.0, 0.0}, scfg, rng));
+
+  std::weak_ptr<MapField> weak_field;
+  {
+    auto f = sm.freezeToMapField(0.20, 0.05);
+    ASSERT_NE(f, nullptr);
+    ASSERT_TRUE(f->valid());
+    weak_field = f;
+    EXPECT_NE(sm.cachedMapField(), nullptr);
+    // 仅释放外部句柄时 SubmapGrid 仍持有缓存；调用 releaseCachedMapField 后应真正析构释放
+    sm.releaseCachedMapField();
+    EXPECT_EQ(sm.cachedMapField(), nullptr);
+  }
+  EXPECT_TRUE(weak_field.expired());
+}

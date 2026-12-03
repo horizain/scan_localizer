@@ -7,6 +7,7 @@
     enable_bond: true
 
     # 建图质量与防错台护栏
+    max_cached_loop_fields: 16
     enable_imu_scale_guard: true
     enable_dynamic_filter: true
     final_map_reproject: true

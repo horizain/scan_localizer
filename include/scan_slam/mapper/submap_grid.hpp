@@ -150,6 +150,8 @@ public:
     double sigma_m = 0.20, double target_res = 0.0);
   bool finished() const {return finished_;}
   std::shared_ptr<MapField> cachedMapField() const {return frozen_field_;}
+  // 释放子图内部强引用的 MapField 缓存，配合 MapperCore LRU 驱逐真正回收内存
+  void releaseCachedMapField() {frozen_field_.reset();}
 
 private:
   static float probToLogOdds(double p);
