@@ -258,6 +258,29 @@ void MapperCore::checkImuScaleAnomaly(
   }
 }
 
+void MapperCore::maybeAddImuPoseEdge(int prev_kf_id, int kf_id, double odom_meas_theta)
+{
+  const double kf_imu_odom_diff = std::abs(wrap_angle(kf_imu_dyaw_ - odom_meas_theta));
+  const bool imu_edge_consistent =
+    kf_imu_odom_diff <= std::max(0.08, 0.35 * std::abs(odom_meas_theta));
+  if (cfg_.use_imu && !imu_scale_fault_ && imu_edge_consistent &&
+    kf_imu_dt_ > 1e-4 && kf_imu_dt_ <= 10.0 && P4_(3, 3) <= 0.02)
+  {
+    PoseEdge2D imu_edge;
+    imu_edge.from_id = prev_kf_id;
+    imu_edge.to_id = kf_id;
+    imu_edge.measurement = Pose2(0.0, 0.0, wrap_angle(kf_imu_dyaw_));
+    imu_edge.is_loop_closure = false;
+    imu_edge.information = Eigen::Matrix3d::Zero();
+    const double imu_var = std::max(
+      1e-4, cfg_.imu_rot_var_per_rad * std::abs(kf_imu_dyaw_) + 5.0e-4 * kf_imu_dt_);
+    imu_edge.information(2, 2) = std::clamp(1.0 / imu_var, 20.0, 120.0);
+    graph_.addEdge(imu_edge);
+  }
+  kf_imu_dyaw_ = 0.0;
+  kf_imu_dt_ = 0.0;
+}
+
 void MapperCore::onImuGyro(double wz, double dt_s)
 {
   if (!std::isfinite(wz) || !std::isfinite(dt_s) || dt_s <= 0.0 || dt_s > 1.0) {
@@ -885,26 +908,7 @@ MapperUpdate MapperCore::processScanWithDelta(
   odom_edge.is_loop_closure = false;
   odom_edge.information = buildOdomEdgeInformation(prev_kf_pose, match_cov, cfg_);
   graph_.addEdge(odom_edge);
-  const double kf_imu_odom_diff =
-    std::abs(wrap_angle(kf_imu_dyaw_ - odom_edge.measurement.theta));
-  const bool imu_edge_consistent =
-    kf_imu_odom_diff <= std::max(0.08, 0.35 * std::abs(odom_edge.measurement.theta));
-  if (cfg_.use_imu && !imu_scale_fault_ && imu_edge_consistent &&
-    kf_imu_dt_ > 1e-4 && kf_imu_dt_ <= 10.0 && P4_(3, 3) <= 0.02)
-  {
-    PoseEdge2D imu_edge;
-    imu_edge.from_id = prev_kf_id;
-    imu_edge.to_id = kf_id;
-    imu_edge.measurement = Pose2(0.0, 0.0, wrap_angle(kf_imu_dyaw_));
-    imu_edge.is_loop_closure = false;
-    imu_edge.information = Eigen::Matrix3d::Zero();
-    const double imu_var = std::max(
-      1e-4, cfg_.imu_rot_var_per_rad * std::abs(kf_imu_dyaw_) + 5.0e-4 * kf_imu_dt_);
-    imu_edge.information(2, 2) = std::clamp(1.0 / imu_var, 20.0, 120.0);
-    graph_.addEdge(imu_edge);
-  }
-  kf_imu_dyaw_ = 0.0;
-  kf_imu_dt_ = 0.0;
+  maybeAddImuPoseEdge(prev_kf_id, kf_id, odom_edge.measurement.theta);
 
   // 4. 更新全部活跃子图（双活跃交叠机制）
   const ScanDescriptor kf_desc = computeScanDescriptor(scan);
