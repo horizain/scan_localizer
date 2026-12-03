@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include "scan_slam/mapper/mapper_core.hpp"
-#include "scan_slam/common/logging.hpp"
 
 #include <algorithm>
 #include <array>
@@ -216,6 +215,47 @@ void MapperCore::reset()
   keyframes_.clear();
   graph_.clear();
   ++map_version_;
+}
+
+void MapperCore::checkImuScaleAnomaly(
+  double scan_dyaw, double step_imu_dyaw, double step_imu_dt,
+  const Pose2 & eff_odom_delta, bool has_odom, double inlier_ratio,
+  std::uint32_t & fault_flags)
+{
+  if (!cfg_.use_imu || !cfg_.enable_imu_scale_guard || imu_scale_fault_) {
+    return;
+  }
+  const double abs_scan_dyaw = std::abs(scan_dyaw);
+  const bool odom_agrees = !has_odom || (
+    std::abs(eff_odom_delta.theta) >= 0.02 &&
+    std::abs(wrap_angle(scan_dyaw - eff_odom_delta.theta)) <=
+    0.35 * abs_scan_dyaw + 0.015);
+  const bool lidar_confident = has_odom || (inlier_ratio >= 0.65);
+  if (abs_scan_dyaw < 0.03 || !odom_agrees || !lidar_confident) {
+    return;
+  }
+  const double raw_ratio = step_imu_dyaw / scan_dyaw;
+  const double deb_ratio =
+    wrap_angle(step_imu_dyaw - gyro_bias_ * step_imu_dt) / scan_dyaw;
+  const bool raw_bad = (raw_ratio < 0.55 || raw_ratio > 1.65);
+  const bool deb_bad = (deb_ratio < 0.55 || deb_ratio > 1.65);
+  // 仅当陀螺零偏处于合理静态范围 (<=0.15 rad/s) 时允许去偏比例豁免，防止被尺度误差拉爆的假零偏掩盖异常
+  const bool bad_scale = raw_bad && (deb_bad || std::abs(gyro_bias_) > 0.15);
+  if (bad_scale) {
+    ++imu_scale_anomaly_streak_;
+    last_imu_scale_ratio_ = raw_ratio;
+    const int trip_n = has_odom ? 5 : 8;
+    if (imu_scale_anomaly_streak_ >= trip_n) {
+      imu_scale_fault_ = true;
+      gyro_bias_ = 0.0;
+      P4_(3, 3) = cfg_.gyro_bias_init_var;
+      kf_imu_dyaw_ = 0.0;
+      kf_imu_dt_ = 0.0;
+      fault_flags |= MapFaultFlag::kImuScaleAnomaly;
+    }
+  } else {
+    imu_scale_anomaly_streak_ = 0;
+  }
 }
 
 void MapperCore::onImuGyro(double wz, double dt_s)
@@ -797,42 +837,11 @@ MapperUpdate MapperCore::processScanWithDelta(
   out.match_accepted = match_ok;
   out.consecutive_match_failures = consecutive_match_failures_;
 
-  // IMU 陀螺尺度严重失配自检（例如满量程 LSB 错配导致 0.25x/4x 或符号反转）：
-  // 当激光旋转观测与轮式里程计一致确认发生显著旋转，但 IMU 角增量比例持续越界时自动熔断 IMU。
-  if (cfg_.use_imu && cfg_.enable_imu_scale_guard && !imu_scale_fault_ &&
-    has_raw_imu_step && match_ok)
-  {
+  if (has_raw_imu_step && match_ok) {
     const double scan_dyaw = wrap_angle((sm_to_world * mr.pose).theta - prev_pose.theta);
-    const double abs_scan_dyaw = std::abs(scan_dyaw);
-    const bool odom_agrees = !has_odom || (
-      std::abs(eff_odom_delta.theta) >= 0.02 &&
-      std::abs(wrap_angle(scan_dyaw - eff_odom_delta.theta)) <=
-      0.35 * abs_scan_dyaw + 0.015);
-    const bool lidar_confident = has_odom || (mr.inlier_ratio >= 0.65);
-    if (abs_scan_dyaw >= 0.03 && odom_agrees && lidar_confident) {
-      const double raw_ratio = step_imu_dyaw / scan_dyaw;
-      const double deb_ratio =
-        wrap_angle(step_imu_dyaw - gyro_bias_ * step_imu_dt) / scan_dyaw;
-      const bool raw_bad = (raw_ratio < 0.55 || raw_ratio > 1.65);
-      const bool deb_bad = (deb_ratio < 0.55 || deb_ratio > 1.65);
-      // 仅当陀螺零偏处于合理静态范围 (<=0.15 rad/s) 时允许去偏比例豁免，防止被尺度误差拉爆的假零偏掩盖异常
-      const bool bad_scale = raw_bad && (deb_bad || std::abs(gyro_bias_) > 0.15);
-      if (bad_scale) {
-        ++imu_scale_anomaly_streak_;
-        last_imu_scale_ratio_ = raw_ratio;
-        const int trip_n = has_odom ? 5 : 8;
-        if (imu_scale_anomaly_streak_ >= trip_n) {
-          imu_scale_fault_ = true;
-          gyro_bias_ = 0.0;
-          P4_(3, 3) = cfg_.gyro_bias_init_var;
-          kf_imu_dyaw_ = 0.0;
-          kf_imu_dt_ = 0.0;
-          out.fault_flags |= MapFaultFlag::kImuScaleAnomaly;
-        }
-      } else {
-        imu_scale_anomaly_streak_ = 0;
-      }
-    }
+    checkImuScaleAnomaly(
+      scan_dyaw, step_imu_dyaw, step_imu_dt,
+      eff_odom_delta, has_odom, mr.inlier_ratio, out.fault_flags);
   }
 
   current_pose_ = est_world;

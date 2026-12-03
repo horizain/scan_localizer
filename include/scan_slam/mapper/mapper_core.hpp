@@ -387,6 +387,10 @@ private:
   bool has_last_odom_{false};
 
   void resetPoseCovarianceKeepBias();
+  void checkImuScaleAnomaly(
+    double scan_dyaw, double step_imu_dyaw, double step_imu_dt,
+    const Pose2 & eff_odom_delta, bool has_odom, double inlier_ratio,
+    std::uint32_t & fault_flags);
 
   // IMU 航向增量累积与 4D 各向异性 EKF [x, y, theta, b_g]
   double imu_dyaw_{0.0};

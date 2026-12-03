@@ -180,7 +180,7 @@ private:
   std::vector<std::uint8_t> miss_count_;       // 活跃期单格自由空间穿透计数（按帧去重，冻结后释放）
   std::vector<std::uint8_t> hit_streak_;       // 活跃期连续命中帧计数（用于恢复真实墙体，冻结后释放）
   std::vector<std::uint16_t> hit_scan_stamp_;  // 活跃期帧内命中去重邮戳（冻结后释放）
-  std::vector<std::uint16_t> miss_scan_stamp_; // 活跃期帧内穿透去重邮戳（冻结后释放）
+  std::vector<std::uint16_t> miss_scan_stamp_;  // 活跃期帧内穿透去重邮戳（冻结后释放）
   std::vector<float> tsdf_;            // 活跃期连续 2D TSDF 有符号距离 (m)，冻结后释放
   std::vector<float> tsdf_w_;          // 活跃期 TSDF 融合权重（0 表示未观测），冻结后释放
   std::vector<std::int8_t> tsdf_i8_;   // 冻结后保留的 1B/格量化 TSDF（供后端 MapField 亚像素精修）
