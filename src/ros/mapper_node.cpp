@@ -128,6 +128,12 @@ void MapperNode::declareParameters()
   declare_parameter<bool>("enable_active_shedding", true);
   declare_parameter<bool>("governor_enable_external_monitor", true);
   declare_parameter<std::string>("blackbox_output_dir", "/tmp/scan_mapper_blackbox");
+  declare_parameter<bool>("auto_record_enabled", true);
+  declare_parameter<std::string>("auto_record_dir", "/tmp/scan_mapper_recordings");
+  declare_parameter<int>("auto_record_max_files", 5);
+  declare_parameter<int>("auto_record_max_file_mb", 128);
+  declare_parameter<int>("auto_record_max_total_mb", 512);
+  declare_parameter<bool>("auto_record_compress_rotated", true);
   declare_parameter<bool>("enable_tilt_projection", false);
   declare_parameter<double>("imu_bias_alpha", 0.08);
   declare_parameter<double>("odom_timeout", 1.0);
@@ -229,6 +235,15 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
     get_parameter("governor_enable_external_monitor").as_bool();
   cfg.blackbox.output_dir = get_parameter("blackbox_output_dir").as_string();
   cfg.blackbox.role = "mapper";
+  cfg.auto_record.enabled = get_parameter("auto_record_enabled").as_bool();
+  cfg.auto_record.output_dir = get_parameter("auto_record_dir").as_string();
+  cfg.auto_record.max_files = static_cast<std::size_t>(
+    std::max<int64_t>(0, get_parameter("auto_record_max_files").as_int()));
+  cfg.auto_record.max_file_mb = static_cast<std::size_t>(
+    std::max<int64_t>(0, get_parameter("auto_record_max_file_mb").as_int()));
+  cfg.auto_record.max_total_mb = static_cast<std::size_t>(
+    std::max<int64_t>(0, get_parameter("auto_record_max_total_mb").as_int()));
+  cfg.auto_record.compress_rotated = get_parameter("auto_record_compress_rotated").as_bool();
   cfg.core.enable_tilt_projection = get_parameter("enable_tilt_projection").as_bool();
   cfg.core.imu_bias_alpha = get_parameter("imu_bias_alpha").as_double();
   cfg.odom_timeout_s = get_parameter("odom_timeout").as_double();

@@ -25,3 +25,11 @@
 
     # 本机 UDS 旁路控制面（0600 权限，供 tools/scan_slam_ctl.py 现场排障与录制）
     control_socket_path: "/tmp/scan_slam_mapper.sock"
+
+    # 建图数据默认自动录制（SLOCRAW1 无损原始+算法流，滚动保留最近 5 个数据包）
+    auto_record_enabled: true
+    auto_record_dir: "/var/log/scan_mapper/recordings"
+    auto_record_max_files: 5
+    auto_record_max_file_mb: 128
+    auto_record_max_total_mb: 512
+    auto_record_compress_rotated: true

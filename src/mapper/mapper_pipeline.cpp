@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 #include <filesystem>
 #include <iomanip>
 #include <sstream>
@@ -26,6 +27,97 @@
 
 namespace sloc
 {
+
+
+namespace
+{
+
+std::atomic<std::uint64_t> g_auto_rec_seq{0};
+
+bool is_mapper_recording_file(const std::string & fname)
+{
+  return fname.compare(0, 7, "mapper_") == 0 &&
+         fname.find(".slocraw") != std::string::npos;
+}
+
+void enforce_auto_record_quota(
+  const std::string & dir_path,
+  std::size_t max_files_after_new,
+  std::size_t max_total_mb)
+{
+  if (max_files_after_new == 0u && max_total_mb == 0u) {
+    return;
+  }
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (!fs::exists(dir_path, ec) || !fs::is_directory(dir_path, ec)) {
+    return;
+  }
+  struct Entry
+  {
+    fs::path path;
+    std::uint64_t bytes{0u};
+  };
+  std::vector<Entry> files;
+  std::uint64_t total_bytes = 0u;
+  for (const auto & ent : fs::directory_iterator(dir_path, ec)) {
+    if (ec) {return;}
+    if (!ent.is_regular_file(ec)) {continue;}
+    const std::string fname = ent.path().filename().string();
+    if (!is_mapper_recording_file(fname)) {continue;}
+    std::uint64_t sz = fs::file_size(ent.path(), ec);
+    if (ec) {sz = 0u;}
+    files.push_back({ent.path(), sz});
+    total_bytes += sz;
+  }
+  // 文件名含零填充时间戳与单调序号，字典序即严格创建先后顺序
+  std::sort(
+    files.begin(), files.end(),
+    [](const Entry & a, const Entry & b) {return a.path < b.path;});
+
+  const std::size_t max_existing = (max_files_after_new > 0u) ? (max_files_after_new - 1u) : 0u;
+  const std::uint64_t max_total_bytes = static_cast<std::uint64_t>(max_total_mb) * 1024u * 1024u;
+  std::size_t idx = 0u;
+  while (idx < files.size()) {
+    const std::size_t remain = files.size() - idx;
+    const bool over_files = (max_files_after_new > 0u && remain > max_existing);
+    const bool over_bytes = (max_total_bytes > 0u && total_bytes > max_total_bytes);
+    if (!over_files && !over_bytes) {
+      break;
+    }
+    fs::remove(files[idx].path, ec);
+    total_bytes = (total_bytes >= files[idx].bytes) ? (total_bytes - files[idx].bytes) : 0u;
+    ++idx;
+  }
+}
+
+std::string make_auto_record_filepath(const std::string & dir_path)
+{
+  const auto now = std::chrono::system_clock::now();
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+    now.time_since_epoch()).count() % 1000;
+  const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+  std::tm tm_buf{};
+#ifdef __unix__
+  ::localtime_r(&tt, &tm_buf);
+#else
+  tm_buf = *std::localtime(&tt);
+#endif
+  const std::uint64_t seq = g_auto_rec_seq.fetch_add(1u, std::memory_order_relaxed) % 10000u;
+  std::ostringstream oss;
+  oss << "mapper_"
+      << std::setw(4) << std::setfill('0') << (tm_buf.tm_year + 1900)
+      << std::setw(2) << std::setfill('0') << (tm_buf.tm_mon + 1)
+      << std::setw(2) << std::setfill('0') << tm_buf.tm_mday << "_"
+      << std::setw(2) << std::setfill('0') << tm_buf.tm_hour
+      << std::setw(2) << std::setfill('0') << tm_buf.tm_min
+      << std::setw(2) << std::setfill('0') << tm_buf.tm_sec << "_"
+      << std::setw(3) << std::setfill('0') << std::max<std::int64_t>(0, ms) << "_"
+      << std::setw(4) << std::setfill('0') << seq << ".slocraw";
+  return (std::filesystem::path(dir_path) / oss.str()).string();
+}
+
+}  // namespace
 
 MapperPipeline::MapperPipeline(MapperPipelineConfig cfg)
 : cfg_(std::move(cfg)),
@@ -46,9 +138,28 @@ MapperPipeline::MapperPipeline(MapperPipelineConfig cfg)
          << ",\"rapid_rot_guard\":" << cfg_.core.rapid_rot_write_guard_rad << "}";
     blackbox_->set_config_json(coss.str());
   }
+  if (cfg_.auto_record.enabled && !cfg_.auto_record.output_dir.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(cfg_.auto_record.output_dir, ec);
+    if (!ec) {
+      enforce_auto_record_quota(
+        cfg_.auto_record.output_dir,
+        cfg_.auto_record.max_files,
+        cfg_.auto_record.max_total_mb);
+      const std::string rec_path = make_auto_record_filepath(cfg_.auto_record.output_dir);
+      std::string rec_err;
+      const std::size_t max_bytes = cfg_.auto_record.max_file_mb * 1024u * 1024u;
+      const std::size_t max_rot = (cfg_.auto_record.max_files > 0u) ?
+        cfg_.auto_record.max_files : 5u;
+      (void)start_recording(
+        rec_path, rec_err, max_bytes, max_rot, cfg_.auto_record.compress_rotated);
+    }
+  }
   if (cfg_.enable_resource_governor) {
+    const std::string & watch_dir = (cfg_.blackbox.enabled && !cfg_.blackbox.output_dir.empty()) ?
+      cfg_.blackbox.output_dir : cfg_.auto_record.output_dir;
     cfg_.governor.disk_watch_path = resolve_disk_watch_path(
-      cfg_.governor.disk_watch_path, cfg_.blackbox.output_dir);
+      cfg_.governor.disk_watch_path, watch_dir);
     governor_ = std::make_unique<gov::ResourceGovernor>(cfg_.governor);
     wire_pipeline_governor(
       *governor_, FaultSource::kMapper, governor_shed_level_, latest_scan_stamp_s_,
