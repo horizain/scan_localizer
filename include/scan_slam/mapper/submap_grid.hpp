@@ -49,6 +49,12 @@ struct SubmapConfig
   double tsdf_trunc_m{0.15};      // 2D 连续 TSDF 截断带宽 (m)，解耦分辨率与捕获盆
   bool use_tsdf_matching{true};   // 活跃子图前端配准是否启用连续 TSDF 亚栅格精修
   bool use_intensity_layer{false};  // 是否按需构建轻量 2D 反射强度层（默认关闭零开销）
+  // 高动态场景建图去鬼影（基于多帧自由空间穿透与命中/穿透一致性）
+  bool enable_dynamic_filter{true};       // 默认开启：抑制并净化移动行人/叉车鬼影
+  int dynamic_free_miss_min{4};           // 已确认空闲栅格最少穿透次数（在线抑制动态命中）
+  int dynamic_carve_miss_min{5};          // 冻结/导出净化鬼影所需最少穿透次数
+  double dynamic_min_static_ratio{0.25};  // 静态障碍最低命中占比 hit/(hit+miss)
+  double dynamic_hit_weight{0.20};        // 落入已确认空闲区的疑似动态点命中降权系数
 };
 
 class SubmapGrid
@@ -74,6 +80,7 @@ public:
   int id() const {return id_;}
   const Pose2 & anchorPose() const {return anchor_pose_;}
   int numInserts() const {return num_inserts_;}
+  std::uint64_t dynamicPointsFiltered() const {return dynamic_points_filtered_;}
   bool empty() const {return width_ == 0 || height_ == 0;}
   int width() const {return width_;}
   int height() const {return height_;}
@@ -145,7 +152,8 @@ private:
   static double logOddsToProb(float l);
 
   void ensureBounds(double min_wx, double min_wy, double max_wx, double max_wy);
-  void updateCell(int ix, int iy, float delta_l);
+  void updateCell(int ix, int iy, float delta_l, bool count_obs = true);
+  bool isDynamicGhostCell(std::size_t idx) const;
   void updateTsdfCell(int ix, int iy, float sd_m, float weight);
   void traceRay(int x0, int y0, int x1, int y1);
   void updateRayTsdf(double ox, double oy, double hx, double hy);
@@ -166,11 +174,14 @@ private:
   std::vector<float> log_odds_;
   std::vector<std::uint8_t> prob_u8_;  // 量化概率缓存 [0..254]（255 表示未观测，冻结后唯一保留）
   std::vector<std::uint8_t> observed_;
+  std::vector<std::uint8_t> hit_count_;   // 活跃期单格命中计数（0..255，冻结后释放）
+  std::vector<std::uint8_t> miss_count_;  // 活跃期单格自由空间穿透计数（0..255，冻结后释放）
   std::vector<float> tsdf_;            // 活跃期连续 2D TSDF 有符号距离 (m)，冻结后释放
   std::vector<float> tsdf_w_;          // 活跃期 TSDF 融合权重（0 表示未观测），冻结后释放
   std::vector<std::int8_t> tsdf_i8_;   // 冻结后保留的 1B/格量化 TSDF（供后端 MapField 亚像素精修）
   bool compressed_{false};
   int num_inserts_{0};
+  std::uint64_t dynamic_points_filtered_{0};
 
   bool finished_{false};
   std::shared_ptr<MapField> frozen_field_;

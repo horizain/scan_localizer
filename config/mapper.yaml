@@ -73,6 +73,7 @@ scan_mapper:
     loop_max_edges_per_check: 2
     loop_map_resolution_m: 0.05
     max_cached_loop_fields: 32
+    enable_dynamic_filter: true
     final_map_reproject: false
     loop_worker_cpu_affinity: []
     loop_worker_nice: 10

@@ -7,6 +7,7 @@
     enable_bond: true
 
     # 建图质量与防错台护栏
+    enable_dynamic_filter: true
     final_map_reproject: true
     scan_timeout: 2.0
 
