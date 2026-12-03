@@ -412,3 +412,45 @@ TEST(SubmapGridTest, DynamicFilterRecoversLaterDiscoveredWallAndPreservesFoamWal
   const int fiy = static_cast<int>(std::floor((0.025 - g_foam.origin_y) / g_foam.resolution));
   EXPECT_EQ(g_foam.cells[static_cast<std::size_t>(fiy) * g_foam.width + fix], 100);
 }
+
+TEST(SubmapGridTest, FreeRayCapPreservesCorridorWallAndMinHitsFiltersFarGhost)
+{
+  SubmapConfig cfg;
+  cfg.resolution = 0.05;
+  cfg.max_ray_range = 25.0;
+  cfg.max_free_ray_range = 8.0;
+  cfg.enable_dynamic_filter = false;
+  cfg.min_occ_hits = 2;
+  SubmapGrid sm(0, Pose2{0.0, 0.0, 0.0}, cfg);
+
+  // 先在 x=12.025m 处近距（从 x=10m 处）连续 3 帧建立长走廊墙体
+  Scan close_wall;
+  close_wall.points.emplace_back(2.025, 0.025);
+  for (int i = 0; i < 3; ++i) {
+    sm.insertScan(Pose2{10.0, 0.0, 0.0}, close_wall);
+  }
+  EXPECT_GT(sm.probabilityAtWorld(12.025, 0.025), 0.70);
+
+  // 从 0m 处发射 18m 远距掠射射线穿过 x=12.025m：因自由空间截断于 8m，不应擦除 12m 处的走廊墙
+  Scan far_grazing;
+  far_grazing.points.emplace_back(18.025, 0.025);
+  for (int i = 0; i < 10; ++i) {
+    sm.insertScan(Pose2{0.0, 0.0, 0.0}, far_grazing);
+  }
+  EXPECT_GT(sm.probabilityAtWorld(12.025, 0.025), 0.70);
+
+  // 单帧偶发远距飞点 (14.025, 1.025) 仅命中 1 次，在 min_occ_hits=2 下导出时不应成为重影障碍
+  Scan single_ghost;
+  single_ghost.points.emplace_back(14.025, 1.025);
+  sm.insertScan(Pose2{0.0, 0.0, 0.0}, single_ghost);
+
+  const OccupancyGrid g = sm.toOccupancyGrid();
+  auto cell_at = [&](double wx, double wy) -> int {
+      const int ix = static_cast<int>(std::floor((wx - g.origin_x) / g.resolution));
+      const int iy = static_cast<int>(std::floor((wy - g.origin_y) / g.resolution));
+      if (ix < 0 || iy < 0 || ix >= g.width || iy >= g.height) {return -99;}
+      return static_cast<int>(g.cells[static_cast<std::size_t>(iy) * g.width + ix]);
+    };
+  EXPECT_EQ(cell_at(12.025, 0.025), 100);
+  EXPECT_NE(cell_at(14.025, 1.025), 100);
+}
