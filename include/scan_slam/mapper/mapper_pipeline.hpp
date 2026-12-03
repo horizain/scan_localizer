@@ -242,6 +242,7 @@ private:
   ControlIpcServer control_ipc_{};
   std::atomic<int> governor_shed_level_{0};
   std::unique_ptr<gov::ResourceGovernor> governor_;
+  std::atomic<double> latest_scan_stamp_s_{0.0};
 };
 
 }  // namespace sloc

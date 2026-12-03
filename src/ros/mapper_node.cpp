@@ -124,6 +124,8 @@ void MapperNode::declareParameters()
   declare_parameter<bool>("governor_dry_run", false);
   declare_parameter<int>("governor_interval_ms", 1000);
   declare_parameter<bool>("governor_only_current_process", true);
+  declare_parameter<bool>("enable_active_shedding", true);
+  declare_parameter<bool>("governor_enable_external_monitor", true);
   declare_parameter<std::string>("blackbox_output_dir", "/tmp/scan_mapper_blackbox");
   declare_parameter<bool>("enable_tilt_projection", false);
   declare_parameter<double>("imu_bias_alpha", 0.08);
@@ -220,6 +222,9 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
     static_cast<int>(get_parameter("governor_interval_ms").as_int());
   cfg.governor.only_current_process =
     get_parameter("governor_only_current_process").as_bool();
+  cfg.enable_active_shedding = get_parameter("enable_active_shedding").as_bool();
+  cfg.governor.enable_external_monitor =
+    get_parameter("governor_enable_external_monitor").as_bool();
   cfg.blackbox.output_dir = get_parameter("blackbox_output_dir").as_string();
   cfg.blackbox.role = "mapper";
   cfg.core.enable_tilt_projection = get_parameter("enable_tilt_projection").as_bool();

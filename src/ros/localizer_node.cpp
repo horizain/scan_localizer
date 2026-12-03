@@ -127,6 +127,8 @@ PipelineConfig LocalizerNode::buildPipelineConfigLocked() const
   pcfg.governor.dry_run = governor_dry_run_;
   pcfg.governor.interval_ms = governor_interval_ms_;
   pcfg.governor.only_current_process = governor_only_current_process_;
+  pcfg.enable_active_shedding = enable_active_shedding_;
+  pcfg.governor.enable_external_monitor = governor_enable_external_monitor_;
   pcfg.blackbox.output_dir = blackbox_output_dir_;
   pcfg.pose_persist_path = pose_persist_path_;
   pcfg.pose_persist_interval_s = pose_persist_interval_s_;

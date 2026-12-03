@@ -14,13 +14,23 @@
 
 #include "scan_slam/governor/proc_monitor.hpp"
 
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <thread>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 #include <utility>
 
 namespace sloc::gov
@@ -50,6 +60,35 @@ std::string read_first_line_trimmed(const std::filesystem::path & p)
   return line;
 }
 
+std::string read_cmdline_trimmed(const std::filesystem::path & p, std::size_t max_len = 96u)
+{
+  std::ifstream ifs(p, std::ios::binary);
+  if (!ifs.is_open()) {return "";}
+  std::string raw(max_len, '\0');
+  ifs.read(raw.data(), static_cast<std::streamsize>(max_len));
+  const auto got = static_cast<std::size_t>(std::max<std::streamsize>(0, ifs.gcount()));
+  raw.resize(got);
+  std::string out;
+  out.reserve(got);
+  bool prev_space = true;
+  for (char c : raw) {
+    const unsigned char uc = static_cast<unsigned char>(c);
+    if (c == '\0' || c == '\n' || c == '\r' || c == '\t' || c == ' ') {
+      if (!prev_space) {
+        out.push_back(' ');
+        prev_space = true;
+      }
+    } else if (uc >= 0x20u && uc < 0x7Fu) {
+      out.push_back(c);
+      prev_space = false;
+    }
+  }
+  while (!out.empty() && out.back() == ' ') {
+    out.pop_back();
+  }
+  return out;
+}
+
 double read_vm_rss_mb(const std::filesystem::path & status_path)
 {
   std::ifstream ifs(status_path);
@@ -65,8 +104,10 @@ double read_vm_rss_mb(const std::filesystem::path & status_path)
   return 0.0;
 }
 
-bool read_thread_cpu_ticks(
-  const std::filesystem::path & stat_path, std::uint64_t & ticks_out)
+bool read_thread_stat(
+  const std::filesystem::path & stat_path,
+  std::uint64_t & ticks_out,
+  char & state_out)
 {
   std::ifstream ifs(stat_path);
   if (!ifs.is_open()) {return false;}
@@ -75,14 +116,24 @@ bool read_thread_cpu_ticks(
   const auto rparen = line.rfind(')');
   if (rparen == std::string::npos || rparen + 2 >= line.size()) {return false;}
   std::istringstream iss(line.substr(rparen + 2));
-  // After ") ": field 3 is state, field 14 is utime (index 11), field 15 is stime (index 12)
+  // After ") ": index 0 is state, index 11 is utime, index 12 is stime
   std::string tok;
   std::uint64_t utime = 0;
   std::uint64_t stime = 0;
+  state_out = '?';
   for (int idx = 0; idx <= 12; ++idx) {
     if (!(iss >> tok)) {return false;}
-    if (idx == 11) {utime = std::stoull(tok);}
-    if (idx == 12) {stime = std::stoull(tok);}
+    if (idx == 0 && !tok.empty()) {
+      state_out = tok[0];
+    } else if (idx == 11) {
+      char * endp = nullptr;
+      utime = std::strtoull(tok.c_str(), &endp, 10);
+      if (endp == tok.c_str()) {return false;}
+    } else if (idx == 12) {
+      char * endp = nullptr;
+      stime = std::strtoull(tok.c_str(), &endp, 10);
+      if (endp == tok.c_str()) {return false;}
+    }
   }
   ticks_out = utime + stime;
   return true;
@@ -101,13 +152,20 @@ bool matches_any(
 
 }  // namespace
 
-ProcMonitor::ProcMonitor(std::string proc_root, std::string thermal_root)
-: proc_root_(std::move(proc_root)), thermal_root_(std::move(thermal_root))
+ProcMonitor::ProcMonitor(
+  std::string proc_root,
+  std::string thermal_root,
+  std::string sysfs_cpu_root,
+  std::string disk_watch_path)
+: proc_root_(std::move(proc_root)),
+  thermal_root_(std::move(thermal_root)),
+  sysfs_cpu_root_(std::move(sysfs_cpu_root)),
+  disk_watch_path_(std::move(disk_watch_path))
 {
 }
 
 bool ProcMonitor::read_total_cpu_ticks(
-  std::uint64_t & total, std::uint64_t & idle) const
+  std::uint64_t & total, std::uint64_t & idle, std::uint64_t & iowait) const
 {
   std::ifstream ifs(std::filesystem::path(proc_root_) / "stat");
   if (!ifs.is_open()) {return false;}
@@ -123,7 +181,8 @@ bool ProcMonitor::read_total_cpu_ticks(
   for (int i = 0; i < count; ++i) {
     total += vals[i];
   }
-  idle = vals[3] + (count > 4 ? vals[4] : 0u);
+  iowait = (count > 4) ? vals[4] : 0u;
+  idle = vals[3] + iowait;
   return true;
 }
 
@@ -154,29 +213,223 @@ double ProcMonitor::read_max_thermal_c(bool & valid) const
   return valid ? max_c : 0.0;
 }
 
+double ProcMonitor::read_min_cpu_freq_ratio(bool & valid) const
+{
+  namespace fs = std::filesystem;
+  valid = false;
+  double min_ratio = 1.0;
+  std::error_code ec;
+  if (!fs::exists(sysfs_cpu_root_, ec) || !fs::is_directory(sysfs_cpu_root_, ec)) {
+    return 1.0;
+  }
+  for (const auto & entry : fs::directory_iterator(sysfs_cpu_root_, ec)) {
+    if (!entry.is_directory(ec)) {continue;}
+    const std::string name = entry.path().filename().string();
+    if (name.size() <= 3 || name.compare(0, 3, "cpu") != 0 || !is_all_digits(name.substr(3))) {
+      continue;
+    }
+    const fs::path cpufreq = entry.path() / "cpufreq";
+    std::ifstream cur_ifs(cpufreq / "scaling_cur_freq");
+    std::ifstream max_ifs(cpufreq / "cpuinfo_max_freq");
+    double cur_khz = 0.0;
+    double max_khz = 0.0;
+    if (cur_ifs.is_open() && max_ifs.is_open() && (cur_ifs >> cur_khz) && (max_ifs >> max_khz)) {
+      if (cur_khz > 0.0 && max_khz > 0.0) {
+        const double ratio = std::clamp(cur_khz / max_khz, 0.0, 1.0);
+        min_ratio = valid ? std::min(min_ratio, ratio) : ratio;
+        valid = true;
+      }
+    }
+  }
+  return valid ? min_ratio : 1.0;
+}
+
+double ProcMonitor::read_psi_some10(const std::string & resource) const
+{
+  const auto p = std::filesystem::path(proc_root_) / "pressure" / resource;
+  std::ifstream ifs(p);
+  if (!ifs.is_open()) {return 0.0;}
+  std::string line;
+  while (std::getline(ifs, line)) {
+    if (line.compare(0, 5, "some ") == 0) {
+      const auto pos = line.find("avg10=");
+      if (pos != std::string::npos) {
+        std::istringstream iss(line.substr(pos + 6));
+        double val = 0.0;
+        if (iss >> val && std::isfinite(val)) {
+          return std::clamp(val, 0.0, 100.0);
+        }
+      }
+    }
+  }
+  return 0.0;
+}
+
+void ProcMonitor::read_meminfo(
+  double & total_mb, double & avail_mb, double & swap_used_mb) const
+{
+  total_mb = 0.0;
+  avail_mb = 0.0;
+  swap_used_mb = 0.0;
+  std::ifstream ifs(std::filesystem::path(proc_root_) / "meminfo");
+  if (!ifs.is_open()) {return;}
+  double swap_total_kb = 0.0;
+  double swap_free_kb = 0.0;
+  bool got_total = false;
+  bool got_avail = false;
+  bool got_st = false;
+  bool got_sf = false;
+  std::string line;
+  while (std::getline(ifs, line)) {
+    if (line.compare(0, 9, "MemTotal:") == 0) {
+      std::istringstream iss(line.substr(9));
+      double kb = 0.0;
+      if (iss >> kb) {
+        total_mb = kb / 1024.0;
+        got_total = true;
+      }
+    } else if (line.compare(0, 13, "MemAvailable:") == 0) {
+      std::istringstream iss(line.substr(13));
+      double kb = 0.0;
+      if (iss >> kb) {
+        avail_mb = kb / 1024.0;
+        got_avail = true;
+      }
+    } else if (line.compare(0, 10, "SwapTotal:") == 0) {
+      std::istringstream iss(line.substr(10));
+      if (iss >> swap_total_kb) {got_st = true;}
+    } else if (line.compare(0, 9, "SwapFree:") == 0) {
+      std::istringstream iss(line.substr(9));
+      if (iss >> swap_free_kb) {got_sf = true;}
+    }
+    if (got_total && got_avail && got_st && got_sf) {
+      break;
+    }
+  }
+  if (got_st && got_sf && swap_total_kb >= swap_free_kb) {
+    swap_used_mb = (swap_total_kb - swap_free_kb) / 1024.0;
+  }
+}
+
+bool ProcMonitor::read_pgmajfault(std::uint64_t & out_val) const
+{
+  std::ifstream ifs(std::filesystem::path(proc_root_) / "vmstat");
+  if (!ifs.is_open()) {return false;}
+  std::string key;
+  std::uint64_t val = 0u;
+  while (ifs >> key >> val) {
+    if (key == "pgmajfault") {
+      out_val = val;
+      return true;
+    }
+  }
+  return false;
+}
+
+double ProcMonitor::read_loadavg_1m() const
+{
+  std::ifstream ifs(std::filesystem::path(proc_root_) / "loadavg");
+  if (!ifs.is_open()) {return 0.0;}
+  double v = 0.0;
+  if (ifs >> v && std::isfinite(v) && v >= 0.0) {
+    return v;
+  }
+  return 0.0;
+}
+
+bool ProcMonitor::read_disk_free_mb(double & out_mb) const
+{
+  out_mb = 0.0;
+  if (disk_watch_path_.empty()) {return false;}
+  struct statvfs st {};
+  if (::statvfs(disk_watch_path_.c_str(), &st) != 0) {
+    return false;
+  }
+  const double bytes = static_cast<double>(st.f_bavail) * static_cast<double>(st.f_frsize);
+  if (!std::isfinite(bytes) || bytes < 0.0) {return false;}
+  out_mb = bytes / (1024.0 * 1024.0);
+  return true;
+}
+
+double ProcMonitor::measure_clock_jump_ms()
+{
+  struct timespec rt {};
+  struct timespec mono {};
+  if (::clock_gettime(CLOCK_REALTIME, &rt) != 0 ||
+    ::clock_gettime(CLOCK_MONOTONIC, &mono) != 0)
+  {
+    return 0.0;
+  }
+  const double rt_s = static_cast<double>(rt.tv_sec) + static_cast<double>(rt.tv_nsec) * 1e-9;
+  const double mono_s = static_cast<double>(mono.tv_sec) +
+    static_cast<double>(mono.tv_nsec) * 1e-9;
+  const double offset = rt_s - mono_s;
+  double jump_ms = 0.0;
+  if (has_prev_rt_mono_offset_) {
+    jump_ms = std::abs(offset - prev_rt_mono_offset_s_) * 1000.0;
+  }
+  prev_rt_mono_offset_s_ = offset;
+  has_prev_rt_mono_offset_ = true;
+  return std::isfinite(jump_ms) ? jump_ms : 0.0;
+}
+
+void ProcMonitor::read_system_health(double now_s, SystemHealthMetrics & out)
+{
+  out.stamp_s = now_s;
+  out.max_temp_c = read_max_thermal_c(out.temp_valid);
+  out.cpu_freq_ratio = read_min_cpu_freq_ratio(out.cpu_freq_valid);
+
+  std::uint64_t total = 0;
+  std::uint64_t idle = 0;
+  std::uint64_t iowait = 0;
+  if (read_total_cpu_ticks(total, idle, iowait)) {
+    if (has_prev_sys_ && total > prev_total_ticks_) {
+      const std::uint64_t dtot = total - prev_total_ticks_;
+      const std::uint64_t didle =
+        (idle >= prev_idle_ticks_) ? (idle - prev_idle_ticks_) : 0u;
+      const std::uint64_t diow =
+        (iowait >= prev_iowait_ticks_) ? (iowait - prev_iowait_ticks_) : 0u;
+      const double busy = static_cast<double>(dtot > didle ? (dtot - didle) : 0u);
+      out.system_cpu_pct = std::clamp(
+        100.0 * busy / static_cast<double>(dtot), 0.0, 100.0);
+      out.iowait_pct = std::clamp(
+        100.0 * static_cast<double>(diow) / static_cast<double>(dtot), 0.0, 100.0);
+    }
+    prev_total_ticks_ = total;
+    prev_idle_ticks_ = idle;
+    prev_iowait_ticks_ = iowait;
+    has_prev_sys_ = true;
+  }
+
+  out.psi_cpu_some10 = read_psi_some10("cpu");
+  out.psi_mem_some10 = read_psi_some10("memory");
+  out.psi_io_some10 = read_psi_some10("io");
+  read_meminfo(out.mem_total_mb, out.mem_available_mb, out.swap_used_mb);
+
+  std::uint64_t pgmaj = 0u;
+  if (read_pgmajfault(pgmaj)) {
+    if (has_prev_pgmajfault_ && pgmaj >= prev_pgmajfault_) {
+      out.pgmajfault_delta = pgmaj - prev_pgmajfault_;
+    }
+    prev_pgmajfault_ = pgmaj;
+    has_prev_pgmajfault_ = true;
+  }
+
+  out.loadavg_1m = read_loadavg_1m();
+  out.disk_valid = read_disk_free_mb(out.disk_free_mb);
+  out.clock_jump_ms = measure_clock_jump_ms();
+}
+
 SystemSnapshot ProcMonitor::sample(
   double now_s, const std::vector<std::string> & match_patterns, int target_pid)
 {
   namespace fs = std::filesystem;
   SystemSnapshot snap;
   snap.stamp_s = now_s;
-  snap.max_temp_c = read_max_thermal_c(snap.temp_valid);
-
-  std::uint64_t total = 0;
-  std::uint64_t idle = 0;
-  if (read_total_cpu_ticks(total, idle)) {
-    if (has_prev_sys_ && total > prev_total_ticks_) {
-      const std::uint64_t dtot = total - prev_total_ticks_;
-      const std::uint64_t didle =
-        (idle >= prev_idle_ticks_) ? (idle - prev_idle_ticks_) : 0u;
-      const double busy = static_cast<double>(dtot > didle ? (dtot - didle) : 0u);
-      snap.system_cpu_pct = std::clamp(
-        100.0 * busy / static_cast<double>(dtot), 0.0, 100.0);
-    }
-    prev_total_ticks_ = total;
-    prev_idle_ticks_ = idle;
-    has_prev_sys_ = true;
-  }
+  read_system_health(now_s, snap.health);
+  snap.system_cpu_pct = snap.health.system_cpu_pct;
+  snap.max_temp_c = snap.health.max_temp_c;
+  snap.temp_valid = snap.health.temp_valid;
 
   const double dt_s = (prev_stamp_s_ > 0.0 && now_s > prev_stamp_s_) ?
     (now_s - prev_stamp_s_) : 0.0;
@@ -201,54 +454,254 @@ SystemSnapshot ProcMonitor::sample(
     }
   }
   for (const auto & ppath : candidate_pids) {
-    {
-      const std::string pid_str = ppath.filename().string();
-      const int pid = std::stoi(pid_str);
-      const std::string pcomm = read_first_line_trimmed(ppath / "comm");
-      if (pcomm.empty()) {continue;}
-      const bool proc_matched = matches_any(pcomm, match_patterns);
+    const std::string pid_str = ppath.filename().string();
+    const int pid = std::stoi(pid_str);
+    const std::string pcomm = read_first_line_trimmed(ppath / "comm");
+    if (pcomm.empty()) {continue;}
+    const bool proc_matched = matches_any(pcomm, match_patterns);
 
-      ProcessSample ps;
-      ps.pid = pid;
-      ps.comm = pcomm;
+    ProcessSample ps;
+    ps.pid = pid;
+    ps.comm = pcomm;
 
-      const fs::path task_dir = ppath / "task";
-      if (fs::exists(task_dir, ec) && fs::is_directory(task_dir, ec)) {
-        for (const auto & tentry : fs::directory_iterator(task_dir, ec)) {
-          if (!tentry.is_directory(ec)) {continue;}
-          const std::string tid_str = tentry.path().filename().string();
-          if (!is_all_digits(tid_str)) {continue;}
-          const int tid = std::stoi(tid_str);
-          const std::string tcomm = read_first_line_trimmed(tentry.path() / "comm");
-          if (!proc_matched && !matches_any(tcomm, match_patterns)) {continue;}
-          ThreadSample ts;
-          ts.pid = pid;
-          ts.tid = tid;
-          ts.proc_comm = pcomm;
-          ts.thread_comm = tcomm.empty() ? pcomm : tcomm;
-          if (read_thread_cpu_ticks(tentry.path() / "stat", ts.cpu_ticks)) {
-            next_ticks[tid] = ts.cpu_ticks;
-            auto it = prev_thread_ticks_.find(tid);
-            if (it != prev_thread_ticks_.end() && dt_s > 0.0 &&
-              ts.cpu_ticks >= it->second)
-            {
-              const double dticks = static_cast<double>(ts.cpu_ticks - it->second);
-              ts.cpu_pct = 100.0 * (dticks / clk_tck) / dt_s;
-            }
+    const fs::path task_dir = ppath / "task";
+    if (fs::exists(task_dir, ec) && fs::is_directory(task_dir, ec)) {
+      for (const auto & tentry : fs::directory_iterator(task_dir, ec)) {
+        if (!tentry.is_directory(ec)) {continue;}
+        const std::string tid_str = tentry.path().filename().string();
+        if (!is_all_digits(tid_str)) {continue;}
+        const int tid = std::stoi(tid_str);
+        const std::string tcomm = read_first_line_trimmed(tentry.path() / "comm");
+        if (!proc_matched && !matches_any(tcomm, match_patterns)) {continue;}
+        ThreadSample ts;
+        ts.pid = pid;
+        ts.tid = tid;
+        ts.proc_comm = pcomm;
+        ts.thread_comm = tcomm.empty() ? pcomm : tcomm;
+        if (read_thread_stat(tentry.path() / "stat", ts.cpu_ticks, ts.state)) {
+          next_ticks[tid] = ts.cpu_ticks;
+          auto it = prev_thread_ticks_.find(tid);
+          if (it != prev_thread_ticks_.end() && dt_s > 0.0 &&
+            ts.cpu_ticks >= it->second)
+          {
+            const double dticks = static_cast<double>(ts.cpu_ticks - it->second);
+            ts.cpu_pct = 100.0 * (dticks / clk_tck) / dt_s;
           }
-          ps.threads.push_back(std::move(ts));
         }
+        ps.threads.push_back(std::move(ts));
       }
-      if (proc_matched || !ps.threads.empty()) {
-        ps.rss_mb = read_vm_rss_mb(ppath / "status");
-        snap.processes.push_back(std::move(ps));
-      }
+    }
+    if (proc_matched || !ps.threads.empty()) {
+      ps.rss_mb = read_vm_rss_mb(ppath / "status");
+      snap.processes.push_back(std::move(ps));
     }
   }
 
   prev_thread_ticks_ = std::move(next_ticks);
   prev_stamp_s_ = now_s;
   return snap;
+}
+
+SystemProcessSnapshot ProcMonitor::sample_top_processes(
+  double now_s,
+  const std::string & trigger_reason,
+  const SystemHealthMetrics & base_health,
+  std::size_t top_cpu_n,
+  std::size_t top_mem_n,
+  int first_sample_window_ms)
+{
+  namespace fs = std::filesystem;
+  SystemProcessSnapshot out;
+  out.stamp_s = now_s;
+  out.trigger_reason = trigger_reason;
+  out.health = base_health;
+  out.health.stamp_s = now_s;
+
+  std::error_code ec;
+  if (!fs::exists(proc_root_, ec) || !fs::is_directory(proc_root_, ec)) {
+    return out;
+  }
+
+  const auto clk_tck_raw = ::sysconf(_SC_CLK_TCK);
+  const double clk_tck = clk_tck_raw > 0 ? static_cast<double>(clk_tck_raw) : 100.0;
+
+  // 若尚无外部进程基线或基线过期（>10s）且配置了短窗采样，则先快速建立基线再测增量 CPU%
+  const bool need_baseline =
+    (prev_ext_thread_ticks_.empty() || prev_ext_stamp_s_ <= 0.0 ||
+    (now_s - prev_ext_stamp_s_) > 10.0) &&
+    first_sample_window_ms > 0;
+  double dt_s = (prev_ext_stamp_s_ > 0.0 && now_s > prev_ext_stamp_s_) ?
+    (now_s - prev_ext_stamp_s_) : 0.0;
+
+  if (need_baseline) {
+    std::unordered_map<int, std::uint64_t> base_ticks;
+    for (const auto & pentry : fs::directory_iterator(proc_root_, ec)) {
+      if (!pentry.is_directory(ec)) {continue;}
+      const std::string pid_str = pentry.path().filename().string();
+      if (!is_all_digits(pid_str)) {continue;}
+      const fs::path task_dir = pentry.path() / "task";
+      if (fs::exists(task_dir, ec) && fs::is_directory(task_dir, ec)) {
+        for (const auto & tentry : fs::directory_iterator(task_dir, ec)) {
+          if (!tentry.is_directory(ec)) {continue;}
+          const std::string tid_str = tentry.path().filename().string();
+          if (!is_all_digits(tid_str)) {continue;}
+          std::uint64_t ticks = 0;
+          char st = '?';
+          if (read_thread_stat(tentry.path() / "stat", ticks, st)) {
+            base_ticks[std::stoi(tid_str)] = ticks;
+          }
+        }
+      } else {
+        std::uint64_t ticks = 0;
+        char st = '?';
+        if (read_thread_stat(pentry.path() / "stat", ticks, st)) {
+          base_ticks[std::stoi(pid_str)] = ticks;
+        }
+      }
+    }
+    prev_ext_thread_ticks_ = std::move(base_ticks);
+    const auto t0 = std::chrono::steady_clock::now();
+    std::this_thread::sleep_for(std::chrono::milliseconds(first_sample_window_ms));
+    dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  }
+
+  std::unordered_map<int, std::uint64_t> next_ext_ticks;
+  std::vector<ExternalProcEntry> all_threads;
+  std::vector<ExternalProcEntry> all_procs;
+  std::uint32_t d_state_count = 0u;
+
+  for (const auto & pentry : fs::directory_iterator(proc_root_, ec)) {
+    if (!pentry.is_directory(ec)) {continue;}
+    const std::string pid_str = pentry.path().filename().string();
+    if (!is_all_digits(pid_str)) {continue;}
+    const int pid = std::stoi(pid_str);
+    const std::string pcomm = read_first_line_trimmed(pentry.path() / "comm");
+    if (pcomm.empty()) {continue;}
+    const double rss_mb = read_vm_rss_mb(pentry.path() / "status");
+    const std::string cmdline = read_cmdline_trimmed(pentry.path() / "cmdline");
+
+    double proc_cpu_sum = 0.0;
+    char proc_state = '?';
+    bool has_tasks = false;
+    const fs::path task_dir = pentry.path() / "task";
+    if (fs::exists(task_dir, ec) && fs::is_directory(task_dir, ec)) {
+      for (const auto & tentry : fs::directory_iterator(task_dir, ec)) {
+        if (!tentry.is_directory(ec)) {continue;}
+        const std::string tid_str = tentry.path().filename().string();
+        if (!is_all_digits(tid_str)) {continue;}
+        has_tasks = true;
+        const int tid = std::stoi(tid_str);
+        std::uint64_t ticks = 0;
+        char st = '?';
+        if (!read_thread_stat(tentry.path() / "stat", ticks, st)) {continue;}
+        next_ext_ticks[tid] = ticks;
+        if (st == 'D') {++d_state_count;}
+        if (tid == pid || proc_state == '?') {proc_state = st;}
+
+        double cpu_pct = 0.0;
+        auto it = prev_ext_thread_ticks_.find(tid);
+        if (it != prev_ext_thread_ticks_.end() && dt_s > 0.0 && ticks >= it->second) {
+          const double dticks = static_cast<double>(ticks - it->second);
+          cpu_pct = 100.0 * (dticks / clk_tck) / dt_s;
+        }
+        proc_cpu_sum += cpu_pct;
+
+        ExternalProcEntry entry;
+        entry.pid = pid;
+        entry.tid = tid;
+        const std::string tcomm = read_first_line_trimmed(tentry.path() / "comm");
+        entry.comm = tcomm.empty() ? pcomm : tcomm;
+        entry.cmdline = cmdline.empty() ? pcomm : cmdline;
+        entry.cpu_pct = cpu_pct;
+        entry.rss_mb = rss_mb;
+        entry.state = st;
+        all_threads.push_back(std::move(entry));
+      }
+    }
+    if (!has_tasks) {
+      std::uint64_t ticks = 0;
+      char st = '?';
+      if (read_thread_stat(pentry.path() / "stat", ticks, st)) {
+        next_ext_ticks[pid] = ticks;
+        if (st == 'D') {++d_state_count;}
+        proc_state = st;
+        double cpu_pct = 0.0;
+        auto it = prev_ext_thread_ticks_.find(pid);
+        if (it != prev_ext_thread_ticks_.end() && dt_s > 0.0 && ticks >= it->second) {
+          const double dticks = static_cast<double>(ticks - it->second);
+          cpu_pct = 100.0 * (dticks / clk_tck) / dt_s;
+        }
+        proc_cpu_sum = cpu_pct;
+        ExternalProcEntry entry;
+        entry.pid = pid;
+        entry.tid = pid;
+        entry.comm = pcomm;
+        entry.cmdline = cmdline.empty() ? pcomm : cmdline;
+        entry.cpu_pct = cpu_pct;
+        entry.rss_mb = rss_mb;
+        entry.state = st;
+        all_threads.push_back(std::move(entry));
+      }
+    }
+
+    if (rss_mb > 0.0 || proc_cpu_sum > 0.0) {
+      ExternalProcEntry pentry_out;
+      pentry_out.pid = pid;
+      pentry_out.tid = pid;
+      pentry_out.comm = pcomm;
+      pentry_out.cmdline = cmdline.empty() ? pcomm : cmdline;
+      pentry_out.cpu_pct = proc_cpu_sum;
+      pentry_out.rss_mb = rss_mb;
+      pentry_out.state = proc_state;
+      all_procs.push_back(std::move(pentry_out));
+    }
+  }
+
+  prev_ext_thread_ticks_ = std::move(next_ext_ticks);
+  prev_ext_stamp_s_ = now_s;
+  out.health.d_state_count = d_state_count;
+
+  std::sort(
+    all_threads.begin(), all_threads.end(),
+    [](const ExternalProcEntry & a, const ExternalProcEntry & b) {
+      if (a.cpu_pct != b.cpu_pct) {return a.cpu_pct > b.cpu_pct;}
+      if ((a.state == 'D') != (b.state == 'D')) {return a.state == 'D';}
+      return a.rss_mb > b.rss_mb;
+    });
+
+  if (top_cpu_n > 0u) {
+    const std::size_t take = std::min(top_cpu_n, all_threads.size());
+    out.top_cpu.assign(all_threads.begin(), all_threads.begin() + static_cast<std::ptrdiff_t>(take));
+    // 确保处于 D 态（不可中断 IO 阻塞）的线程不会被低 CPU% 挤出 Top-N
+    std::unordered_set<int> included_tids;
+    for (const auto & e : out.top_cpu) {
+      included_tids.insert(e.tid);
+    }
+    for (std::size_t i = take; i < all_threads.size(); ++i) {
+      if (all_threads[i].state == 'D' && included_tids.find(all_threads[i].tid) == included_tids.end()) {
+        for (auto it = out.top_cpu.rbegin(); it != out.top_cpu.rend(); ++it) {
+          if (it->state != 'D') {
+            *it = all_threads[i];
+            included_tids.insert(all_threads[i].tid);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  std::sort(
+    all_procs.begin(), all_procs.end(),
+    [](const ExternalProcEntry & a, const ExternalProcEntry & b) {
+      if (a.rss_mb != b.rss_mb) {return a.rss_mb > b.rss_mb;}
+      return a.cpu_pct > b.cpu_pct;
+    });
+  if (top_mem_n > 0u) {
+    const std::size_t take = std::min(top_mem_n, all_procs.size());
+    out.top_mem.assign(all_procs.begin(), all_procs.begin() + static_cast<std::ptrdiff_t>(take));
+  }
+
+  return out;
 }
 
 }  // namespace sloc::gov

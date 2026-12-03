@@ -71,6 +71,11 @@ enum class FaultCode : std::uint16_t
   kGovOverloadShedding = 18,
   kGovRunawayThread = 19,
   kGovRssLimitExceeded = 20,
+  kSysCpuFreqThrottled = 21,
+  kSysIoStall = 22,
+  kSysMemoryPressure = 23,
+  kSysClockJump = 24,
+  kSysDiskLow = 25,
 
   // ---- 定位全链路 (100..199) ----
   kLocNoMap = 100,
@@ -167,6 +172,11 @@ inline const char * fault_code_name(FaultCode code)
     case FaultCode::kGovOverloadShedding: return "GOV_OVERLOAD_SHEDDING";
     case FaultCode::kGovRunawayThread: return "GOV_RUNAWAY_THREAD";
     case FaultCode::kGovRssLimitExceeded: return "GOV_RSS_LIMIT_EXCEEDED";
+    case FaultCode::kSysCpuFreqThrottled: return "SYS_CPU_FREQ_THROTTLED";
+    case FaultCode::kSysIoStall: return "SYS_IO_STALL";
+    case FaultCode::kSysMemoryPressure: return "SYS_MEMORY_PRESSURE";
+    case FaultCode::kSysClockJump: return "SYS_CLOCK_JUMP";
+    case FaultCode::kSysDiskLow: return "SYS_DISK_LOW";
     case FaultCode::kLocNoMap: return "LOC_NO_MAP";
     case FaultCode::kLocMapLoadFailed: return "LOC_MAP_LOAD_FAILED";
     case FaultCode::kLocSemanticZoneLoadFailed: return "LOC_SEMANTIC_ZONE_LOAD_FAILED";

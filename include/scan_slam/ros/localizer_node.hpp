@@ -203,6 +203,8 @@ private:
   bool governor_dry_run_{false};
   int governor_interval_ms_{1000};
   bool governor_only_current_process_{true};
+  bool enable_active_shedding_{true};
+  bool governor_enable_external_monitor_{true};
   std::string blackbox_output_dir_{"/tmp/scan_localizer_blackbox"};
   std::string pose_persist_path_{};
   std::string semantic_zones_path_{};

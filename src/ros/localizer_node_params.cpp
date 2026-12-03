@@ -124,6 +124,13 @@ void LocalizerNode::declareParameters()
   declare_parameter<double>("odom_jump_max_trans", core_cfg_.odom_jump_max_trans);
   declare_parameter<double>("odom_jump_max_rot", core_cfg_.odom_jump_max_rot);
   declare_parameter<bool>("blackbox_enabled", blackbox_enabled_);
+  declare_parameter<bool>("enable_resource_governor", enable_resource_governor_);
+  declare_parameter<bool>("governor_dry_run", governor_dry_run_);
+  declare_parameter<int>("governor_interval_ms", governor_interval_ms_);
+  declare_parameter<bool>("governor_only_current_process", governor_only_current_process_);
+  declare_parameter<bool>("enable_active_shedding", enable_active_shedding_);
+  declare_parameter<bool>(
+    "governor_enable_external_monitor", governor_enable_external_monitor_);
   declare_parameter<std::string>("blackbox_output_dir", blackbox_output_dir_);
   declare_parameter<std::string>("pose_persist_path", pose_persist_path_);
   declare_parameter<double>("pose_persist_interval_s", pose_persist_interval_s_);
@@ -265,6 +272,13 @@ bool LocalizerNode::readAndValidateParameters()
   const double global_retry_move_m =
     get_parameter("global_retry_move_m").as_double();
   const bool blackbox_enabled = get_parameter("blackbox_enabled").as_bool();
+  enable_resource_governor_ = get_parameter("enable_resource_governor").as_bool();
+  governor_dry_run_ = get_parameter("governor_dry_run").as_bool();
+  governor_interval_ms_ = static_cast<int>(get_parameter("governor_interval_ms").as_int());
+  governor_only_current_process_ = get_parameter("governor_only_current_process").as_bool();
+  enable_active_shedding_ = get_parameter("enable_active_shedding").as_bool();
+  governor_enable_external_monitor_ =
+    get_parameter("governor_enable_external_monitor").as_bool();
   const std::string blackbox_output_dir =
     get_parameter("blackbox_output_dir").as_string();
   const std::string pose_persist_path =

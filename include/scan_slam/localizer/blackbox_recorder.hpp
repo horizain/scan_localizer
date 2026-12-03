@@ -31,12 +31,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "scan_slam/common/fault_event.hpp"
+#include "scan_slam/governor/proc_monitor.hpp"
 #include "scan_slam/localizer/localizer_core.hpp"
 
 namespace sloc
@@ -90,6 +92,7 @@ struct BlackboxConfig
   std::size_t max_total_bytes{256u * 1024u * 1024u};  // 事故包总字节上限（0=不限制）
   std::size_t max_pending_jobs{4};  // 异步写盘队列槽位数，防突发故障丢包
   std::size_t fault_ring_capacity{512};
+  std::size_t sys_snapshot_ring_capacity{32};
   bool enable_fault_journal{true};  // 始终异步落盘 fault_events.jsonl，冷却期也不丢错误
   std::size_t max_fault_journal_bytes{4u * 1024u * 1024u};
   bool fsync_on_write{true};        // 落盘后执行 fsync + 目录 fsync，防断电丢包/零字节
@@ -147,6 +150,7 @@ struct BlackboxBundle
   std::vector<PackedImuRecord> imus;
   std::vector<PackedScanRecord> scans;
   std::vector<FaultEvent> faults;
+  std::vector<gov::SystemProcessSnapshot> sys_snapshots;
 };
 
 // 将 PackedScanRecord 完整还原为含点云与可选反射强度的 Scan
@@ -182,6 +186,12 @@ public:
     bool match_accepted, double match_score, double match_inlier_ratio,
     double known_overlap_ratio, int consecutive_failures,
     std::uint32_t mapper_fault_flags, bool map_write_allowed);
+
+  using CaptureCallback = std::function<void(BlackboxTrigger reason)>;
+  void set_capture_callback(CaptureCallback cb);
+
+  // 写入按需抓拍的整机健康与外部进程 Top-N 快照（进入独立环形缓冲，随事故包落盘）
+  void record_sys_snapshot(const gov::SystemProcessSnapshot & snap);
 
   // 记录结构化错误事件（始终进入环形缓冲与 fault_events.jsonl；可选触发 .slocbb 事故包）
   void record_fault(
@@ -232,6 +242,7 @@ private:
   std::vector<PackedOdomRecord> odom_ring_;
   std::vector<PackedImuRecord> imu_ring_;
   std::vector<FaultEvent> fault_ring_;
+  std::vector<gov::SystemProcessSnapshot> sys_snapshot_ring_;
   std::size_t scan_head_{0};
   std::size_t scan_count_{0};
   std::size_t odom_head_{0};
@@ -240,6 +251,9 @@ private:
   std::size_t imu_count_{0};
   std::size_t fault_head_{0};
   std::size_t fault_count_in_ring_{0};
+  std::size_t sys_snap_head_{0};
+  std::size_t sys_snap_count_{0};
+  CaptureCallback capture_cb_;
 
   // 触发与后窗状态机（在 ring_mtx_ 保护下访问）
   bool capturing_post_{false};

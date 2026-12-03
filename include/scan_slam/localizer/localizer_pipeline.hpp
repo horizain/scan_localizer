@@ -20,6 +20,7 @@
 // 统一核心编排引擎：双锁并发安全、运动去畸变、Odom/IMU 同步、语义区域策略、
 // 精修模式、外部假设验证、异步全局重定位、黑匣子录制与断电锚点持久化。
 // ============================================================================
+#include <atomic>
 #include <cstddef>
 #include <deque>
 #include <cstdint>
@@ -265,6 +266,7 @@ private:
   ControlIpcServer control_ipc_{};
   std::atomic<int> governor_shed_level_{0};
   std::unique_ptr<gov::ResourceGovernor> governor_;
+  std::atomic<double> latest_scan_stamp_s_{0.0};
   ScanFilterConfig effective_filter_cfg_{};
   LocState last_zone_eval_state_{LocState::UNINIT};
   bool last_zone_manual_global_{false};

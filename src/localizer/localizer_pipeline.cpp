@@ -89,7 +89,8 @@ LocalizerPipeline::LocalizerPipeline(PipelineConfig cfg)
     governor_ = std::make_unique<gov::ResourceGovernor>(cfg_.governor);
     governor_->set_shed_callback([this](int shed_level, gov::GovernorState st) {
       governor_shed_level_.store(shed_level, std::memory_order_release);
-      const double ts = std::chrono::duration<double>(
+      const double latest_ts = latest_scan_stamp_s_.load(std::memory_order_acquire);
+      const double ts = (latest_ts > 0.0) ? latest_ts : std::chrono::duration<double>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
       if (st == gov::GovernorState::kThermalThrottle) {
         emit_fault(make_fault(
@@ -104,16 +105,57 @@ LocalizerPipeline::LocalizerPipeline(PipelineConfig cfg)
       }
     });
     governor_->set_anomaly_callback([this](const std::vector<gov::AnomalyEvent> & anoms) {
-      const double ts = std::chrono::duration<double>(
+      const double latest_ts = latest_scan_stamp_s_.load(std::memory_order_acquire);
+      const double ts = (latest_ts > 0.0) ? latest_ts : std::chrono::duration<double>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
       for (const auto & a : anoms) {
-        const FaultCode fc = (a.reason == "RSS_LIMIT_EXCEEDED") ?
-          FaultCode::kGovRssLimitExceeded : FaultCode::kGovRunawayThread;
+        FaultCode fc = FaultCode::kGovRunawayThread;
+        FaultSeverity sev = FaultSeverity::kError;
+        bool trigger_bb = true;
+        if (a.reason == "RSS_LIMIT_EXCEEDED") {
+          fc = FaultCode::kGovRssLimitExceeded;
+        } else if (a.reason == "CPU_FREQ_THROTTLED") {
+          fc = FaultCode::kSysCpuFreqThrottled;
+          sev = FaultSeverity::kWarn;
+          trigger_bb = false;
+        } else if (a.reason == "IO_STALL") {
+          fc = FaultCode::kSysIoStall;
+        } else if (a.reason == "MEMORY_PRESSURE") {
+          fc = FaultCode::kSysMemoryPressure;
+        } else if (a.reason == "CLOCK_JUMP") {
+          fc = FaultCode::kSysClockJump;
+          sev = FaultSeverity::kWarn;
+        } else if (a.reason == "DISK_LOW") {
+          fc = FaultCode::kSysDiskLow;
+          trigger_bb = false;
+        }
         emit_fault(make_fault(
-          ts, FaultSource::kLocalizer, FaultSeverity::kError, fc,
-          a.value, static_cast<double>(a.tid), a.name.c_str()), true);
+          ts, FaultSource::kLocalizer, sev, fc,
+          a.value, static_cast<double>(a.tid), a.name.c_str()), trigger_bb);
       }
     });
+    governor_->set_process_snapshot_callback([this](const gov::SystemProcessSnapshot & snap) {
+      gov::SystemProcessSnapshot aligned = snap;
+      const double latest_ts = latest_scan_stamp_s_.load(std::memory_order_acquire);
+      if (latest_ts > 0.0) {
+        aligned.stamp_s = latest_ts;
+        aligned.health.stamp_s = latest_ts;
+      }
+      if (blackbox_) {
+        blackbox_->record_sys_snapshot(aligned);
+      }
+      if (recorder_.is_recording()) {
+        recorder_.record_sys_proc_snapshot(aligned);
+      }
+    });
+    if (blackbox_) {
+      blackbox_->set_capture_callback([this](BlackboxTrigger reason) {
+        if (governor_) {
+          governor_->request_external_capture(
+            std::string("BLACKBOX_") + blackbox_trigger_name(reason));
+        }
+      });
+    }
     governor_->start();
   }
   if (!cfg_.control_socket_path.empty()) {
@@ -748,13 +790,18 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
         FaultCode::kLocNoMap, 0.0, 0.0, "scan received before map loaded"));
       return out;
     }
-    if (last_scan_stamp_s_ > -1e17 && stamp_s < last_scan_stamp_s_) {
-      emit_fault(make_fault(
-        stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
-        FaultCode::kTimestampRollback, stamp_s, last_scan_stamp_s_,
-        "scan timestamp rolled back"), false, BlackboxTrigger::kNone, false);
+    if (last_scan_stamp_s_ > -1e17) {
+      if (stamp_s < last_scan_stamp_s_) {
+        emit_fault(make_fault(
+          stamp_s, FaultSource::kLocalizer, FaultSeverity::kWarn,
+          FaultCode::kTimestampRollback, stamp_s, last_scan_stamp_s_,
+          "scan timestamp rolled back"), false, BlackboxTrigger::kNone, false);
+      } else if (governor_) {
+        governor_->report_scan_dt_ms((stamp_s - last_scan_stamp_s_) * 1000.0);
+      }
     }
     last_scan_stamp_s_ = stamp_s;
+    latest_scan_stamp_s_.store(stamp_s, std::memory_order_release);
     if (scan.points.empty()) {
       emit_fault(make_fault(
         stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
@@ -864,21 +911,18 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
       recorder_.record_scan(
         stamp_s, have_odom ? odom_at_scan : Pose2{}, scan, have_odom);
     }
-    if (cfg_.enable_active_shedding && !fine_on_ &&
+    if (cfg_.enable_active_shedding &&
       governor_shed_level_.load(std::memory_order_acquire) >= 2 &&
-      active_scan.points.size() > 160u)
+      !fine_on_ && active_scan.points.size() > 180u)
     {
       Scan shed_scan;
-      const std::size_t n = active_scan.points.size();
-      const bool has_ori = active_scan.origins.size() == n;
+      const std::size_t npts = active_scan.points.size();
       const bool has_int = active_scan.hasIntensities();
-      const bool has_sid = active_scan.sensor_ids.size() == n;
-      shed_scan.points.reserve((n + 1u) / 2u);
-      for (std::size_t i = 0; i < n; i += 2u) {
+      shed_scan.points.reserve((npts + 1u) / 2u);
+      if (has_int) {shed_scan.intensities.reserve((npts + 1u) / 2u);}
+      for (std::size_t i = 0; i < npts; i += 2u) {
         shed_scan.points.push_back(active_scan.points[i]);
-        if (has_ori) {shed_scan.origins.push_back(active_scan.origins[i]);}
         if (has_int) {shed_scan.intensities.push_back(active_scan.intensities[i]);}
-        if (has_sid) {shed_scan.sensor_ids.push_back(active_scan.sensor_ids[i]);}
       }
       out = core_->on_scan(shed_scan);
     } else {
@@ -927,10 +971,28 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
         st.total_faults = total_faults();
         if (governor_) {
           const auto gst = governor_->last_status();
+          const auto & h = gst.health;
           st.system_cpu_pct = static_cast<float>(gst.system_cpu_pct);
           st.max_temp_c = static_cast<float>(gst.max_temp_c);
           st.governor_state = static_cast<std::uint8_t>(gst.state);
           st.shed_level = static_cast<std::uint8_t>(std::max(0, gst.shed_level));
+          st.temp_valid = gst.temp_valid;
+          st.iowait_pct = static_cast<float>(h.iowait_pct);
+          st.cpu_freq_ratio = static_cast<float>(h.cpu_freq_ratio);
+          st.cpu_freq_valid = h.cpu_freq_valid;
+          st.psi_cpu_some10 = static_cast<float>(h.psi_cpu_some10);
+          st.psi_mem_some10 = static_cast<float>(h.psi_mem_some10);
+          st.psi_io_some10 = static_cast<float>(h.psi_io_some10);
+          st.mem_available_mb = static_cast<float>(h.mem_available_mb);
+          st.swap_used_mb = static_cast<float>(h.swap_used_mb);
+          st.disk_free_mb = static_cast<float>(h.disk_free_mb);
+          st.disk_valid = h.disk_valid;
+          st.loadavg_1m = static_cast<float>(h.loadavg_1m);
+          st.wakeup_jitter_ms = static_cast<float>(h.wakeup_jitter_ms);
+          st.clock_jump_ms = static_cast<float>(h.clock_jump_ms);
+          st.d_state_count = h.d_state_count;
+          st.pgmajfault_delta = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(h.pgmajfault_delta, 0xFFFFFFFFu));
         }
         recorder_.record_sys_stat(st);
       }
@@ -1459,6 +1521,20 @@ std::string LocalizerPipeline::handle_control_json(const std::string & req_json)
         << "\",\"system_cpu_pct\":" << d.governor_status.system_cpu_pct
         << ",\"max_temp_c\":" << d.governor_status.max_temp_c
         << ",\"shed_level\":" << d.governor_status.shed_level
+        << ",\"active_shedding\":"
+        << ((cfg_.enable_active_shedding && d.governor_status.shed_level >= 2) ?
+      "true" : "false")
+        << ",\"iowait_pct\":" << d.governor_status.health.iowait_pct
+        << ",\"cpu_freq_ratio\":" << d.governor_status.health.cpu_freq_ratio
+        << ",\"psi_cpu10\":" << d.governor_status.health.psi_cpu_some10
+        << ",\"psi_mem10\":" << d.governor_status.health.psi_mem_some10
+        << ",\"psi_io10\":" << d.governor_status.health.psi_io_some10
+        << ",\"mem_avail_mb\":" << d.governor_status.health.mem_available_mb
+        << ",\"disk_free_mb\":" << d.governor_status.health.disk_free_mb
+        << ",\"loadavg_1m\":" << d.governor_status.health.loadavg_1m
+        << ",\"jitter_ms\":" << d.governor_status.health.wakeup_jitter_ms
+        << ",\"d_state_count\":" << d.governor_status.health.d_state_count
+        << ",\"external_captures\":" << d.governor_status.external_captures
         << ",\"recording\":" << (recorder_.is_recording() ? "true" : "false")
         << ",\"recorded_scans\":" << recorder_.recorded_scans()
         << ",\"recorded_results\":" << recorder_.recorded_results()

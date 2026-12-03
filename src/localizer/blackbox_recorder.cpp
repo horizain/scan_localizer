@@ -44,12 +44,15 @@ constexpr std::uint32_t kMaxBundleOdoms = 200000u;
 constexpr std::uint32_t kMaxBundleImus = 400000u;
 constexpr std::uint32_t kMaxBundleScans = 50000u;
 constexpr std::uint32_t kMaxBundleFaults = 10000u;
+constexpr std::uint32_t kMaxBundleSysSnapshots = 512u;
+constexpr std::uint16_t kMaxTopProcs = 32u;
 constexpr std::uint16_t kMaxMetaStrLen = 8192u;
 constexpr std::size_t kMaxPendingJournalFaults = 4096u;
 
 constexpr std::uint32_t kFlagHasIntensities = 1u << 0;
 constexpr std::uint32_t kFlagHasImus = 1u << 1;
 constexpr std::uint32_t kFlagHasConfigJson = 1u << 2;
+constexpr std::uint32_t kFlagHasSysSnapshots = 1u << 3;
 
 constexpr std::uint16_t kDiagExtraOdomJump = 1u << 0;
 constexpr std::uint16_t kDiagExtraOdomJumpFallback = 1u << 1;
@@ -242,6 +245,147 @@ void pack_scan_points(const Scan & scan, PackedScanRecord & rec)
   rec.num_points = out_n;
 }
 
+
+float safe_f32(double v)
+{
+  return std::isfinite(v) ? static_cast<float>(v) : 0.0f;
+}
+
+void write_proc_entry(BinaryWriter & w, const gov::ExternalProcEntry & e)
+{
+  const std::int32_t pid = static_cast<std::int32_t>(e.pid);
+  const std::int32_t tid = static_cast<std::int32_t>(e.tid);
+  const float cpu = safe_f32(e.cpu_pct);
+  const float rss = safe_f32(e.rss_mb);
+  const std::uint8_t st = static_cast<std::uint8_t>(e.state);
+  w.pod(pid);
+  w.pod(tid);
+  w.pod(cpu);
+  w.pod(rss);
+  w.pod(st);
+  w.str16(e.comm, 64u);
+  w.str16(e.cmdline, 128u);
+}
+
+bool read_proc_entry(BinaryReader & r, gov::ExternalProcEntry & e)
+{
+  std::int32_t pid = 0;
+  std::int32_t tid = 0;
+  float cpu = 0.0f;
+  float rss = 0.0f;
+  std::uint8_t st = '?';
+  if (!r.pod(pid) || !r.pod(tid) || !r.pod(cpu) || !r.pod(rss) || !r.pod(st) ||
+    !r.str16(e.comm, 64u) || !r.str16(e.cmdline, 128u))
+  {
+    return false;
+  }
+  e.pid = static_cast<int>(pid);
+  e.tid = static_cast<int>(tid);
+  e.cpu_pct = std::isfinite(cpu) ? static_cast<double>(cpu) : 0.0;
+  e.rss_mb = std::isfinite(rss) ? static_cast<double>(rss) : 0.0;
+  e.state = static_cast<char>(st);
+  return true;
+}
+
+void write_sys_snapshot(BinaryWriter & w, const gov::SystemProcessSnapshot & snap)
+{
+  w.pod(json_safe(snap.stamp_s));
+  w.str16(snap.trigger_reason, 64u);
+  const auto & h = snap.health;
+  w.pod(safe_f32(h.system_cpu_pct));
+  w.pod(safe_f32(h.iowait_pct));
+  w.pod(safe_f32(h.max_temp_c));
+  w.pod(safe_f32(h.cpu_freq_ratio));
+  w.pod(safe_f32(h.psi_cpu_some10));
+  w.pod(safe_f32(h.psi_mem_some10));
+  w.pod(safe_f32(h.psi_io_some10));
+  w.pod(safe_f32(h.mem_total_mb));
+  w.pod(safe_f32(h.mem_available_mb));
+  w.pod(safe_f32(h.swap_used_mb));
+  w.pod(safe_f32(h.loadavg_1m));
+  w.pod(safe_f32(h.disk_free_mb));
+  w.pod(safe_f32(h.wakeup_jitter_ms));
+  w.pod(safe_f32(h.clock_jump_ms));
+  w.pod(safe_f32(h.scan_dt_max_ms));
+  w.pod(h.d_state_count);
+  const std::uint32_t pgmaj = static_cast<std::uint32_t>(
+    std::min<std::uint64_t>(h.pgmajfault_delta, 0xFFFFFFFFu));
+  w.pod(pgmaj);
+  std::uint8_t vflags = 0u;
+  if (h.temp_valid) {vflags |= 1u << 0;}
+  if (h.cpu_freq_valid) {vflags |= 1u << 1;}
+  if (h.disk_valid) {vflags |= 1u << 2;}
+  w.pod(vflags);
+
+  const std::uint16_t n_cpu = static_cast<std::uint16_t>(
+    std::min<std::size_t>(snap.top_cpu.size(), kMaxTopProcs));
+  w.pod(n_cpu);
+  for (std::uint16_t i = 0; i < n_cpu; ++i) {
+    write_proc_entry(w, snap.top_cpu[i]);
+  }
+  const std::uint16_t n_mem = static_cast<std::uint16_t>(
+    std::min<std::size_t>(snap.top_mem.size(), kMaxTopProcs));
+  w.pod(n_mem);
+  for (std::uint16_t i = 0; i < n_mem; ++i) {
+    write_proc_entry(w, snap.top_mem[i]);
+  }
+}
+
+bool read_sys_snapshot(BinaryReader & r, gov::SystemProcessSnapshot & snap)
+{
+  if (!r.pod(snap.stamp_s) || !std::isfinite(snap.stamp_s) ||
+    !r.str16(snap.trigger_reason, 64u))
+  {
+    return false;
+  }
+  float f[15] = {0.0f};
+  std::uint32_t d_state = 0u;
+  std::uint32_t pgmaj = 0u;
+  std::uint8_t vflags = 0u;
+  for (int i = 0; i < 15; ++i) {
+    if (!r.pod(f[i])) {return false;}
+  }
+  if (!r.pod(d_state) || !r.pod(pgmaj) || !r.pod(vflags)) {
+    return false;
+  }
+  auto & h = snap.health;
+  h.stamp_s = snap.stamp_s;
+  h.system_cpu_pct = f[0];
+  h.iowait_pct = f[1];
+  h.max_temp_c = f[2];
+  h.cpu_freq_ratio = f[3];
+  h.psi_cpu_some10 = f[4];
+  h.psi_mem_some10 = f[5];
+  h.psi_io_some10 = f[6];
+  h.mem_total_mb = f[7];
+  h.mem_available_mb = f[8];
+  h.swap_used_mb = f[9];
+  h.loadavg_1m = f[10];
+  h.disk_free_mb = f[11];
+  h.wakeup_jitter_ms = f[12];
+  h.clock_jump_ms = f[13];
+  h.scan_dt_max_ms = f[14];
+  h.d_state_count = d_state;
+  h.pgmajfault_delta = pgmaj;
+  h.temp_valid = (vflags & (1u << 0)) != 0u;
+  h.cpu_freq_valid = (vflags & (1u << 1)) != 0u;
+  h.disk_valid = (vflags & (1u << 2)) != 0u;
+
+  std::uint16_t n_cpu = 0u;
+  if (!r.pod(n_cpu) || n_cpu > kMaxTopProcs) {return false;}
+  snap.top_cpu.resize(n_cpu);
+  for (std::uint16_t i = 0; i < n_cpu; ++i) {
+    if (!read_proc_entry(r, snap.top_cpu[i])) {return false;}
+  }
+  std::uint16_t n_mem = 0u;
+  if (!r.pod(n_mem) || n_mem > kMaxTopProcs) {return false;}
+  snap.top_mem.resize(n_mem);
+  for (std::uint16_t i = 0; i < n_mem; ++i) {
+    if (!read_proc_entry(r, snap.top_mem[i])) {return false;}
+  }
+  return true;
+}
+
 }  // namespace
 
 const char * blackbox_trigger_name(BlackboxTrigger reason)
@@ -395,6 +539,7 @@ bool save_blackbox_bundle(const std::string & path, const BlackboxBundle & bundl
   if (any_int) {flags |= kFlagHasIntensities;}
   if (!bundle.imus.empty()) {flags |= kFlagHasImus;}
   if (!bundle.config_json.empty()) {flags |= kFlagHasConfigJson;}
+  if (!bundle.sys_snapshots.empty()) {flags |= kFlagHasSysSnapshots;}
 
   const std::uint32_t n_odoms = static_cast<std::uint32_t>(
     std::min<std::size_t>(bundle.odoms.size(), kMaxBundleOdoms));
@@ -494,6 +639,15 @@ bool save_blackbox_bundle(const std::string & path, const BlackboxBundle & bundl
     w.str16(f.detail_str(), static_cast<std::uint16_t>(FaultEvent::kDetailLen - 1u));
   }
 
+  if ((flags & kFlagHasSysSnapshots) != 0u) {
+    const std::uint32_t n_sys = static_cast<std::uint32_t>(
+      std::min<std::size_t>(bundle.sys_snapshots.size(), kMaxBundleSysSnapshots));
+    w.pod(n_sys);
+    for (std::uint32_t i = 0; i < n_sys; ++i) {
+      write_sys_snapshot(w, bundle.sys_snapshots[i]);
+    }
+  }
+
   const std::uint32_t crc = compute_crc32(w.buf.data(), w.buf.size());
   w.pod(crc);
 
@@ -564,7 +718,6 @@ bool load_blackbox_bundle(const std::string & path, BlackboxBundle & out_bundle)
   {
     return false;
   }
-  (void)flags;
   if (!std::isfinite(out_bundle.trigger_stamp_s) ||
     reason_u8 > static_cast<std::uint8_t>(BlackboxTrigger::kIoOrSystemError) ||
     role_u8 > static_cast<std::uint8_t>(BlackboxRole::kMapper) ||
@@ -683,6 +836,19 @@ bool load_blackbox_bundle(const std::string & path, BlackboxBundle & out_bundle)
     f.code = static_cast<FaultCode>(code_u16);
     f.set_detail(det);
   }
+
+  if ((flags & kFlagHasSysSnapshots) != 0u) {
+    std::uint32_t n_sys = 0u;
+    if (!r.pod(n_sys) || n_sys > kMaxBundleSysSnapshots) {
+      return false;
+    }
+    out_bundle.sys_snapshots.resize(n_sys);
+    for (std::uint32_t i = 0; i < n_sys; ++i) {
+      if (!read_sys_snapshot(r, out_bundle.sys_snapshots[i])) {
+        return false;
+      }
+    }
+  }
   return r.pos == payload_size;
 }
 
@@ -701,6 +867,8 @@ BlackboxRecorder::BlackboxRecorder(BlackboxConfig cfg)
   odom_ring_.resize(odom_cap);
   imu_ring_.resize(imu_cap);
   fault_ring_.resize(fault_cap);
+  const std::size_t sys_cap = std::max<std::size_t>(4u, cfg_.sys_snapshot_ring_capacity);
+  sys_snapshot_ring_.resize(sys_cap);
 
   if (cfg_.enabled) {
     writer_thread_ = std::thread(&BlackboxRecorder::writer_loop, this);
@@ -746,6 +914,29 @@ void BlackboxRecorder::push_fault_locked(const FaultEvent & ev)
     if (notify) {
       job_cv_.notify_one();
     }
+  }
+}
+
+
+void BlackboxRecorder::set_capture_callback(CaptureCallback cb)
+{
+  std::lock_guard<std::mutex> rlk(ring_mtx_);
+  capture_cb_ = std::move(cb);
+}
+
+void BlackboxRecorder::record_sys_snapshot(const gov::SystemProcessSnapshot & snap)
+{
+  if (!cfg_.enabled) {
+    return;
+  }
+  std::lock_guard<std::mutex> rlk(ring_mtx_);
+  if (sys_snapshot_ring_.empty()) {
+    return;
+  }
+  sys_snapshot_ring_[sys_snap_head_] = snap;
+  sys_snap_head_ = (sys_snap_head_ + 1u) % sys_snapshot_ring_.size();
+  if (sys_snap_count_ < sys_snapshot_ring_.size()) {
+    ++sys_snap_count_;
   }
 }
 
@@ -1090,6 +1281,9 @@ void BlackboxRecorder::start_capture(
   active_reason_ = reason;
   active_severity_ = severity;
   trigger_stamp_s_ = stamp_s;
+  if (capture_cb_) {
+    capture_cb_(reason);
+  }
 }
 
 void BlackboxRecorder::dispatch_snapshot()
@@ -1164,6 +1358,24 @@ void BlackboxRecorder::dispatch_snapshot()
           (ev.stamp_s == 0.0 && trigger_stamp_s_ <= 0.0))
         {
           job.faults.push_back(ev);
+        }
+      }
+    }
+
+    const std::size_t sys_cap = sys_snapshot_ring_.size();
+    if (sys_cap > 0u && sys_snap_count_ > 0u) {
+      const std::size_t sys_start = (sys_snap_head_ + sys_cap - sys_snap_count_) % sys_cap;
+      job.sys_snapshots.reserve(sys_snap_count_);
+      for (std::size_t i = 0; i < sys_snap_count_; ++i) {
+        const auto & sn = sys_snapshot_ring_[(sys_start + i) % sys_cap];
+        if (sn.stamp_s >= win_start && sn.stamp_s <= win_end + 1e-6) {
+          job.sys_snapshots.push_back(sn);
+        }
+      }
+      // 若系统快照与业务扫描不在同一时钟域，仍保留环形缓冲内最近的抓拍快照，避免现场证据丢失
+      if (job.sys_snapshots.empty()) {
+        for (std::size_t i = 0; i < sys_snap_count_; ++i) {
+          job.sys_snapshots.push_back(sys_snapshot_ring_[(sys_start + i) % sys_cap]);
         }
       }
     }
@@ -1391,6 +1603,7 @@ bool BlackboxRecorder::write_bundle_to_disk(const BlackboxBundle & job)
           << "  \"num_odoms\": " << job.odoms.size() << ",\n"
           << "  \"num_imus\": " << job.imus.size() << ",\n"
           << "  \"num_faults\": " << job.faults.size() << ",\n"
+          << "  \"num_sys_snapshots\": " << job.sys_snapshots.size() << ",\n"
           << "  \"binary_file\": \"" << bin_path.filename().string() << "\"";
       if (!job.config_json.empty()) {
         jfs << ",\n  \"config_json\": \"" << sanitize_json_str(job.config_json) << "\"";
@@ -1443,6 +1656,56 @@ bool BlackboxRecorder::write_bundle_to_disk(const BlackboxBundle & job)
               << ", \"v2\": " << json_safe(f.value2)
               << ", \"detail\": \"" << sanitize_json_str(f.detail_str()) << "\"}";
           if (i + 1u < job.faults.size()) {jfs << ",";}
+          jfs << "\n";
+        }
+        jfs << "  ]";
+      }
+      if (!job.sys_snapshots.empty()) {
+        jfs << ",\n  \"sys_snapshots\": [\n";
+        const std::size_t s_start_idx = (job.sys_snapshots.size() > 16u) ?
+          (job.sys_snapshots.size() - 16u) : 0u;
+        for (std::size_t i = s_start_idx; i < job.sys_snapshots.size(); ++i) {
+          const auto & sn = job.sys_snapshots[i];
+          const auto & h = sn.health;
+          jfs << "    {\"stamp_s\": " << json_safe(sn.stamp_s)
+              << ", \"trigger\": \"" << sanitize_json_str(sn.trigger_reason) << "\""
+              << ", \"cpu_pct\": " << json_safe(h.system_cpu_pct)
+              << ", \"iowait_pct\": " << json_safe(h.iowait_pct)
+              << ", \"temp_c\": " << json_safe(h.max_temp_c)
+              << ", \"cpu_freq_ratio\": " << json_safe(h.cpu_freq_ratio)
+              << ", \"psi_cpu10\": " << json_safe(h.psi_cpu_some10)
+              << ", \"psi_mem10\": " << json_safe(h.psi_mem_some10)
+              << ", \"psi_io10\": " << json_safe(h.psi_io_some10)
+              << ", \"mem_avail_mb\": " << json_safe(h.mem_available_mb)
+              << ", \"swap_used_mb\": " << json_safe(h.swap_used_mb)
+              << ", \"disk_free_mb\": " << json_safe(h.disk_free_mb)
+              << ", \"loadavg_1m\": " << json_safe(h.loadavg_1m)
+              << ", \"jitter_ms\": " << json_safe(h.wakeup_jitter_ms)
+              << ", \"clock_jump_ms\": " << json_safe(h.clock_jump_ms)
+              << ", \"d_state\": " << h.d_state_count
+              << ", \"top_cpu\": [";
+          for (std::size_t j = 0; j < sn.top_cpu.size(); ++j) {
+            const auto & e = sn.top_cpu[j];
+            if (j > 0u) {jfs << ", ";}
+            jfs << "{\"pid\": " << e.pid << ", \"tid\": " << e.tid
+                << ", \"comm\": \"" << sanitize_json_str(e.comm) << "\""
+                << ", \"cmd\": \"" << sanitize_json_str(e.cmdline) << "\""
+                << ", \"cpu_pct\": " << json_safe(e.cpu_pct)
+                << ", \"rss_mb\": " << json_safe(e.rss_mb)
+                << ", \"state\": \"" << e.state << "\"}";
+          }
+          jfs << "], \"top_mem\": [";
+          for (std::size_t j = 0; j < sn.top_mem.size(); ++j) {
+            const auto & e = sn.top_mem[j];
+            if (j > 0u) {jfs << ", ";}
+            jfs << "{\"pid\": " << e.pid
+                << ", \"comm\": \"" << sanitize_json_str(e.comm) << "\""
+                << ", \"cmd\": \"" << sanitize_json_str(e.cmdline) << "\""
+                << ", \"rss_mb\": " << json_safe(e.rss_mb)
+                << ", \"cpu_pct\": " << json_safe(e.cpu_pct) << "}";
+          }
+          jfs << "]}";
+          if (i + 1u < job.sys_snapshots.size()) {jfs << ",";}
           jfs << "\n";
         }
         jfs << "  ]\n";

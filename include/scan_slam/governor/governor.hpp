@@ -17,6 +17,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -46,10 +47,32 @@ struct GovernorConfig
   std::string proc_root{"/proc"};
   std::string thermal_root{"/sys/class/thermal"};
   std::string cgroup_root{"/sys/fs/cgroup/robot_governor"};
+  std::string disk_watch_path{"/tmp"};
   bool dry_run{false};
   bool only_current_process{true};  // 嵌入式默认仅治理本进程线程，降低 >95% /proc 扫描开销
   int interval_ms{1000};
   PolicyConfig policy{};
+
+  // 轻量哨兵 + 按需全系统 Top-N 外部进程抓拍配置
+  bool enable_external_monitor{true};
+  double external_capture_cpu_pct{80.0};
+  double external_capture_iowait_pct{15.0};
+  double external_capture_mem_avail_mb{256.0};
+  double external_capture_scan_dt_ms{250.0};
+  double external_capture_cooldown_s{2.0};
+  std::size_t top_cpu_count{8u};
+  std::size_t top_mem_count{5u};
+  int first_external_sample_window_ms{50};
+
+  // 6 类整机健康告警阈值
+  double freq_throttle_ratio{0.70};
+  double io_stall_iowait_pct{20.0};
+  double io_stall_psi_pct{25.0};
+  double mem_pressure_avail_mb{256.0};
+  double mem_pressure_psi_pct{25.0};
+  double clock_jump_warn_ms{500.0};
+  double disk_low_mb{512.0};
+
   std::vector<ThreadRule> rules{
     {"sloc_match", WorkloadRole::kRealtime, -5, 512.0},
     {"smap_match", WorkloadRole::kRealtime, -5, 512.0},
@@ -82,6 +105,8 @@ struct GovernorStatus
   int shed_level{0};
   bool cgroup_active{false};
   std::size_t managed_threads{0};
+  SystemHealthMetrics health{};
+  std::uint64_t external_captures{0};
   std::vector<AnomalyEvent> anomalies;
 };
 
@@ -89,6 +114,7 @@ class ResourceGovernor {
 public:
   using ShedCallback = std::function<void(int shed_level, GovernorState state)>;
   using AnomalyCallback = std::function<void(const std::vector<AnomalyEvent> & anomalies)>;
+  using ProcessSnapshotCallback = std::function<void(const SystemProcessSnapshot & snap)>;
 
   explicit ResourceGovernor(GovernorConfig cfg = {});
   ~ResourceGovernor();
@@ -98,15 +124,23 @@ public:
 
   void set_shed_callback(ShedCallback cb);
   void set_anomaly_callback(AnomalyCallback cb);
+  void set_process_snapshot_callback(ProcessSnapshotCallback cb);
+
+  // 由业务主线程上报最新激光帧间隔（用于触发 dt > 250ms 异常抓拍）
+  void report_scan_dt_ms(double dt_ms);
+
+  // 由黑匣子或控制面请求立即在后台线程抓拍一次外部进程 Top-N 快照
+  void request_external_capture(const std::string & reason);
 
   // 执行单次采样、策略评估与资源治理（可由外部定时器或测试确定性驱动）
-  GovernorStatus tick(double now_s);
+  GovernorStatus tick(double now_s, double wakeup_jitter_ms = 0.0);
 
   void start();
   void stop();
 
   const CpuTopology & topology() const {return topo_;}
   GovernorStatus last_status() const;
+  SystemProcessSnapshot last_process_snapshot() const;
 
 private:
   void apply_pool_configs(int bg_cpu_max_pct);
@@ -122,10 +156,17 @@ private:
 
   mutable std::mutex mtx_;
   GovernorStatus last_status_{};
+  SystemProcessSnapshot last_proc_snapshot_{};
   ShedCallback shed_cb_;
   AnomalyCallback anomaly_cb_;
+  ProcessSnapshotCallback proc_snap_cb_;
   int last_bg_pct_{-1};
   std::unordered_map<int, WorkloadRole> pinned_tids_;
+  double last_ext_capture_s_{-1e18};
+  std::uint64_t external_captures_{0};
+  std::atomic<double> pending_scan_dt_ms_{0.0};
+  std::string pending_capture_reason_;
+  bool force_capture_requested_{false};
 
   std::mutex stop_mtx_;
   std::condition_variable stop_cv_;
