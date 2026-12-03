@@ -30,6 +30,7 @@
 
 #include "Eigen/Geometry"
 #include "scan_slam/common/logging.hpp"
+#include "scan_slam/ros/ros_diag_helper.hpp"
 #include "scan_slam/common/map_io.hpp"
 #include "scan_slam/common/version.hpp"
 
@@ -1396,12 +1397,8 @@ void LocalizerNode::publishOutputs(
     kv.value = std::to_string(snap.worker_dropped);
     st.values.push_back(kv);
     if (snap.governor_enabled) {
-      const auto & gs = snap.governor_status;
-      const auto & gh = gs.health;
-      if (st.level == DiagnosticStatus::OK && gs.shed_level >= 1) {
-        st.level = DiagnosticStatus::WARN;
-        st.message += " (governor shedding)";
-      }
+      append_governor_diagnostics(st, snap.governor_status);
+    }
       auto add_kv = [&](const char * k, const std::string & v) {
           diagnostic_msgs::msg::KeyValue item;
           item.key = k;

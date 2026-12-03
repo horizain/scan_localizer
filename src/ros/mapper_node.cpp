@@ -29,6 +29,7 @@
 
 #include "Eigen/Geometry"
 #include "scan_slam/common/version.hpp"
+#include "scan_slam/ros/ros_diag_helper.hpp"
 
 namespace sloc
 {
@@ -980,12 +981,8 @@ void MapperNode::publishPoseAndStatus(
     add_kv("loop_cpu_ms", std::to_string(d.loop_cpu_ms));
     add_kv("mapbuild_cpu_ms", std::to_string(d.mapbuild_cpu_ms));
     if (d.governor_enabled) {
-      const auto & gs = d.governor_status;
-      const auto & gh = gs.health;
-      if (st.level == diagnostic_msgs::msg::DiagnosticStatus::OK && gs.shed_level >= 1) {
-        st.level = diagnostic_msgs::msg::DiagnosticStatus::WARN;
-        st.message = "MAPPING (governor shedding)";
-      }
+      append_governor_diagnostics(st, d.governor_status, "MAPPING (governor shedding)");
+    }
       add_kv("governor_state", gov::governor_state_name(gs.state));
       add_kv("shed_level", std::to_string(gs.shed_level));
       add_kv("system_cpu_pct", std::to_string(gs.system_cpu_pct));

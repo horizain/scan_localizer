@@ -22,6 +22,7 @@
 #include <utility>
 
 #include "scan_slam/common/thread_utils.hpp"
+#include "scan_slam/common/pipeline_ops_helper.hpp"
 
 namespace sloc
 {
@@ -46,96 +47,13 @@ MapperPipeline::MapperPipeline(MapperPipelineConfig cfg)
     blackbox_->set_config_json(coss.str());
   }
   if (cfg_.enable_resource_governor) {
-    if (cfg_.governor.disk_watch_path == "/tmp" && !cfg_.blackbox.output_dir.empty()) {
-      std::error_code ec;
-      std::filesystem::path watch_p(cfg_.blackbox.output_dir);
-      while (!watch_p.empty() && !std::filesystem::exists(watch_p, ec)) {
-        const auto parent = watch_p.parent_path();
-        if (parent == watch_p) {break;}
-        watch_p = parent;
-      }
-      if (!watch_p.empty() && std::filesystem::exists(watch_p, ec)) {
-        cfg_.governor.disk_watch_path = watch_p.string();
-      }
-    }
+    cfg_.governor.disk_watch_path = resolve_disk_watch_path(
+      cfg_.governor.disk_watch_path, cfg_.blackbox.output_dir);
     governor_ = std::make_unique<gov::ResourceGovernor>(cfg_.governor);
-    governor_->set_shed_callback([this](int shed_level, gov::GovernorState st) {
-      governor_shed_level_.store(shed_level, std::memory_order_release);
-      const double latest_ts = latest_scan_stamp_s_.load(std::memory_order_acquire);
-      const double ts = (latest_ts > 0.0) ? latest_ts : std::chrono::duration<double>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-      if (st == gov::GovernorState::kThermalThrottle) {
-        emit_fault(make_fault(
-          ts, FaultSource::kMapper, FaultSeverity::kWarn,
-          FaultCode::kGovThermalThrottle, static_cast<double>(shed_level), 0.0,
-          "resource governor entered THERMAL_THROTTLE"));
-      } else if (st == gov::GovernorState::kOverloadShedding) {
-        emit_fault(make_fault(
-          ts, FaultSource::kMapper, FaultSeverity::kError,
-          FaultCode::kGovOverloadShedding, static_cast<double>(shed_level), 0.0,
-          "resource governor entered OVERLOAD_SHEDDING"), true);
-      }
-    });
-    governor_->set_anomaly_callback([this](const std::vector<gov::AnomalyEvent> & anoms) {
-      const double latest_ts = latest_scan_stamp_s_.load(std::memory_order_acquire);
-      const double ts = (latest_ts > 0.0) ? latest_ts : std::chrono::duration<double>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-      for (const auto & a : anoms) {
-        FaultCode fc = FaultCode::kGovRunawayThread;
-        FaultSeverity sev = FaultSeverity::kError;
-        bool trigger_bb = true;
-        if (a.reason == "RSS_LIMIT_EXCEEDED") {
-          fc = FaultCode::kGovRssLimitExceeded;
-        } else if (a.reason == "CPU_FREQ_THROTTLED") {
-          fc = FaultCode::kSysCpuFreqThrottled;
-          sev = FaultSeverity::kWarn;
-          trigger_bb = false;
-        } else if (a.reason == "IO_STALL") {
-          fc = FaultCode::kSysIoStall;
-        } else if (a.reason == "MEMORY_PRESSURE") {
-          fc = FaultCode::kSysMemoryPressure;
-        } else if (a.reason == "CLOCK_JUMP") {
-          fc = FaultCode::kSysClockJump;
-          sev = FaultSeverity::kWarn;
-        } else if (a.reason == "DISK_LOW") {
-          fc = FaultCode::kSysDiskLow;
-          trigger_bb = false;
-          if (recorder_.is_recording()) {
-            recorder_.stop();
-            emit_fault(make_fault(
-              ts, FaultSource::kMapper, sev, fc,
-              a.value, static_cast<double>(a.tid),
-              "sys_disk_low: auto-stopped SLOCRAW1 recording"), false);
-            continue;
-          }
-        }
-        emit_fault(make_fault(
-          ts, FaultSource::kMapper, sev, fc,
-          a.value, static_cast<double>(a.tid), a.name.c_str()), trigger_bb);
-      }
-    });
-    governor_->set_process_snapshot_callback([this](const gov::SystemProcessSnapshot & snap) {
-      gov::SystemProcessSnapshot aligned = snap;
-      const double latest_ts = latest_scan_stamp_s_.load(std::memory_order_acquire);
-      if (latest_ts > 0.0) {
-        aligned.stamp_s = latest_ts;
-        aligned.health.stamp_s = latest_ts;
-      }
-      if (blackbox_) {
-        blackbox_->record_sys_snapshot(aligned);
-      }
-      if (recorder_.is_recording()) {
-        recorder_.record_sys_proc_snapshot(aligned);
-      }
-    });
-    if (blackbox_) {
-      blackbox_->set_capture_callback([this](BlackboxTrigger reason) {
-        if (governor_) {
-          governor_->request_external_capture(
-            std::string("BLACKBOX_") + blackbox_trigger_name(reason));
-        }
-      });
-    }
+    wire_pipeline_governor(
+      *governor_, FaultSource::kMapper, governor_shed_level_, latest_scan_stamp_s_,
+      blackbox_, recorder_,
+      [this](const FaultEvent & ev, bool trigger_bb) {emit_fault(ev, trigger_bb);});
     governor_->start();
   }
   if (!cfg_.control_socket_path.empty()) {
@@ -484,29 +402,7 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
       st.worker_dropped = loop_worker_.dropped_count();
       st.total_faults = total_faults();
       if (governor_) {
-        const auto gst = governor_->last_status();
-        const auto & h = gst.health;
-        st.system_cpu_pct = static_cast<float>(gst.system_cpu_pct);
-        st.max_temp_c = static_cast<float>(gst.max_temp_c);
-        st.governor_state = static_cast<std::uint8_t>(gst.state);
-        st.shed_level = static_cast<std::uint8_t>(std::max(0, gst.shed_level));
-        st.temp_valid = gst.temp_valid;
-        st.iowait_pct = static_cast<float>(h.iowait_pct);
-        st.cpu_freq_ratio = static_cast<float>(h.cpu_freq_ratio);
-        st.cpu_freq_valid = h.cpu_freq_valid;
-        st.psi_cpu_some10 = static_cast<float>(h.psi_cpu_some10);
-        st.psi_mem_some10 = static_cast<float>(h.psi_mem_some10);
-        st.psi_io_some10 = static_cast<float>(h.psi_io_some10);
-        st.mem_available_mb = static_cast<float>(h.mem_available_mb);
-        st.swap_used_mb = static_cast<float>(h.swap_used_mb);
-        st.disk_free_mb = static_cast<float>(h.disk_free_mb);
-        st.disk_valid = h.disk_valid;
-        st.loadavg_1m = static_cast<float>(h.loadavg_1m);
-        st.wakeup_jitter_ms = static_cast<float>(h.wakeup_jitter_ms);
-        st.clock_jump_ms = static_cast<float>(h.clock_jump_ms);
-        st.d_state_count = h.d_state_count;
-        st.pgmajfault_delta = static_cast<std::uint32_t>(
-          std::min<std::uint64_t>(h.pgmajfault_delta, 0xFFFFFFFFu));
+        populate_sys_stat_from_governor(governor_->last_status(), st);
       }
       recorder_.record_sys_stat(st);
     }
@@ -890,26 +786,10 @@ std::string MapperPipeline::handle_control_json(const std::string & req_json)
         << ",\"loop_retrieval_total_ms\":" << d.intensity_diag.loop_retrieval_total_ms
         << "}"
         << ",\"blackbox_dumps\":" << d.blackbox_dumps
-        << ",\"total_faults\":" << d.total_faults
-        << ",\"governor_enabled\":" << (d.governor_enabled ? "true" : "false")
-        << ",\"governor_state\":\"" << gov::governor_state_name(d.governor_status.state)
-        << "\",\"system_cpu_pct\":" << d.governor_status.system_cpu_pct
-        << ",\"max_temp_c\":" << d.governor_status.max_temp_c
-        << ",\"shed_level\":" << d.governor_status.shed_level
-        << ",\"active_shedding\":"
-        << ((cfg_.enable_active_shedding && d.governor_status.shed_level >= 2) ?
-      "true" : "false")
-        << ",\"iowait_pct\":" << d.governor_status.health.iowait_pct
-        << ",\"cpu_freq_ratio\":" << d.governor_status.health.cpu_freq_ratio
-        << ",\"psi_cpu10\":" << d.governor_status.health.psi_cpu_some10
-        << ",\"psi_mem10\":" << d.governor_status.health.psi_mem_some10
-        << ",\"psi_io10\":" << d.governor_status.health.psi_io_some10
-        << ",\"mem_avail_mb\":" << d.governor_status.health.mem_available_mb
-        << ",\"disk_free_mb\":" << d.governor_status.health.disk_free_mb
-        << ",\"loadavg_1m\":" << d.governor_status.health.loadavg_1m
-        << ",\"jitter_ms\":" << d.governor_status.health.wakeup_jitter_ms
-        << ",\"d_state_count\":" << d.governor_status.health.d_state_count
-        << ",\"external_captures\":" << d.governor_status.external_captures
+        << ",\"total_faults\":" << d.total_faults;
+    append_governor_status_json(
+      oss, d.governor_enabled, d.governor_status, cfg_.enable_active_shedding);
+    oss
         << ",\"recording\":" << (recorder_.is_recording() ? "true" : "false")
         << ",\"recorded_scans\":" << recorder_.recorded_scans()
         << ",\"recorded_results\":" << recorder_.recorded_results()
@@ -985,60 +865,7 @@ std::string MapperPipeline::handle_control_json(const std::string & req_json)
     return format_faults_json();
   }
   if (cmd == "sys_procs") {
-    if (!governor_) {
-      return "{\"ok\":true,\"governor_enabled\":false,\"top_cpu\":[],\"top_mem\":[]}";
-    }
-    bool refresh = false;
-    (void)json_get_bool(req_json, "refresh", refresh);
-    const gov::SystemProcessSnapshot snap = refresh ?
-      governor_->capture_external_now("IPC_QUERY") :
-      governor_->last_process_snapshot();
-    const auto & h = snap.health;
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(2)
-        << "{\"ok\":true,\"governor_enabled\":true"
-        << ",\"stamp_s\":" << snap.stamp_s
-        << ",\"trigger_reason\":\"" << json_escape(snap.trigger_reason) << "\""
-        << ",\"health\":{"
-        << "\"system_cpu_pct\":" << h.system_cpu_pct
-        << ",\"iowait_pct\":" << h.iowait_pct
-        << ",\"max_temp_c\":" << h.max_temp_c
-        << ",\"cpu_freq_ratio\":" << std::setprecision(3) << h.cpu_freq_ratio
-        << std::setprecision(2)
-        << ",\"psi_cpu10\":" << h.psi_cpu_some10
-        << ",\"psi_mem10\":" << h.psi_mem_some10
-        << ",\"psi_io10\":" << h.psi_io_some10
-        << ",\"mem_avail_mb\":" << h.mem_available_mb
-        << ",\"swap_used_mb\":" << h.swap_used_mb
-        << ",\"disk_free_mb\":" << h.disk_free_mb
-        << ",\"loadavg_1m\":" << h.loadavg_1m
-        << ",\"wakeup_jitter_ms\":" << h.wakeup_jitter_ms
-        << ",\"clock_jump_ms\":" << h.clock_jump_ms
-        << ",\"d_state_count\":" << h.d_state_count
-        << "},\"top_cpu\":[";
-    for (std::size_t i = 0; i < snap.top_cpu.size(); ++i) {
-      const auto & e = snap.top_cpu[i];
-      if (i > 0u) {oss << ",";}
-      oss << "{\"pid\":" << e.pid << ",\"tid\":" << e.tid
-          << ",\"comm\":\"" << json_escape(e.comm) << "\""
-          << ",\"cmdline\":\"" << json_escape(e.cmdline) << "\""
-          << ",\"cpu_pct\":" << e.cpu_pct
-          << ",\"rss_mb\":" << e.rss_mb
-          << ",\"state\":\"" << e.state << "\"}";
-    }
-    oss << "],\"top_mem\":[";
-    for (std::size_t i = 0; i < snap.top_mem.size(); ++i) {
-      const auto & e = snap.top_mem[i];
-      if (i > 0u) {oss << ",";}
-      oss << "{\"pid\":" << e.pid
-          << ",\"comm\":\"" << json_escape(e.comm) << "\""
-          << ",\"cmdline\":\"" << json_escape(e.cmdline) << "\""
-          << ",\"rss_mb\":" << e.rss_mb
-          << ",\"cpu_pct\":" << e.cpu_pct
-          << ",\"state\":\"" << e.state << "\"}";
-    }
-    oss << "]}";
-    return oss.str();
+    return format_sys_procs_json(governor_.get(), req_json);
   }
   if (cmd == "blackbox_trigger") {
     std::string detail;
@@ -1216,24 +1043,8 @@ void MapperPipeline::emit_map_fault_flags(
 
 std::string MapperPipeline::format_faults_json() const
 {
-  const auto list = recent_faults(64u);
-  std::ostringstream oss;
-  oss << std::fixed << std::setprecision(4)
-      << "{\"ok\":true,\"total_faults\":" << total_faults()
-      << ",\"faults\":[";
-  for (std::size_t i = 0; i < list.size(); ++i) {
-    const auto & f = list[i];
-    if (i > 0u) {oss << ",";}
-    oss << "{\"stamp_s\":" << f.stamp_s
-        << ",\"source\":\"" << fault_source_name(f.source) << "\""
-        << ",\"severity\":\"" << fault_severity_name(f.severity) << "\""
-        << ",\"code\":\"" << fault_code_name(f.code) << "\""
-        << ",\"v1\":" << f.value1
-        << ",\"v2\":" << f.value2
-        << ",\"detail\":\"" << json_escape(f.detail_str()) << "\"}";
-  }
-  oss << "]}";
-  return oss.str();
+  std::lock_guard<std::mutex> lk(fault_mtx_);
+  return format_faults_json_str(recent_faults_, total_faults_);
 }
 
 }  // namespace sloc
