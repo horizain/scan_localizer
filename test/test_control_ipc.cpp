@@ -16,6 +16,7 @@
 
 #ifdef __unix__
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 #endif
@@ -353,6 +354,34 @@ TEST(ControlIpcTest, SlocdsRecorderWritesSysStatAndCompressesRotatedSegments)
   std::filesystem::remove(base + ".1.gz");
   std::filesystem::remove(base + ".2");
   std::filesystem::remove(base + ".2.gz");
+}
+
+
+TEST(ControlIpcTest, SocketPermissionsAre0600AndSysProcsCommandWorks)
+{
+  const std::string sock = "/tmp/test_sloc_ipc_perm_sysprocs.sock";
+  ::unlink(sock.c_str());
+
+  sloc::PipelineConfig cfg;
+  cfg.blackbox.enabled = false;
+  cfg.governor.dry_run = true;
+  cfg.governor.first_external_sample_window_ms = 0;
+  cfg.control_socket_path = sock;
+  sloc::LocalizerPipeline pipe(cfg);
+
+  struct stat st {};
+  ASSERT_EQ(::stat(sock.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777, 0600);
+
+  const std::string resp = send_uds_line(sock, R"({"cmd":"sys_procs","refresh":true})");
+  EXPECT_NE(resp.find("\"ok\":true"), std::string::npos) << resp;
+  EXPECT_NE(resp.find("\"governor_enabled\":true"), std::string::npos) << resp;
+  EXPECT_NE(resp.find("\"top_cpu\":["), std::string::npos) << resp;
+  EXPECT_NE(resp.find("\"top_mem\":["), std::string::npos) << resp;
+  EXPECT_NE(resp.find("\"mem_avail_mb\":"), std::string::npos) << resp;
+
+  pipe.stop_control_ipc();
+  ::unlink(sock.c_str());
 }
 
 }  // namespace

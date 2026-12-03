@@ -17,6 +17,7 @@
 #ifdef __unix__
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 #endif
@@ -188,6 +189,8 @@ bool ControlIpcServer::start(
     ::close(fd);
     return false;
   }
+  // 限制本机 UDS 控制面仅当前用户可读写，避免同机其他账户误操作
+  (void)::chmod(socket_path.c_str(), 0600);
   if (::listen(fd, 8) < 0) {
     err = "ControlIpcServer::start: listen() failed";
     ::close(fd);

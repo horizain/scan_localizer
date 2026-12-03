@@ -1,0 +1,26 @@
+# scan_mapper 量产安全差量层（叠加在 config/mapper.yaml 之上）
+# 使用方式:
+#   ros2 launch scan_slam mapper.launch.py params_file:=config/mapper.yaml override_params_file:=config/mapper_prod.yaml
+/**:
+  ros__parameters:
+    # 生命周期与 Nav2 bond 心跳（需编译期检测到 bondcpp）
+    enable_bond: true
+
+    # 建图质量与防错台护栏
+    final_map_reproject: true
+    scan_timeout: 2.0
+
+    # 现场黑匣子与事故包持久化（落盘至非 /tmp 持久目录，自动联动磁盘剩余空间监控）
+    blackbox_enabled: true
+    blackbox_output_dir: "/var/log/scan_mapper/blackbox"
+
+    # 基础资源治理、主动降载与全系统外部进程按需抓拍（默认开启，可单独关闭）
+    enable_resource_governor: true
+    enable_active_shedding: true
+    governor_dry_run: false
+    governor_interval_ms: 1000
+    governor_only_current_process: true
+    governor_enable_external_monitor: true
+
+    # 本机 UDS 旁路控制面（0600 权限，供 tools/scan_slam_ctl.py 现场排障与录制）
+    control_socket_path: "/tmp/scan_slam_mapper.sock"

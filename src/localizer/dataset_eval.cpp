@@ -1,0 +1,289 @@
+// Copyright 2026 horizain
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// ============================================================================
+// scan_localizer_dataset_eval —— 零 ROS 依赖定位离线 1:1 回放与自动 Diff 工具
+//
+// 消费 SLOCRAW1 无损录制包（含由 SLOCBB03 黑匣子导出的包）与标准 YAML/PGM 地图，
+// 确定性回放里程计、IMU 与激光帧至 LocalizerPipeline，支持导出逐帧 --algo-csv
+// 供 tools/inspect_recording.py --compare-csv 与线上当时定位结果一键对齐对比。
+// ============================================================================
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "scan_slam/common/slocds_recorder.hpp"
+#include "scan_slam/localizer/localizer_pipeline.hpp"
+
+namespace
+{
+
+const char * loc_state_str(sloc::LocState st)
+{
+  switch (st) {
+    case sloc::LocState::UNINIT: return "UNINIT";
+    case sloc::LocState::TRACKING: return "TRACKING";
+    case sloc::LocState::DEGRADED: return "DEGRADED";
+    case sloc::LocState::LOST: return "LOST";
+    case sloc::LocState::GLOBAL: return "GLOBAL";
+  }
+  return "UNKNOWN";
+}
+
+void print_usage(const char * prog)
+{
+  std::cerr
+    << "Usage: " << prog << " --input <rec.slocraw> --map <map.yaml> [options]\n"
+    << "Options:\n"
+    << "  --zones <zones.json>     Optional semantic zones JSON\n"
+    << "  --matcher <name>         Matcher name (composed|likelihood|ndt|icp)\n"
+    << "  --init-x <m>             Initial pose X (overrides recorded first pose)\n"
+    << "  --init-y <m>             Initial pose Y\n"
+    << "  --init-theta <rad>       Initial pose theta\n"
+    << "  --global-init            Start with global relocalization instead of initial pose\n"
+    << "  --algo-csv <out.csv>     Export per-frame replay CSV for inspect_recording.py diff\n"
+    << "  --summary-json <out.json> Write JSON replay summary\n";
+}
+
+}  // namespace
+
+int main(int argc, char ** argv)
+{
+  std::string input_path;
+  std::string map_yaml;
+  std::string zones_path;
+  std::string matcher_name;
+  std::string algo_csv_path;
+  std::string summary_json_path;
+  bool has_init_pose = false;
+  bool global_init = false;
+  sloc::Pose2 init_pose{};
+
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    auto need_val = [&](std::string & out) -> bool {
+        if (i + 1 >= argc) {return false;}
+        out = argv[++i];
+        return true;
+      };
+    if (arg == "--input") {
+      if (!need_val(input_path)) {print_usage(argv[0]); return 2;}
+    } else if (arg == "--map") {
+      if (!need_val(map_yaml)) {print_usage(argv[0]); return 2;}
+    } else if (arg == "--zones") {
+      if (!need_val(zones_path)) {print_usage(argv[0]); return 2;}
+    } else if (arg == "--matcher") {
+      if (!need_val(matcher_name)) {print_usage(argv[0]); return 2;}
+    } else if (arg == "--init-x") {
+      std::string v;
+      if (!need_val(v)) {print_usage(argv[0]); return 2;}
+      init_pose.x = std::stod(v);
+      has_init_pose = true;
+    } else if (arg == "--init-y") {
+      std::string v;
+      if (!need_val(v)) {print_usage(argv[0]); return 2;}
+      init_pose.y = std::stod(v);
+      has_init_pose = true;
+    } else if (arg == "--init-theta") {
+      std::string v;
+      if (!need_val(v)) {print_usage(argv[0]); return 2;}
+      init_pose.theta = std::stod(v);
+      has_init_pose = true;
+    } else if (arg == "--global-init") {
+      global_init = true;
+    } else if (arg == "--algo-csv") {
+      if (!need_val(algo_csv_path)) {print_usage(argv[0]); return 2;}
+    } else if (arg == "--summary-json") {
+      if (!need_val(summary_json_path)) {print_usage(argv[0]); return 2;}
+    } else if (arg == "-h" || arg == "--help") {
+      print_usage(argv[0]);
+      return 0;
+    } else {
+      std::cerr << "Unknown argument: " << arg << "\n";
+      print_usage(argv[0]);
+      return 2;
+    }
+  }
+
+  if (input_path.empty() || map_yaml.empty()) {
+    print_usage(argv[0]);
+    return 2;
+  }
+
+  sloc::SlocRawDataset ds;
+  std::string err;
+  if (!sloc::read_slocraw_file(input_path, ds, err)) {
+    std::cerr << "Failed to read SLOCRAW1 input: " << err << "\n";
+    return 1;
+  }
+
+  sloc::PipelineConfig pcfg;
+  pcfg.blackbox.enabled = false;
+  pcfg.enable_resource_governor = false;
+  pcfg.global_async = false;  // 离线回放采用同步确定性模式
+  if (!matcher_name.empty()) {
+    pcfg.matcher_name = matcher_name;
+  }
+
+  sloc::LocalizerPipeline pipe(pcfg);
+  if (!pipe.load_map_yaml(map_yaml, false, zones_path)) {
+    std::cerr << "Failed to load map YAML: " << map_yaml << "\n";
+    return 1;
+  }
+
+  if (global_init) {
+    (void)pipe.request_global(true, ds.scans.empty() ? 0.0 : ds.scans.front().stamp_s);
+  } else if (has_init_pose) {
+    pipe.set_initial_pose(init_pose);
+  } else if (!ds.localizer_results.empty()) {
+    pipe.set_initial_pose(ds.localizer_results.front().pose);
+  } else {
+    pipe.set_initial_pose(sloc::Pose2{0.0, 0.0, 0.0});
+  }
+
+  std::ofstream csv_ofs;
+  if (!algo_csv_path.empty()) {
+    csv_ofs.open(algo_csv_path, std::ios::trunc);
+    if (!csv_ofs.is_open()) {
+      std::cerr << "Failed to open --algo-csv output: " << algo_csv_path << "\n";
+      return 1;
+    }
+    csv_ofs
+      << "stamp_s,pose_x,pose_y,pose_theta,m2o_x,m2o_y,m2o_theta,"
+      << "score,inlier_ratio,raw_score,raw_inlier,wall_visibility,frontier_visibility,"
+      << "short_ratio,frontier_ratio,mahal_dist,match_cpu_ms,gyro_bias,"
+      << "reject_streak,reject_flags,state,accepted,fine_on,odom_jump,kidnap_triggered,"
+      << "ekf_solve_failed,ekf_update_clamped,gyro_bias_saturated,global_timeout_lost\n";
+    csv_ofs << std::fixed << std::setprecision(6);
+  }
+
+  std::size_t odom_idx = 0u;
+  std::size_t imu_idx = 0u;
+  std::size_t n_frames = 0u;
+  std::size_t n_accepted = 0u;
+  std::size_t n_tracking = 0u;
+  std::size_t n_degraded = 0u;
+  std::size_t n_lost = 0u;
+  std::size_t n_global = 0u;
+  double score_sum = 0.0;
+  double inlier_sum = 0.0;
+  std::vector<double> cpu_ms_list;
+  cpu_ms_list.reserve(ds.scans.size());
+
+  for (const auto & sc : ds.scans) {
+    while (odom_idx < ds.odoms.size() && ds.odoms[odom_idx].stamp_s <= sc.stamp_s) {
+      const auto & od = ds.odoms[odom_idx++];
+      pipe.push_odom(od.stamp_s, od.pose, od.vx, od.vy, od.wz);
+    }
+    while (imu_idx < ds.imus.size() && ds.imus[imu_idx].stamp_s <= sc.stamp_s) {
+      const auto & im = ds.imus[imu_idx++];
+      (void)pipe.push_imu_gyro(im.stamp_s, im.wz);
+    }
+
+    double scan_ms = 0.0;
+    const sloc::CoreOutput out = sc.have_odom ?
+      pipe.process_scan_with_odom(sc.stamp_s, sc.scan, true, sc.odom_pose, false, &scan_ms) :
+      pipe.process_scan(sc.stamp_s, sc.scan, sc.rel_times_s);
+    const auto diag = pipe.diagnostics_snapshot(&out);
+
+    ++n_frames;
+    if (out.accepted) {++n_accepted;}
+    if (out.state == sloc::LocState::TRACKING) {++n_tracking;} else if (out.state == sloc::LocState::DEGRADED) {
+      ++n_degraded;
+    } else if (out.state == sloc::LocState::LOST) {++n_lost;} else if (out.state == sloc::LocState::GLOBAL) {
+      ++n_global;
+    }
+    score_sum += out.score;
+    inlier_sum += out.inlier_ratio;
+    cpu_ms_list.push_back(diag.match_cpu_ms > 0.0 ? diag.match_cpu_ms : scan_ms);
+
+    if (csv_ofs.is_open()) {
+      csv_ofs
+        << sc.stamp_s << ','
+        << out.pose.x << ',' << out.pose.y << ',' << out.pose.theta << ','
+        << diag.map_to_odom.x << ',' << diag.map_to_odom.y << ',' << diag.map_to_odom.theta << ','
+        << out.score << ',' << out.inlier_ratio << ','
+        << out.diag.raw_score << ',' << out.diag.raw_inlier << ','
+        << out.diag.wall_visibility << ',' << out.diag.frontier_visibility << ','
+        << out.diag.short_ratio << ',' << out.diag.frontier_ratio << ','
+        << out.diag.mahal_dist << ',' << diag.match_cpu_ms << ',' << diag.gyro_bias << ','
+        << out.reject_streak << ',' << out.diag.reject_flags << ','
+        << loc_state_str(out.state) << ','
+        << (out.accepted ? 1 : 0) << ','
+        << (diag.fine_on ? 1 : 0) << ','
+        << (out.diag.odom_jump ? 1 : 0) << ','
+        << (out.diag.kidnap_triggered ? 1 : 0) << ','
+        << (out.diag.ekf_solve_failed ? 1 : 0) << ','
+        << (out.diag.ekf_update_clamped ? 1 : 0) << ','
+        << (out.diag.gyro_bias_saturated ? 1 : 0) << ','
+        << (out.diag.global_timeout_lost ? 1 : 0) << '\n';
+    }
+  }
+
+  const double acc_pct = n_frames > 0u ? (100.0 * static_cast<double>(n_accepted) / n_frames) : 0.0;
+  const double mean_score = n_frames > 0u ? (score_sum / static_cast<double>(n_frames)) : 0.0;
+  const double mean_inlier = n_frames > 0u ? (inlier_sum / static_cast<double>(n_frames)) : 0.0;
+  double mean_cpu_ms = 0.0;
+  double p95_cpu_ms = 0.0;
+  if (!cpu_ms_list.empty()) {
+    for (double v : cpu_ms_list) {mean_cpu_ms += v;}
+    mean_cpu_ms /= static_cast<double>(cpu_ms_list.size());
+    std::sort(cpu_ms_list.begin(), cpu_ms_list.end());
+    const std::size_t p95_idx = std::min(
+      cpu_ms_list.size() - 1u,
+      static_cast<std::size_t>(std::floor(0.95 * static_cast<double>(cpu_ms_list.size()))));
+    p95_cpu_ms = cpu_ms_list[p95_idx];
+  }
+
+  std::cout << std::fixed << std::setprecision(4)
+            << "Localizer replay complete: frames=" << n_frames
+            << " accepted=" << n_accepted << " (" << std::setprecision(1) << acc_pct << "%)"
+            << " tracking=" << n_tracking << " degraded=" << n_degraded
+            << " lost=" << n_lost << " global=" << n_global
+            << std::setprecision(4) << " mean_score=" << mean_score
+            << " mean_inlier=" << mean_inlier
+            << std::setprecision(2) << " mean_cpu_ms=" << mean_cpu_ms
+            << " p95_cpu_ms=" << p95_cpu_ms << "\n";
+
+  if (!summary_json_path.empty()) {
+    std::ofstream jfs(summary_json_path, std::ios::trunc);
+    if (!jfs.is_open()) {
+      std::cerr << "Failed to open --summary-json output: " << summary_json_path << "\n";
+      return 1;
+    }
+    jfs << std::fixed << std::setprecision(4)
+        << "{\n"
+        << "  \"frames\": " << n_frames << ",\n"
+        << "  \"accepted\": " << n_accepted << ",\n"
+        << "  \"acceptance_pct\": " << acc_pct << ",\n"
+        << "  \"tracking\": " << n_tracking << ",\n"
+        << "  \"degraded\": " << n_degraded << ",\n"
+        << "  \"lost\": " << n_lost << ",\n"
+        << "  \"global\": " << n_global << ",\n"
+        << "  \"mean_score\": " << mean_score << ",\n"
+        << "  \"mean_inlier\": " << mean_inlier << ",\n"
+        << "  \"mean_cpu_ms\": " << mean_cpu_ms << ",\n"
+        << "  \"p95_cpu_ms\": " << p95_cpu_ms << "\n"
+        << "}\n";
+  }
+
+  return 0;
+}

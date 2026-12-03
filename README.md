@@ -350,3 +350,41 @@ python3 tools/inspect_blackbox.py fault.slocbb --map map.yaml --csv diag.csv --p
 cmake -S . -B build_core -DSLOC_BUILD_ROS=OFF -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build_core -j$(nproc) && ctest --test-dir build_core --output-on-failure
 ```
+
+---
+
+## 五、资源治理、黑匣子与离线 1:1 复现排障
+
+### 1. 内置基础资源治理与 6 维整机健康哨兵（默认开启，一键可关）
+
+- `LocalizerPipeline`、`MapperPipeline` 及对应 ROS 2 节点默认启用 `ResourceGovernor`（`enable_resource_governor: true`），采用本进程轻量扫描模式（`governor_only_current_process: true`）将实时线程固定至大核、后台线程（回环/重定位/录制/黑匣子）固定至小核并限流；过载（`shed_level >= 2`）时自动触发进程内算法主动降载（`enable_active_shedding: true`），恢复 `NORMAL` 后自动还原。
+- 1 Hz 轻量哨兵采集 6 类整机健康指标（CPU 降频比与温度、Linux PSI `cpu/memory/io`、`iowait%`/`D` 态线程/磁盘剩余空间、`MemAvailable`/`Swap`/`pgmajfault`、内核唤醒抖动 `wakeup_jitter_ms`/`loadavg`、`CLOCK_REALTIME - CLOCK_MONOTONIC` 时钟跳变），并同步发布至 ROS 2 `/diagnostics` 与 UDS 控制面；触发 `SYS_DISK_LOW` 时自动停止 `SLOCRAW1` 录制防止写满磁盘。
+- 条件触发按需全系统外部进程抓拍（`governor_enable_external_monitor: true`）：当整机 CPU ≥ 80%、`iowait` ≥ 15%、内存告急、激光帧间隔 ≥ 250 ms 或黑匣子落盘时，自动抓取 Top-8 耗 CPU 线程（含 `D` 态）与 Top-5 耗内存进程并写入 `SLOCBB03` 黑匣子与 `SLOCRAW1` 录制流。
+- 在 RK3399 / Linux 实车上如需解锁完整 cgroup v2 `cpu.max` 硬限流，运行：
+
+```bash
+./tools/setup_cgroup_v2.sh --check
+sudo ./tools/setup_cgroup_v2.sh --user $USER
+# 或为 systemd 服务安装 Delegate=cpu cpuset memory drop-in：
+sudo ./tools/setup_cgroup_v2.sh --service scan_slam.service
+```
+
+### 2. 无损录制（`SLOCRAW1`）、黑匣子（`SLOCBB03`）与离线自动 Diff
+
+```bash
+# 通过 UDS 控制面（0600 权限）实时查询状态、外部进程占用或启停录制
+python3 tools/scan_slam_ctl.py --sock /tmp/scan_slam_localizer.sock status
+python3 tools/scan_slam_ctl.py --sock /tmp/scan_slam_localizer.sock sys-procs --refresh
+python3 tools/scan_slam_ctl.py --sock /tmp/scan_slam_localizer.sock record-start --out /tmp/run.slocraw
+
+# 检查 SLOCBB03 黑匣子事故包（含系统健康与外部进程 Top-N），并无损导出为 SLOCRAW1
+python3 tools/inspect_blackbox.py /var/log/scan_localizer/blackbox/bb_*.slocbb --export-slocraw /tmp/bb.slocraw
+
+# 建图离线 1:1 回放 + 新旧算法逐帧自动 Diff
+./build/scan_mapper_dataset_eval --input /tmp/run.slocraw --sync --algo-csv /tmp/replay_map.csv --map-out /tmp/new_map
+python3 tools/inspect_recording.py /tmp/run.slocraw --compare-csv /tmp/replay_map.csv --diff-out /tmp/diff_map.json
+
+# 定位离线 1:1 回放 + 新旧算法逐帧自动 Diff
+./build/scan_localizer_dataset_eval --input /tmp/bb.slocraw --map /maps/warehouse.yaml --algo-csv /tmp/replay_loc.csv
+python3 tools/inspect_recording.py /tmp/bb.slocraw --compare-csv /tmp/replay_loc.csv --diff-out /tmp/diff_loc.json
+```

@@ -96,6 +96,11 @@ def build_parser():
 
     sub.add_parser('record-stop', help='Stop active SLOCRAW1 recording')
     sub.add_parser('faults', help='Query recent localization/mapping fault events JSON')
+    sp_sp = sub.add_parser(
+        'sys-procs', help='Query system health & Top-N external CPU/memory processes JSON')
+    sp_sp.add_argument(
+        '--refresh', action='store_true',
+        help='Trigger an immediate on-demand /proc scan before returning')
 
     sp_bb = sub.add_parser('blackbox-trigger', help='Manually trigger a blackbox snapshot')
     sp_bb.add_argument('--detail', default='', help='Optional reason detail text')
@@ -153,6 +158,8 @@ def main(argv=None):
         payload = {'cmd': 'record_stop'}
     elif args.action == 'faults':
         payload = {'cmd': 'faults'}
+    elif args.action == 'sys-procs':
+        payload = {'cmd': 'sys_procs', 'refresh': bool(args.refresh)}
     elif args.action == 'blackbox-trigger':
         payload = {'cmd': 'blackbox_trigger', 'detail': args.detail}
     else:

@@ -17,3 +17,11 @@
     map_max_pool_levels: 8            # 6.4m 根块 @5cm，将顶层播种块数压降为 1/4（额外内存仅 ~1~2MB）
     map_max_memory_mb: 384            # 2GB 板卡保守内存上限
     map_release_before_load: true     # 热切图前先释放旧场，规避 2x 内存峰值
+
+    # 基础资源治理、主动降载与 6 维整机健康/外部进程监控（默认开启，可按需关闭）
+    enable_resource_governor: true
+    enable_active_shedding: true
+    governor_dry_run: false
+    governor_interval_ms: 1000
+    governor_only_current_process: true
+    governor_enable_external_monitor: true
