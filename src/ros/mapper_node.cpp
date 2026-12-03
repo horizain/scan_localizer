@@ -102,6 +102,7 @@ void MapperNode::declareParameters()
   declare_parameter<double>("hit_prob", 0.65);
   declare_parameter<double>("miss_prob", 0.40);
   declare_parameter<double>("max_ray_range", 25.0);
+  declare_parameter<double>("max_free_ray_range", 0.0);
   declare_parameter<int>("submap_num_scans", 45);
   declare_parameter<double>("keyframe_dist_m", 0.25);
   declare_parameter<double>("keyframe_ang_rad", 0.15);
@@ -164,6 +165,12 @@ void MapperNode::declareParameters()
   declare_parameter<double>("loop_map_resolution_m", 0.05);
   declare_parameter<int>("max_cached_loop_fields", 32);
   declare_parameter<bool>("final_map_reproject", false);
+  declare_parameter<double>("reproj_max_free_ray_range", 8.0);
+  declare_parameter<double>("reproj_max_hit_range", 9.5);
+  declare_parameter<double>("reproj_grazing_angle_deg", 75.0);
+  declare_parameter<int>("reproj_min_occ_hits", 2);
+  declare_parameter<bool>("enable_map_auto_align", false);
+  declare_parameter<bool>("enable_imu_scale_guard", true);
   declare_parameter<bool>("enable_dynamic_filter", true);
   declare_parameter<std::vector<int64_t>>("loop_worker_cpu_affinity", std::vector<int64_t>{});
   declare_parameter<int>("loop_worker_nice", 10);
@@ -201,6 +208,7 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
   cfg.core.submap.hit_prob = get_parameter("hit_prob").as_double();
   cfg.core.submap.miss_prob = get_parameter("miss_prob").as_double();
   cfg.core.submap.max_ray_range = get_parameter("max_ray_range").as_double();
+  cfg.core.submap.max_free_ray_range = get_parameter("max_free_ray_range").as_double();
   cfg.core.submap_num_scans = static_cast<int>(get_parameter("submap_num_scans").as_int());
   cfg.core.keyframe_dist_m = get_parameter("keyframe_dist_m").as_double();
   cfg.core.keyframe_ang_rad = get_parameter("keyframe_ang_rad").as_double();
@@ -279,6 +287,15 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
   cfg.core.max_cached_loop_fields =
     static_cast<int>(get_parameter("max_cached_loop_fields").as_int());
   cfg.core.final_map_reproject = get_parameter("final_map_reproject").as_bool();
+  cfg.core.reproj_max_free_ray_range =
+    get_parameter("reproj_max_free_ray_range").as_double();
+  cfg.core.reproj_max_hit_range = get_parameter("reproj_max_hit_range").as_double();
+  cfg.core.reproj_grazing_angle_deg =
+    get_parameter("reproj_grazing_angle_deg").as_double();
+  cfg.core.reproj_min_occ_hits =
+    static_cast<int>(get_parameter("reproj_min_occ_hits").as_int());
+  cfg.core.enable_map_auto_align = get_parameter("enable_map_auto_align").as_bool();
+  cfg.core.enable_imu_scale_guard = get_parameter("enable_imu_scale_guard").as_bool();
   cfg.core.submap.enable_dynamic_filter = get_parameter("enable_dynamic_filter").as_bool();
 
   const auto aff = get_parameter("loop_worker_cpu_affinity").as_integer_array();

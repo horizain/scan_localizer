@@ -7,8 +7,14 @@
     enable_bond: true
 
     # 建图质量与防错台护栏
+    enable_imu_scale_guard: true
     enable_dynamic_filter: true
     final_map_reproject: true
+    reproj_max_free_ray_range: 8.0
+    reproj_max_hit_range: 9.5
+    reproj_grazing_angle_deg: 75.0
+    reproj_min_occ_hits: 2
+    enable_map_auto_align: false
     scan_timeout: 2.0
 
     # 现场黑匣子与事故包持久化（落盘至非 /tmp 持久目录，自动联动磁盘剩余空间监控）
