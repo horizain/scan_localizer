@@ -1990,26 +1990,28 @@ OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const
     return OccupancyGrid{};
   }
   if (force_reproject) {
-    // 全轨迹终态重投影：自由空间截断 8m、命中截断 9.5m、滤除 >=75° 掠射并要求 >=2 帧命中
     SubmapConfig reproj_cfg = cfg_.submap;
     reproj_cfg.enable_dynamic_filter = false;
     reproj_cfg.dedup_log_odds_per_scan = true;
-    if (reproj_cfg.max_free_ray_range <= 0.0) {
-      reproj_cfg.max_free_ray_range = 8.0;
+    if (reproj_cfg.max_free_ray_range <= 0.0 && cfg_.reproj_max_free_ray_range > 0.0) {
+      reproj_cfg.max_free_ray_range = cfg_.reproj_max_free_ray_range;
     }
-    reproj_cfg.max_ray_range =
-      std::min(reproj_cfg.max_ray_range, std::max(9.5, reproj_cfg.max_free_ray_range + 1.5));
+    if (cfg_.reproj_max_hit_range > 0.0) {
+      reproj_cfg.max_ray_range = std::min(reproj_cfg.max_ray_range, cfg_.reproj_max_hit_range);
+    }
     reproj_cfg.hit_prob = std::max(reproj_cfg.hit_prob, 0.68);
     reproj_cfg.miss_prob = std::max(reproj_cfg.miss_prob, 0.42);
     reproj_cfg.occ_thresh = std::max(reproj_cfg.occ_thresh, 0.60);
-    if (keyframes_.size() >= 10u) {
-      reproj_cfg.min_occ_hits = std::max(reproj_cfg.min_occ_hits, 2);
+    if (keyframes_.size() >= 10u && cfg_.reproj_min_occ_hits > 1) {
+      reproj_cfg.min_occ_hits = std::max(reproj_cfg.min_occ_hits, cfg_.reproj_min_occ_hits);
     }
     ScanFilterConfig reproj_filter;
-    reproj_filter.max_grazing_angle_deg = 75.0;
+    reproj_filter.max_grazing_angle_deg = cfg_.reproj_grazing_angle_deg;
+    const bool use_grazing = (cfg_.reproj_grazing_angle_deg > 10.0 &&
+      cfg_.reproj_grazing_angle_deg < 89.5);
     SubmapGrid global_grid(-1, Pose2{}, reproj_cfg);
     for (const auto & kf : keyframes_) {
-      const Scan filtered = (kf.scan.points.size() >= 32u) ?
+      const Scan filtered = (use_grazing && kf.scan.points.size() >= 32u) ?
         filter_scan(kf.scan, reproj_filter) : kf.scan;
       global_grid.insertScan(graph_.nodePose(kf.id), filtered);
     }
@@ -2018,9 +2020,103 @@ OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const
   return buildGlobalMapFromSnapshot(captureGlobalMapSnapshot());
 }
 
+double MapperCore::alignToDominantWallAxis()
+{
+  if (keyframes_.empty() || graph_.numNodes() == 0u) {
+    return 0.0;
+  }
+  constexpr int kBins = 180;
+  constexpr double kHalfPi = 0.5 * kPi;
+  constexpr double kQuarterPi = 0.25 * kPi;
+  std::array<double, kBins> hist{};
+  hist.fill(0.0);
+  int total_chords = 0;
+  const std::size_t kf_step = std::max<std::size_t>(1u, keyframes_.size() / 200u);
+  for (std::size_t ki = 0; ki < keyframes_.size(); ki += kf_step) {
+    const auto & kf = keyframes_[ki];
+    const std::size_t n = kf.scan.points.size();
+    if (n < 16u) {
+      continue;
+    }
+    const Pose2 p = graph_.nodePose(kf.id);
+    const double c = std::cos(p.theta);
+    const double s = std::sin(p.theta);
+    const std::size_t stride = std::max<std::size_t>(1u, n / 180u);
+    for (std::size_t i = 0; i + stride < n; i += stride) {
+      const Vec2 & a = kf.scan.points[i];
+      const Vec2 & b = kf.scan.points[i + stride];
+      const double dxb = b.x() - a.x();
+      const double dyb = b.y() - a.y();
+      const double len = std::hypot(dxb, dyb);
+      if (len < 0.10 || len > 0.80) {
+        continue;
+      }
+      const double wx = c * dxb - s * dyb;
+      const double wy = s * dxb + c * dyb;
+      double ang = std::atan2(wy, wx);
+      ang = std::fmod(ang + 2.0 * kPi, kHalfPi);
+      if (ang >= kQuarterPi) {
+        ang -= kHalfPi;
+      }
+      int bin = static_cast<int>(std::floor((ang + kQuarterPi) / kHalfPi * kBins));
+      bin = std::clamp(bin, 0, kBins - 1);
+      hist[static_cast<std::size_t>(bin)] += len;
+      ++total_chords;
+    }
+  }
+  if (total_chords < 64) {
+    return 0.0;
+  }
+  std::array<double, kBins> smooth{};
+  double sum = 0.0;
+  int best_bin = 0;
+  double best_val = -1.0;
+  for (int i = 0; i < kBins; ++i) {
+    const auto at = [&](int idx) {
+        return hist[static_cast<std::size_t>((idx + kBins) % kBins)];
+      };
+    const double v = (at(i - 2) + 4.0 * at(i - 1) + 6.0 * at(i) +
+      4.0 * at(i + 1) + at(i + 2)) / 16.0;
+    smooth[static_cast<std::size_t>(i)] = v;
+    sum += v;
+    if (v > best_val) {
+      best_val = v;
+      best_bin = i;
+    }
+  }
+  const double mean_val = sum / static_cast<double>(kBins);
+  if (mean_val <= 1e-9 || (best_val / mean_val) < 2.0) {
+    return 0.0;
+  }
+  const double y0 = smooth[static_cast<std::size_t>((best_bin - 1 + kBins) % kBins)];
+  const double y1 = smooth[static_cast<std::size_t>(best_bin)];
+  const double y2 = smooth[static_cast<std::size_t>((best_bin + 1) % kBins)];
+  const double denom = (y0 - 2.0 * y1 + y2);
+  const double delta = (std::abs(denom) > 1e-9) ?
+    std::clamp(0.5 * (y0 - y2) / denom, -0.5, 0.5) : 0.0;
+  const double dom_ang = ((static_cast<double>(best_bin) + 0.5 + delta) /
+    static_cast<double>(kBins)) * kHalfPi - kQuarterPi;
+  const double rot_rad = -dom_ang;
+  if (std::abs(rot_rad) < 0.0035) {
+    return 0.0;
+  }
+  const Pose2 rot(0.0, 0.0, rot_rad);
+  for (std::size_t i = 0; i < graph_.numNodes(); ++i) {
+    const int nid = static_cast<int>(i);
+    graph_.setNodePose(nid, rot * graph_.nodePose(nid));
+  }
+  current_pose_ = rot * current_pose_;
+  last_kf_pose_ = rot * last_kf_pose_;
+  ++map_version_;
+  return rot_rad;
+}
+
 bool MapperCore::saveMapYaml(const std::string & base_path, std::string & err)
 {
   optimizeGraph();
+  if (cfg_.enable_map_auto_align) {
+    (void)alignToDominantWallAxis();
+  }
   const OccupancyGrid grid = buildGlobalMap(cfg_.final_map_reproject);
   if (grid.width <= 0 || grid.height <= 0) {
     err = "MapperCore::saveMapYaml: empty global map";

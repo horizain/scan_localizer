@@ -34,6 +34,7 @@ scan_mapper:
     hit_prob: 0.65
     miss_prob: 0.40
     max_ray_range: 25.0
+    max_free_ray_range: 0.0
     submap_num_scans: 45
     keyframe_dist_m: 0.25
     keyframe_ang_rad: 0.15
@@ -73,8 +74,14 @@ scan_mapper:
     loop_max_edges_per_check: 2
     loop_map_resolution_m: 0.05
     max_cached_loop_fields: 32
+    enable_imu_scale_guard: true
     enable_dynamic_filter: true
     final_map_reproject: false
+    reproj_max_free_ray_range: 8.0
+    reproj_max_hit_range: 9.5
+    reproj_grazing_angle_deg: 75.0
+    reproj_min_occ_hits: 2
+    enable_map_auto_align: false
     loop_worker_cpu_affinity: []
     loop_worker_nice: 10
     blackbox_enabled: false

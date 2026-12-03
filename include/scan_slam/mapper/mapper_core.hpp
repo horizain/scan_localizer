@@ -136,7 +136,12 @@ struct MapperConfig
   double odom_info_floor_xy{25.0};   // 各向异性里程计边沿退化方向正则下限
   double odom_info_floor_theta{25.0};  // 各向异性里程计边航向正则下限
   double loop_info_scale{0.5};       // 闭环 Hessian 信息缩放因子
-  bool final_map_reproject{true};    // saveMapYaml 时默认启用全关键帧终态重投影以消除子图残影
+  bool final_map_reproject{true};         // saveMapYaml 默认启用全关键帧终态重投影
+  double reproj_max_free_ray_range{8.0};  // 终态重投影自由空间截断距离 (m)
+  double reproj_max_hit_range{9.5};       // 终态重投影障碍命中截断距离 (m)
+  double reproj_grazing_angle_deg{75.0};  // 终态重投影掠射角剔除阈值 (deg, <=0 关闭)
+  int reproj_min_occ_hits{2};             // 终态重投影占据格最少命中帧数
+  bool enable_map_auto_align{false};      // 导出前自动按主墙轴拉平地图与位姿图
   PoseGraphOptions graph_opt{};
 
   // Lifelong 终身建图内存上限（<=0 不淘汰；>0 时按空间高重叠优先淘汰陈旧子图）
@@ -289,6 +294,9 @@ public:
 
   // 触发一次全局位姿图优化并同步当前位姿
   PoseGraphStats optimizeGraph();
+
+  // 按曼哈顿主墙轴刚性旋转位姿图与当前位姿使地图横平竖直（返回旋转角 rad）
+  double alignToDominantWallAxis();
 
   // 合成全局 OccupancyGrid（默认子图级逆向 Log-Odds 拼图；force_reproject=true 时全关键帧重投影）
   OccupancyGrid buildGlobalMap(bool force_reproject = false) const;

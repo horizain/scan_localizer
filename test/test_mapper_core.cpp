@@ -1149,3 +1149,44 @@ TEST(MapperCoreTest, ImuScaleAnomalyGuardDisablesCorruptedGyroAndPreservesYaw)
   const double expected_yaw = wrap_angle(35.0 * kStepYaw);
   EXPECT_LT(std::abs(wrap_angle(mapper.currentPose().theta - expected_yaw)), 0.055);
 }
+
+TEST(MapperCoreTest, AlignToDominantWallAxisLevelsTiltedMap)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  std::mt19937 rng(123);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.005;
+
+  MapperConfig cfg;
+  cfg.use_imu = false;
+  cfg.enable_loop_closure = false;
+  MapperCore mapper(cfg);
+
+  // 机器人初始朝向相对仓库主墙倾斜 +15°（0.2618 rad），建图后整图相对横平竖直偏斜 -15°
+  constexpr double kTiltRad = 15.0 * kPi / 180.0;
+  Pose2 gt(6.0, 5.0, kTiltRad);
+  Pose2 odom(0.0, 0.0, 0.0);
+  for (int i = 0; i < 15; ++i) {
+    if (i > 0) {
+      const Pose2 step(0.30, 0.0, 0.0);
+      gt = gt * step;
+      odom = odom * step;
+    }
+    const auto scan = sim::make_scan(wh, gt, scfg, rng);
+    (void)mapper.processScan(static_cast<double>(i) * 0.1, scan, odom);
+  }
+
+  const Pose2 pose_before = mapper.currentPose();
+  const double rot = mapper.alignToDominantWallAxis();
+  // 旋转角应接近 +15°（将 -15° 偏斜的墙体拉平至 0°）
+  EXPECT_NEAR(rot, kTiltRad, 0.035);
+  // 当前位姿与位姿图节点应同步刚性旋转
+  const Pose2 expected_pose = Pose2(0.0, 0.0, rot) * pose_before;
+  EXPECT_NEAR(mapper.currentPose().x, expected_pose.x, 1e-6);
+  EXPECT_NEAR(mapper.currentPose().y, expected_pose.y, 1e-6);
+  EXPECT_NEAR(wrap_angle(mapper.currentPose().theta - expected_pose.theta), 0.0, 1e-6);
+  // 再次调用应已对齐，不再旋转
+  EXPECT_NEAR(mapper.alignToDominantWallAxis(), 0.0, 1e-6);
+}
