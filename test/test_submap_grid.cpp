@@ -268,3 +268,97 @@ TEST(SubmapGridTest, BevDescriptorRotationInvarianceAcrossOppositeHeadings)
   EXPECT_NEAR(n2, 1.0, 1e-4);
   EXPECT_GT(dot, 0.95);
 }
+
+TEST(SubmapGridTest, DynamicGhostRemovalSuppressesMovingObstaclesAndPreservesStaticWalls)
+{
+  auto make_room_scan = [](bool with_mover, double mover_x, double mover_y) {
+      sloc::Scan sc;
+      const int n = 360;
+      for (int i = 0; i < n; ++i) {
+        const double ang = -M_PI + 2.0 * M_PI * static_cast<double>(i) / static_cast<double>(n);
+        const double dx = std::cos(ang);
+        const double dy = std::sin(ang);
+        // 静态房间边界 x=±5.0, y=±5.0
+        double best_r = 1e9;
+        if (std::abs(dx) > 1e-6) {
+          const double tx = ((dx > 0.0) ? 5.0 : -5.0) / dx;
+          if (tx > 0.0 && tx < best_r) {best_r = tx;}
+        }
+        if (std::abs(dy) > 1e-6) {
+          const double ty = ((dy > 0.0) ? 5.0 : -5.0) / dy;
+          if (ty > 0.0 && ty < best_r) {best_r = ty;}
+        }
+        // 可选移动行人/叉车（半径 0.35m 圆盘）
+        if (with_mover) {
+          const double b = -(dx * mover_x + dy * mover_y);
+          const double c = mover_x * mover_x + mover_y * mover_y - 0.35 * 0.35;
+          const double disc = b * b - c;
+          if (disc >= 0.0) {
+            const double t = -b - std::sqrt(disc);
+            if (t > 0.2 && t < best_r) {best_r = t;}
+          }
+        }
+        sc.points.emplace_back(dx * best_r, dy * best_r);
+      }
+      return sc;
+    };
+
+  // 场景 A：已建好空闲走廊后，移动行人穿行并短暂停留（在线动态点抑制）
+  sloc::SubmapConfig cfg_on;
+  cfg_on.resolution = 0.05;
+  cfg_on.enable_dynamic_filter = true;
+  sloc::SubmapGrid sm_on(0, sloc::Pose2{}, cfg_on);
+
+  // 先建立 10 帧空房间（形成高置信度空闲区与静态墙）
+  const sloc::Scan empty_scan = make_room_scan(false, 0.0, 0.0);
+  for (int i = 0; i < 10; ++i) {
+    sm_on.insertScan(sloc::Pose2{}, empty_scan);
+  }
+  // 行人在 (2.0, 0.0) 处出现 3 帧
+  const sloc::Scan mover_scan = make_room_scan(true, 2.0, 0.0);
+  for (int i = 0; i < 3; ++i) {
+    sm_on.insertScan(sloc::Pose2{}, mover_scan);
+  }
+  EXPECT_GT(sm_on.dynamicPointsFiltered(), 0u);
+
+  // 场景 B：行人先在初始 3 帧出现，随后离开，后 10 帧射线穿透该位置（多帧一致性净化）
+  sloc::SubmapGrid sm_early_on(1, sloc::Pose2{}, cfg_on);
+  for (int i = 0; i < 3; ++i) {
+    sm_early_on.insertScan(sloc::Pose2{}, mover_scan);
+  }
+  for (int i = 0; i < 10; ++i) {
+    sm_early_on.insertScan(sloc::Pose2{}, empty_scan);
+  }
+
+  auto count_ghosts_and_walls = [](const sloc::OccupancyGrid & g) {
+      int ghosts = 0;
+      int walls = 0;
+      for (int y = 0; y < g.height; ++y) {
+        const double wy = g.origin_y + (static_cast<double>(y) + 0.5) * g.resolution;
+        for (int x = 0; x < g.width; ++x) {
+          const double wx = g.origin_x + (static_cast<double>(x) + 0.5) * g.resolution;
+          if (g.cells[static_cast<std::size_t>(y) * g.width + x] == 100) {
+            if (std::hypot(wx - 2.0, wy) <= 0.6) {++ghosts;}
+            if (std::abs(std::abs(wx) - 5.0) <= 0.15 || std::abs(std::abs(wy) - 5.0) <= 0.15) {
+              ++walls;
+            }
+          }
+        }
+      }
+      return std::pair<int, int>{ghosts, walls};
+    };
+
+  const auto [ghosts_a, walls_a] = count_ghosts_and_walls(sm_on.toOccupancyGrid());
+  EXPECT_EQ(ghosts_a, 0);
+  EXPECT_GT(walls_a, 100);
+
+  const auto [ghosts_b, walls_b] = count_ghosts_and_walls(sm_early_on.toOccupancyGrid());
+  EXPECT_EQ(ghosts_b, 0);
+  EXPECT_GT(walls_b, 100);
+
+  // 冻结压缩后仍零鬼影且静态墙完整保留
+  sm_on.compressOnFreeze();
+  const auto [ghosts_frozen, walls_frozen] = count_ghosts_and_walls(sm_on.toOccupancyGrid());
+  EXPECT_EQ(ghosts_frozen, 0);
+  EXPECT_GT(walls_frozen, 100);
+}

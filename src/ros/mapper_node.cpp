@@ -158,6 +158,7 @@ void MapperNode::declareParameters()
   declare_parameter<double>("loop_map_resolution_m", 0.05);
   declare_parameter<int>("max_cached_loop_fields", 32);
   declare_parameter<bool>("final_map_reproject", false);
+  declare_parameter<bool>("enable_dynamic_filter", true);
   declare_parameter<std::vector<int64_t>>("loop_worker_cpu_affinity", std::vector<int64_t>{});
   declare_parameter<int>("loop_worker_nice", 10);
 }
@@ -263,6 +264,7 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
   cfg.core.max_cached_loop_fields =
     static_cast<int>(get_parameter("max_cached_loop_fields").as_int());
   cfg.core.final_map_reproject = get_parameter("final_map_reproject").as_bool();
+  cfg.core.submap.enable_dynamic_filter = get_parameter("enable_dynamic_filter").as_bool();
 
   const auto aff = get_parameter("loop_worker_cpu_affinity").as_integer_array();
   cfg.loop_worker.cpu_affinity.clear();
