@@ -120,6 +120,10 @@ void MapperNode::declareParameters()
   declare_parameter<int>("intensity_loop_max_candidates", 3);
   declare_parameter<std::string>("control_socket_path", "");
   declare_parameter<bool>("blackbox_enabled", false);
+  declare_parameter<bool>("enable_resource_governor", true);
+  declare_parameter<bool>("governor_dry_run", false);
+  declare_parameter<int>("governor_interval_ms", 1000);
+  declare_parameter<bool>("governor_only_current_process", true);
   declare_parameter<std::string>("blackbox_output_dir", "/tmp/scan_mapper_blackbox");
   declare_parameter<bool>("enable_tilt_projection", false);
   declare_parameter<double>("imu_bias_alpha", 0.08);
@@ -210,6 +214,12 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
     static_cast<int>(get_parameter("intensity_loop_max_candidates").as_int());
   cfg.control_socket_path = get_parameter("control_socket_path").as_string();
   cfg.blackbox.enabled = get_parameter("blackbox_enabled").as_bool();
+  cfg.enable_resource_governor = get_parameter("enable_resource_governor").as_bool();
+  cfg.governor.dry_run = get_parameter("governor_dry_run").as_bool();
+  cfg.governor.interval_ms =
+    static_cast<int>(get_parameter("governor_interval_ms").as_int());
+  cfg.governor.only_current_process =
+    get_parameter("governor_only_current_process").as_bool();
   cfg.blackbox.output_dir = get_parameter("blackbox_output_dir").as_string();
   cfg.blackbox.role = "mapper";
   cfg.core.enable_tilt_projection = get_parameter("enable_tilt_projection").as_bool();

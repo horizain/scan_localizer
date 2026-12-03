@@ -199,6 +199,10 @@ private:
   double global_retry_cooldown_s_{1.5};
   double global_retry_move_m_{0.15};
   bool blackbox_enabled_{false};
+  bool enable_resource_governor_{true};
+  bool governor_dry_run_{false};
+  int governor_interval_ms_{1000};
+  bool governor_only_current_process_{true};
   std::string blackbox_output_dir_{"/tmp/scan_localizer_blackbox"};
   std::string pose_persist_path_{};
   std::string semantic_zones_path_{};

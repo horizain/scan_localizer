@@ -67,6 +67,10 @@ enum class FaultCode : std::uint16_t
   kBlackboxWriteFailed = 14,
   kManualBlackboxTrigger = 15,
   kRosTfExtrinsicFailed = 16,
+  kGovThermalThrottle = 17,
+  kGovOverloadShedding = 18,
+  kGovRunawayThread = 19,
+  kGovRssLimitExceeded = 20,
 
   // ---- 定位全链路 (100..199) ----
   kLocNoMap = 100,
@@ -159,6 +163,10 @@ inline const char * fault_code_name(FaultCode code)
     case FaultCode::kBlackboxWriteFailed: return "BLACKBOX_WRITE_FAILED";
     case FaultCode::kManualBlackboxTrigger: return "MANUAL_BLACKBOX_TRIGGER";
     case FaultCode::kRosTfExtrinsicFailed: return "ROS_TF_EXTRINSIC_FAILED";
+    case FaultCode::kGovThermalThrottle: return "GOV_THERMAL_THROTTLE";
+    case FaultCode::kGovOverloadShedding: return "GOV_OVERLOAD_SHEDDING";
+    case FaultCode::kGovRunawayThread: return "GOV_RUNAWAY_THREAD";
+    case FaultCode::kGovRssLimitExceeded: return "GOV_RSS_LIMIT_EXCEEDED";
     case FaultCode::kLocNoMap: return "LOC_NO_MAP";
     case FaultCode::kLocMapLoadFailed: return "LOC_MAP_LOAD_FAILED";
     case FaultCode::kLocSemanticZoneLoadFailed: return "LOC_SEMANTIC_ZONE_LOAD_FAILED";
