@@ -46,9 +46,9 @@ struct SubmapConfig
   double free_thresh{0.45};       // 导出空闲阈值
   int padding_cells{32};          // 扩容单侧预留边距 (cells)
   double max_ray_range{25.0};      // 障碍物命中参与建图的最大激光距离 (m)
-  double max_free_ray_range{0.0};  // 自由空间涂白射线最大截断距离 (m)，<=0 表示与 max_ray_range 一致（终态重投影默认 8m）
-  int min_occ_hits{1};             // 导出占据格所需最少命中帧数（全图重投影时可设为 2 消除远距单帧重影）
-  bool dedup_log_odds_per_scan{false};  // 单帧内 log-odds 按栅格去重（全图重投影开启，活跃子图关闭以保真首帧配准对比度）
+  double max_free_ray_range{0.0};  // 自由空间涂白截断距离 (m)，<=0 随 max_ray_range
+  int min_occ_hits{1};             // 导出占据格最少命中帧数（全图重投影自动设 2）
+  bool dedup_log_odds_per_scan{false};  // 单帧 log-odds 按格去重（全图重投影开启）
   double tsdf_trunc_m{0.15};      // 2D 连续 TSDF 截断带宽 (m)，解耦分辨率与捕获盆
   bool use_tsdf_matching{true};   // 活跃子图前端配准是否启用连续 TSDF 亚栅格精修
   bool use_intensity_layer{false};  // 是否按需构建轻量 2D 反射强度层（默认关闭零开销）
