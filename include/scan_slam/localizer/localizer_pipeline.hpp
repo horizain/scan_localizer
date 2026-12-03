@@ -131,8 +131,12 @@ public:
   void stop_control_ipc();
   bool start_recording(
     const std::string & out_path, std::string & err,
-    std::size_t max_file_bytes = 0u, std::size_t max_rotated_files = 5u);
+    std::size_t max_file_bytes = 0u, std::size_t max_rotated_files = 5u,
+    bool compress_rotated = false);
   void stop_recording();
+  void record_meta(const std::string & key, const std::string & value);
+  void report_external_fault(
+    const FaultEvent & ev, bool trigger_blackbox_bundle = false);
   void trigger_blackbox(
     BlackboxTrigger reason = BlackboxTrigger::kExternalRequest,
     const std::string & detail = "");
@@ -257,6 +261,7 @@ private:
   bool global_capture_active_{false};
   double last_global_checkpoint_s_{0.0};
   double last_global_fail_log_s_{-1e18};
+  double last_sys_stat_stamp_s_{-1e18};
   void emit_fault(
     const FaultEvent & ev,
     bool trigger_blackbox = false,

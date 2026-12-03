@@ -62,6 +62,7 @@ enum class SlocRawRecordType : std::uint8_t
   kMapperResult = 5u,
   kLocalizerResult = 6u,
   kFault = 7u,
+  kSysStat = 8u,
 };
 
 struct RawScanFlag
@@ -149,6 +150,20 @@ struct SlocRawScanRecord
   std::vector<double> rel_times_s{};
 };
 
+struct RecordedSysStat
+{
+  double stamp_s{0.0};
+  float rss_mb{0.0f};
+  float match_cpu_ms{0.0f};
+  float worker_cpu_ms{0.0f};
+  std::uint32_t queue_depth{0u};
+  std::uint64_t recorder_dropped{0u};
+  std::uint64_t worker_dropped{0u};
+  std::uint64_t total_faults{0u};
+};
+
+float read_process_rss_mb();
+
 struct SlocRawDataset
 {
   std::uint16_t format_version{0u};
@@ -159,6 +174,7 @@ struct SlocRawDataset
   std::vector<RecordedMapperResult> mapper_results{};
   std::vector<RecordedLocalizerResult> localizer_results{};
   std::vector<FaultEvent> faults{};
+  std::vector<RecordedSysStat> sys_stats{};
   std::uint64_t total_records{0u};
   std::uint64_t crc_errors{0u};
   bool truncated_tail{false};
@@ -186,7 +202,8 @@ public:
     const std::string & path,
     std::string & err,
     std::size_t max_file_bytes = 0u,
-    std::size_t max_rotated_files = 5u);
+    std::size_t max_rotated_files = 5u,
+    bool compress_rotated = false);
   void stop();
 
   bool is_recording() const {return recording_.load(std::memory_order_acquire);}
@@ -199,6 +216,7 @@ public:
   std::uint64_t write_errors() const {return write_errors_.load(std::memory_order_relaxed);}
   std::uint64_t bytes_written() const {return bytes_written_.load(std::memory_order_relaxed);}
   std::uint64_t rotations() const {return rotations_.load(std::memory_order_relaxed);}
+  std::size_t queue_depth() const;
   std::string output_path() const;
 
   void record_meta(const std::string & key, const std::string & value);
@@ -212,13 +230,17 @@ public:
   void record_mapper_result(const RecordedMapperResult & res);
   void record_localizer_result(const RecordedLocalizerResult & res);
   void record_fault(const FaultEvent & ev);
+  void record_sys_stat(const RecordedSysStat & st);
 
 private:
   void enqueue_frame(std::vector<std::uint8_t> frame);
-  void writer_loop(std::string path, std::size_t max_file_bytes, std::size_t max_rotated_files);
+  void writer_loop(
+    std::string path, std::size_t max_file_bytes,
+    std::size_t max_rotated_files, bool compress_rotated);
   bool rotate_files(
     const std::string & path,
     std::size_t max_rotated_files,
+    bool compress_rotated,
     std::vector<std::pair<std::string, std::string>> & metas);
 
   std::size_t max_queued_records_{4096u};

@@ -26,6 +26,7 @@ TOOLS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'tools
 sys.path.insert(0, TOOLS_DIR)
 
 import inspect_blackbox as ib  # noqa: E402
+import inspect_recording as ir  # noqa: E402
 
 
 def _pack_str16(text: str) -> bytes:
@@ -144,6 +145,13 @@ class InspectBlackboxTest(unittest.TestCase):
             self.assertIn('SCAN 12.000000', slocds_txt)
             self.assertIn('INTENSITY 12.000000', slocds_txt)
             self.assertIn('FAULT 12.500000 LOCALIZER ERROR 109 LOC_GATE_WALL_PHYS', slocds_txt)
+            slocraw_path = os.path.join(tmp, 'replay.slocraw')
+            ib.export_slocraw(bundle, slocraw_path)
+            raw_rec = ir.parse_slocraw(slocraw_path)
+            self.assertEqual(raw_rec['crc_errors'], 0)
+            self.assertEqual(len(raw_rec['scans']), sum(1 for sc in bundle.scans if sc.points))
+            self.assertEqual(len(raw_rec['odoms']), len(bundle.odoms))
+            self.assertEqual(len(raw_rec['faults']), len(bundle.faults))
 
     def test_rejects_crc_bitflip_and_truncated_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

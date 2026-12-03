@@ -595,6 +595,19 @@ void MapperNode::onSecondaryScan(
   Scan parsed;
   std::vector<double> rel_times;
   if (!parseLaserScan(*msg, /*require_tf=*/true, parsed, rel_times)) {
+    std::shared_ptr<MapperPipeline> pipe;
+    {
+      std::lock_guard<std::mutex> lk(pipeline_mtx_);
+      pipe = pipeline_;
+    }
+    if (pipe) {
+      const rclcpp::Time st(msg->header.stamp);
+      const double ts = st.nanoseconds() > 0 ? st.seconds() : now().seconds();
+      pipe->report_external_fault(make_fault(
+        ts, FaultSource::kMapper, FaultSeverity::kWarn,
+        FaultCode::kRosTfExtrinsicFailed, static_cast<double>(idx), 0.0,
+        "secondary lidar TF extrinsic lookup or scan parse failed"));
+    }
     return;
   }
   const rclcpp::Time stamp(msg->header.stamp);
@@ -621,10 +634,16 @@ void MapperNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr msg)
   const bool multi_lidar = (scan_topics_.size() >= 2u);
   Scan scan;
   std::vector<double> rel_times;
-  static_cast<void>(parseLaserScan(*msg, /*require_tf=*/false, scan, rel_times));
+  const bool parsed_ok = parseLaserScan(*msg, /*require_tf=*/false, scan, rel_times);
 
   const rclcpp::Time stamp(msg->header.stamp);
   const double stamp_s = stamp.nanoseconds() > 0 ? stamp.seconds() : now().seconds();
+  if (!parsed_ok) {
+    pipe->report_external_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+      FaultCode::kEmptyOrInvalidScan, static_cast<double>(msg->ranges.size()), 0.0,
+      "primary lidar parseLaserScan produced zero valid points"));
+  }
 
   // 多雷达同步融合：将同步窗口内副雷达点云与各自安装原点经时间戳运动补偿后合并至主帧
   if (multi_lidar) {

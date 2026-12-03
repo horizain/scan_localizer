@@ -896,7 +896,17 @@ void LocalizerNode::onSecondaryScan(
   if (!active_.load() || !m) {return;}
   Scan parsed;
   rclcpp::Time stamp(0, 0, get_clock()->get_clock_type());
-  if (!parseLaserScan(*m, true, parsed, stamp)) {return;}
+  if (!parseLaserScan(*m, true, parsed, stamp)) {
+    auto pipe = getPipeline();
+    if (pipe) {
+      const double ts = stamp.nanoseconds() > 0 ? stamp.seconds() : now().seconds();
+      pipe->report_external_fault(make_fault(
+        ts, FaultSource::kLocalizer, FaultSeverity::kWarn,
+        FaultCode::kRosTfExtrinsicFailed, static_cast<double>(idx), 0.0,
+        "secondary lidar TF extrinsic lookup or scan parse failed"));
+    }
+    return;
+  }
   const double stamp_s =
     stamp.nanoseconds() > 0 ? stamp.seconds() : now().seconds();
   std::lock_guard<std::mutex> slk(sensor_mtx_);
@@ -925,7 +935,13 @@ void LocalizerNode::onScan(const sensor_msgs::msg::LaserScan::SharedPtr m)
 
   Scan scan;
   rclcpp::Time scan_stamp(0, 0, get_clock()->get_clock_type());
-  static_cast<void>(parseLaserScan(*m, multi_lidar, scan, scan_stamp));
+  if (!parseLaserScan(*m, multi_lidar, scan, scan_stamp)) {
+    const double ts = scan_stamp.nanoseconds() > 0 ? scan_stamp.seconds() : now().seconds();
+    pipe->report_external_fault(make_fault(
+      ts, FaultSource::kLocalizer, FaultSeverity::kWarn,
+      FaultCode::kEmptyOrInvalidScan, static_cast<double>(m->ranges.size()), 0.0,
+      "primary lidar parseLaserScan failed or empty"));
+  }
 
   if (multi_lidar) {
     const double primary_s =

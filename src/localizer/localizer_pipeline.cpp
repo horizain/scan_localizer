@@ -860,6 +860,20 @@ CoreOutput LocalizerPipeline::process_scan_with_odom(
       lres.gyro_bias_saturated = out.diag.gyro_bias_saturated;
       lres.global_timeout_lost = out.diag.global_timeout_lost;
       recorder_.record_localizer_result(lres);
+      if (last_sys_stat_stamp_s_ < -1e17 || (stamp_s - last_sys_stat_stamp_s_) >= 1.0) {
+        last_sys_stat_stamp_s_ = stamp_s;
+        RecordedSysStat st{};
+        st.stamp_s = stamp_s;
+        st.rss_mb = read_process_rss_mb();
+        st.match_cpu_ms = static_cast<float>(last_match_cpu_ms_);
+        st.worker_cpu_ms = static_cast<float>(
+          global_worker_ ? global_worker_->last_cpu_ms() : 0.0);
+        st.queue_depth = static_cast<std::uint32_t>(recorder_.queue_depth());
+        st.recorder_dropped = recorder_.dropped_records();
+        st.worker_dropped = global_worker_ ? global_worker_->dropped_count() : 0u;
+        st.total_faults = total_faults();
+        recorder_.record_sys_stat(st);
+      }
     }
     const double scan_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t_scan0).count();
@@ -1321,9 +1335,12 @@ void LocalizerPipeline::stop_control_ipc()
 
 bool LocalizerPipeline::start_recording(
   const std::string & out_path, std::string & err,
-  std::size_t max_file_bytes, std::size_t max_rotated_files)
+  std::size_t max_file_bytes, std::size_t max_rotated_files,
+  bool compress_rotated)
 {
-  if (!recorder_.start(out_path, err, max_file_bytes, max_rotated_files)) {
+  if (!recorder_.start(
+      out_path, err, max_file_bytes, max_rotated_files, compress_rotated))
+  {
     return false;
   }
   recorder_.record_meta("role", "localizer");
@@ -1338,6 +1355,17 @@ bool LocalizerPipeline::start_recording(
 void LocalizerPipeline::stop_recording()
 {
   recorder_.stop();
+}
+
+void LocalizerPipeline::record_meta(const std::string & key, const std::string & value)
+{
+  recorder_.record_meta(key, value);
+}
+
+void LocalizerPipeline::report_external_fault(
+  const FaultEvent & ev, bool trigger_blackbox_bundle)
+{
+  emit_fault(ev, trigger_blackbox_bundle);
 }
 
 std::string LocalizerPipeline::handle_control_json(const std::string & req_json)

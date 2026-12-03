@@ -14,6 +14,7 @@
 # limitations under the License.
 """Unit tests for tools/inspect_recording.py (SLOCRAW1 CRC32, tail recovery, CSV export)."""
 
+import gzip
 import os
 import struct
 import sys
@@ -63,6 +64,9 @@ def _build_sample_slocraw() -> bytes:
         0.92, 0.88, 0.75, 4.2, 0.001, 5, 6, 1, 0, 0, 0, 0, 0b111,
     )
     out += _pack_frame(ir.REC_MAPPER_RESULT, 0, mres)
+    # SYS_STAT
+    sstat = struct.pack('<dfffIQQQ', 10.05, 55.25, 4.1, 1.5, 3, 0, 1, 2)
+    out += _pack_frame(ir.REC_SYS_STAT, 0, sstat)
     # FAULT
     fault = struct.pack('<dBBHdd', 10.05, 2, 2, 205, 0.85, 0.60) + _pack_str('rot jump')
     out += _pack_frame(ir.REC_FAULT, 0, fault)
@@ -121,6 +125,30 @@ class TestInspectRecording(unittest.TestCase):
             crec = ir.parse_slocraw(cpath)
             self.assertEqual(crec['crc_errors'], 1)
             self.assertEqual(len(crec['scans']), 1)
+
+    def test_gzip_sysstat_and_replay_diff(self) -> None:
+        """Verify .gz transparent read, sys_stat summary, and online-vs-replay diff."""
+        with tempfile.TemporaryDirectory() as tmp:
+            gz_path = os.path.join(tmp, 'sample.slocraw.gz')
+            with gzip.open(gz_path, 'wb') as gz:
+                gz.write(_build_sample_slocraw())
+            rec = ir.parse_slocraw(gz_path)
+            summary = ir.build_summary(rec)
+            self.assertEqual(summary['crc_errors'], 0)
+            self.assertEqual(summary['counts']['sys_stats'], 1)
+            self.assertAlmostEqual(summary['sys_stats']['peak_rss_mb'], 55.25, places=2)
+
+            rep_csv = os.path.join(tmp, 'replay.csv')
+            with open(rep_csv, 'w', encoding='utf-8') as f:
+                f.write(
+                    'stamp_s,pose_x,pose_y,pose_theta,match_score,match_inlier_ratio,'
+                    'match_accepted,map_write_allowed\n'
+                )
+                f.write('10.02,1.11,2.02,0.31,0.96,0.90,True,True\n')
+            diff = ir.compare_with_replay_csv(rec, rep_csv)
+            self.assertEqual(diff['matched_frames'], 1)
+            self.assertAlmostEqual(diff['pos_diff_max_m'], 0.10, places=2)
+            self.assertGreater(diff['replayed_mean_score'], diff['online_mean_score'])
 
 
 if __name__ == '__main__':
