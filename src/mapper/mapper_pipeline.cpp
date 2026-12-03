@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <iomanip>
 #include <sstream>
 #include <utility>
@@ -45,6 +46,18 @@ MapperPipeline::MapperPipeline(MapperPipelineConfig cfg)
     blackbox_->set_config_json(coss.str());
   }
   if (cfg_.enable_resource_governor) {
+    if (cfg_.governor.disk_watch_path == "/tmp" && !cfg_.blackbox.output_dir.empty()) {
+      std::error_code ec;
+      std::filesystem::path watch_p(cfg_.blackbox.output_dir);
+      while (!watch_p.empty() && !std::filesystem::exists(watch_p, ec)) {
+        const auto parent = watch_p.parent_path();
+        if (parent == watch_p) {break;}
+        watch_p = parent;
+      }
+      if (!watch_p.empty() && std::filesystem::exists(watch_p, ec)) {
+        cfg_.governor.disk_watch_path = watch_p.string();
+      }
+    }
     governor_ = std::make_unique<gov::ResourceGovernor>(cfg_.governor);
     governor_->set_shed_callback([this](int shed_level, gov::GovernorState st) {
       governor_shed_level_.store(shed_level, std::memory_order_release);
@@ -87,6 +100,14 @@ MapperPipeline::MapperPipeline(MapperPipelineConfig cfg)
         } else if (a.reason == "DISK_LOW") {
           fc = FaultCode::kSysDiskLow;
           trigger_bb = false;
+          if (recorder_.is_recording()) {
+            recorder_.stop();
+            emit_fault(make_fault(
+              ts, FaultSource::kMapper, sev, fc,
+              a.value, static_cast<double>(a.tid),
+              "sys_disk_low: auto-stopped SLOCRAW1 recording"), false);
+            continue;
+          }
         }
         emit_fault(make_fault(
           ts, FaultSource::kMapper, sev, fc,
@@ -962,6 +983,62 @@ std::string MapperPipeline::handle_control_json(const std::string & req_json)
   }
   if (cmd == "faults") {
     return format_faults_json();
+  }
+  if (cmd == "sys_procs") {
+    if (!governor_) {
+      return "{\"ok\":true,\"governor_enabled\":false,\"top_cpu\":[],\"top_mem\":[]}";
+    }
+    bool refresh = false;
+    (void)json_get_bool(req_json, "refresh", refresh);
+    const gov::SystemProcessSnapshot snap = refresh ?
+      governor_->capture_external_now("IPC_QUERY") :
+      governor_->last_process_snapshot();
+    const auto & h = snap.health;
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "{\"ok\":true,\"governor_enabled\":true"
+        << ",\"stamp_s\":" << snap.stamp_s
+        << ",\"trigger_reason\":\"" << json_escape(snap.trigger_reason) << "\""
+        << ",\"health\":{"
+        << "\"system_cpu_pct\":" << h.system_cpu_pct
+        << ",\"iowait_pct\":" << h.iowait_pct
+        << ",\"max_temp_c\":" << h.max_temp_c
+        << ",\"cpu_freq_ratio\":" << std::setprecision(3) << h.cpu_freq_ratio
+        << std::setprecision(2)
+        << ",\"psi_cpu10\":" << h.psi_cpu_some10
+        << ",\"psi_mem10\":" << h.psi_mem_some10
+        << ",\"psi_io10\":" << h.psi_io_some10
+        << ",\"mem_avail_mb\":" << h.mem_available_mb
+        << ",\"swap_used_mb\":" << h.swap_used_mb
+        << ",\"disk_free_mb\":" << h.disk_free_mb
+        << ",\"loadavg_1m\":" << h.loadavg_1m
+        << ",\"wakeup_jitter_ms\":" << h.wakeup_jitter_ms
+        << ",\"clock_jump_ms\":" << h.clock_jump_ms
+        << ",\"d_state_count\":" << h.d_state_count
+        << "},\"top_cpu\":[";
+    for (std::size_t i = 0; i < snap.top_cpu.size(); ++i) {
+      const auto & e = snap.top_cpu[i];
+      if (i > 0u) {oss << ",";}
+      oss << "{\"pid\":" << e.pid << ",\"tid\":" << e.tid
+          << ",\"comm\":\"" << json_escape(e.comm) << "\""
+          << ",\"cmdline\":\"" << json_escape(e.cmdline) << "\""
+          << ",\"cpu_pct\":" << e.cpu_pct
+          << ",\"rss_mb\":" << e.rss_mb
+          << ",\"state\":\"" << e.state << "\"}";
+    }
+    oss << "],\"top_mem\":[";
+    for (std::size_t i = 0; i < snap.top_mem.size(); ++i) {
+      const auto & e = snap.top_mem[i];
+      if (i > 0u) {oss << ",";}
+      oss << "{\"pid\":" << e.pid
+          << ",\"comm\":\"" << json_escape(e.comm) << "\""
+          << ",\"cmdline\":\"" << json_escape(e.cmdline) << "\""
+          << ",\"rss_mb\":" << e.rss_mb
+          << ",\"cpu_pct\":" << e.cpu_pct
+          << ",\"state\":\"" << e.state << "\"}";
+    }
+    oss << "]}";
+    return oss.str();
   }
   if (cmd == "blackbox_trigger") {
     std::string detail;

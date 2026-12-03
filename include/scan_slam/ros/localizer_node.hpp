@@ -91,6 +91,8 @@ private:
     std::uint64_t worker_completed{0};
     std::uint64_t worker_dropped{0};
     std::size_t blackbox_dumps{0};
+    bool governor_enabled{false};
+    gov::GovernorStatus governor_status{};
     std::string map_hash;
     std::string active_zones;
     bool last_map_load_ok{true};

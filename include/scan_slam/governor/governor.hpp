@@ -141,6 +141,8 @@ public:
   const CpuTopology & topology() const {return topo_;}
   GovernorStatus last_status() const;
   SystemProcessSnapshot last_process_snapshot() const;
+  // 同步执行一次按需全系统外部进程 Top-N 抓拍（供 UDS 控制面实时查询）
+  SystemProcessSnapshot capture_external_now(const std::string & reason = "IPC_QUERY");
 
 private:
   void apply_pool_configs(int bg_cpu_max_pct);

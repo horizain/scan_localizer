@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "scan_slam/governor/cgroup_controller.hpp"
@@ -412,6 +413,42 @@ TEST(ResourceGovernorTest, BlackboxAndSlocrawRoundTripSysSnapshotsAndExtendedSys
   ASSERT_EQ(ds.sys_proc_snapshots[0].top_cpu.size(), 1u);
   EXPECT_EQ(ds.sys_proc_snapshots[0].top_cpu[0].comm, "vision_node");
 
+  fs::remove_all(root);
+}
+
+TEST(ResourceGovernorTest, DiskLowAutoStopsActiveSlocrawRecording)
+{
+  const fs::path root = fs::temp_directory_path() / "sloc_gov_disk_brake";
+  fs::remove_all(root);
+  fs::create_directories(root);
+
+  sloc::PipelineConfig cfg;
+  cfg.blackbox.enabled = false;
+  cfg.governor.dry_run = true;
+  cfg.governor.interval_ms = 120;
+  cfg.governor.disk_watch_path = root.string();
+  cfg.governor.disk_low_mb = 1e12;  // 强制触发 SYS_DISK_LOW
+  cfg.governor.first_external_sample_window_ms = 0;
+
+  sloc::LocalizerPipeline pipe(cfg);
+  std::string err;
+  ASSERT_TRUE(pipe.start_recording((root / "rec.slocraw").string(), err)) << err;
+
+  bool saw_disk_low = false;
+  for (int i = 0; i < 30; ++i) {
+    for (const auto & f : pipe.recent_faults(32)) {
+      if (f.code == sloc::FaultCode::kSysDiskLow &&
+        f.detail_str().find("auto-stopped") != std::string::npos)
+      {
+        saw_disk_low = true;
+        break;
+      }
+    }
+    if (saw_disk_low) {break;}
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  EXPECT_TRUE(saw_disk_low);
+  pipe.stop_recording();
   fs::remove_all(root);
 }
 

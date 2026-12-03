@@ -128,3 +128,11 @@
     online_calib_max_odom_scale_err: 0.05
     online_calib_max_ext_xy_m: 0.03
     online_calib_max_ext_yaw_deg: 1.5
+
+    # 基础资源治理、主动降载与 6 维整机健康/外部进程监控（默认开启，可按需关闭）
+    enable_resource_governor: true
+    enable_active_shedding: true
+    governor_dry_run: false
+    governor_interval_ms: 1000
+    governor_only_current_process: true
+    governor_enable_external_monitor: true

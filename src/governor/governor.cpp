@@ -344,4 +344,28 @@ SystemProcessSnapshot ResourceGovernor::last_process_snapshot() const
   return last_proc_snapshot_;
 }
 
+SystemProcessSnapshot ResourceGovernor::capture_external_now(const std::string & reason)
+{
+  const double now_s = std::chrono::duration<double>(
+    std::chrono::steady_clock::now().time_since_epoch()).count();
+  SystemHealthMetrics health;
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    health = last_status_.health;
+  }
+  ProcMonitor tmp_mon(
+    cfg_.proc_root, cfg_.thermal_root, cfg_.sysfs_cpu_root, cfg_.disk_watch_path);
+  tmp_mon.read_system_health(now_s, health);
+  SystemProcessSnapshot snap = tmp_mon.sample_top_processes(
+    now_s, reason.empty() ? "IPC_QUERY" : reason, health,
+    cfg_.top_cpu_count, cfg_.top_mem_count, cfg_.first_external_sample_window_ms);
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    last_proc_snapshot_ = snap;
+    ++external_captures_;
+    last_status_.external_captures = external_captures_;
+  }
+  return snap;
+}
+
 }  // namespace sloc::gov
