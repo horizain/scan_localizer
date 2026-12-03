@@ -99,8 +99,17 @@ set(SLOC_MAPPER_SRCS
   src/mapper/submap_grid.cpp
 )
 
+set(SLOC_GOVERNOR_SRCS
+  src/governor/cgroup_controller.cpp
+  src/governor/cpu_topology.cpp
+  src/governor/governor.cpp
+  src/governor/policy_engine.cpp
+  src/governor/proc_monitor.cpp
+)
+
 add_library(scan_slam_core STATIC
   ${SLOC_COMMON_SRCS}
+  ${SLOC_GOVERNOR_SRCS}
   ${SLOC_MATCHING_SRCS}
   ${SLOC_LOCALIZER_SRCS}
   ${SLOC_MAPPER_SRCS}
@@ -380,6 +389,9 @@ if(BUILD_TESTING)
   sloc_add_gtest(test_control_ipc
     test/test_control_ipc.cpp
     scan_slam_core scan_slam_sim_lib)
+  sloc_add_gtest(test_resource_governor
+    test/test_resource_governor.cpp
+    scan_slam_core)
   sloc_add_gtest(test_mapper_regression
     test/test_mapper_regression.cpp
     scan_slam_core scan_slam_sim_lib)

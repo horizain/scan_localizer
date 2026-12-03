@@ -38,6 +38,7 @@
 #include "scan_slam/common/odom_sync_buffer.hpp"
 #include "scan_slam/common/se2.hpp"
 #include "scan_slam/common/slocds_recorder.hpp"
+#include "scan_slam/governor/governor.hpp"
 #include "scan_slam/localizer/blackbox_recorder.hpp"
 #include "scan_slam/mapper/async_loop_worker.hpp"
 #include "scan_slam/mapper/mapper_core.hpp"
@@ -62,6 +63,9 @@ struct MapperPipelineConfig
       return bb;
     }()};
   int match_failure_streak_trigger{3};
+  // 基础资源治理组件（默认开启，可置 false 关闭）
+  bool enable_resource_governor{true};
+  gov::GovernorConfig governor{};
 };
 
 struct MapperPipelineDiagnostics
@@ -87,6 +91,8 @@ struct MapperPipelineDiagnostics
   IntensityDiagnostics intensity_diag{};
   std::size_t blackbox_dumps{0};
   std::uint64_t total_faults{0};
+  bool governor_enabled{false};
+  gov::GovernorStatus governor_status{};
 };
 
 class MapperPipeline
@@ -229,6 +235,7 @@ private:
   std::shared_ptr<BlackboxRecorder> blackbox_;
   SlocdsRecorder recorder_{};
   ControlIpcServer control_ipc_{};
+  std::unique_ptr<gov::ResourceGovernor> governor_;
 };
 
 }  // namespace sloc

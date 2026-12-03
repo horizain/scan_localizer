@@ -123,6 +123,10 @@ PipelineConfig LocalizerNode::buildPipelineConfigLocked() const
   pcfg.global_retry_move_m = global_retry_move_m_;
   pcfg.odom_timeout_s = odom_timeout_;
   pcfg.blackbox.enabled = blackbox_enabled_;
+  pcfg.enable_resource_governor = enable_resource_governor_;
+  pcfg.governor.dry_run = governor_dry_run_;
+  pcfg.governor.interval_ms = governor_interval_ms_;
+  pcfg.governor.only_current_process = governor_only_current_process_;
   pcfg.blackbox.output_dir = blackbox_output_dir_;
   pcfg.pose_persist_path = pose_persist_path_;
   pcfg.pose_persist_interval_s = pose_persist_interval_s_;

@@ -32,6 +32,7 @@
 #include "scan_slam/common/control_ipc.hpp"
 #include "scan_slam/common/map_field.hpp"
 #include "scan_slam/common/slocds_recorder.hpp"
+#include "scan_slam/governor/governor.hpp"
 #include "scan_slam/common/map_io.hpp"
 #include "scan_slam/common/odom_sync_buffer.hpp"
 #include "scan_slam/common/scan_filter.hpp"
@@ -64,6 +65,9 @@ struct PipelineConfig
   double global_retry_move_m{0.15};
   double odom_timeout_s{1.0};
   BlackboxConfig blackbox{};
+  // 基础资源治理组件（默认开启，可置 false 关闭）
+  bool enable_resource_governor{true};
+  gov::GovernorConfig governor{};
   std::string pose_persist_path{};
   double pose_persist_interval_s{15.0};
   std::string semantic_zones_path{};
@@ -88,6 +92,8 @@ struct PipelineDiagnostics
   std::uint64_t worker_dropped{0};
   std::size_t blackbox_dumps{0};
   std::uint64_t total_faults{0};
+  bool governor_enabled{false};
+  gov::GovernorStatus governor_status{};
   std::string map_hash;
   std::string active_zones;
   std::string active_patch_zone;
@@ -252,6 +258,7 @@ private:
   std::string handle_control_json(const std::string & req_json);
   SlocdsRecorder recorder_{};
   ControlIpcServer control_ipc_{};
+  std::unique_ptr<gov::ResourceGovernor> governor_;
   ScanFilterConfig effective_filter_cfg_{};
   LocState last_zone_eval_state_{LocState::UNINIT};
   bool last_zone_manual_global_{false};

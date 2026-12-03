@@ -85,6 +85,36 @@ LocalizerPipeline::LocalizerPipeline(PipelineConfig cfg)
          << ",\"odom_timeout_s\":" << cfg_.odom_timeout_s << "}";
     blackbox_->set_config_json(coss.str());
   }
+  if (cfg_.enable_resource_governor) {
+    governor_ = std::make_unique<gov::ResourceGovernor>(cfg_.governor);
+    governor_->set_shed_callback([this](int shed_level, gov::GovernorState st) {
+      const double ts = std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+      if (st == gov::GovernorState::kThermalThrottle) {
+        emit_fault(make_fault(
+          ts, FaultSource::kLocalizer, FaultSeverity::kWarn,
+          FaultCode::kGovThermalThrottle, static_cast<double>(shed_level), 0.0,
+          "resource governor entered THERMAL_THROTTLE"));
+      } else if (st == gov::GovernorState::kOverloadShedding) {
+        emit_fault(make_fault(
+          ts, FaultSource::kLocalizer, FaultSeverity::kError,
+          FaultCode::kGovOverloadShedding, static_cast<double>(shed_level), 0.0,
+          "resource governor entered OVERLOAD_SHEDDING"), true);
+      }
+    });
+    governor_->set_anomaly_callback([this](const std::vector<gov::AnomalyEvent> & anoms) {
+      const double ts = std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+      for (const auto & a : anoms) {
+        const FaultCode fc = (a.reason == "RSS_LIMIT_EXCEEDED") ?
+          FaultCode::kGovRssLimitExceeded : FaultCode::kGovRunawayThread;
+        emit_fault(make_fault(
+          ts, FaultSource::kLocalizer, FaultSeverity::kError, fc,
+          a.value, static_cast<double>(a.tid), a.name.c_str()), true);
+      }
+    });
+    governor_->start();
+  }
   if (!cfg_.control_socket_path.empty()) {
     std::string ipc_err;
     static_cast<void>(start_control_ipc(cfg_.control_socket_path, ipc_err));
@@ -93,6 +123,9 @@ LocalizerPipeline::LocalizerPipeline(PipelineConfig cfg)
 
 LocalizerPipeline::~LocalizerPipeline()
 {
+  if (governor_) {
+    governor_->stop();
+  }
   stop_control_ipc();
   stop_recording();
   global_worker_.reset();
@@ -1291,6 +1324,10 @@ PipelineDiagnostics LocalizerPipeline::diagnostics_snapshot(
     diag.blackbox_dumps = blackbox_->dump_count();
   }
   diag.total_faults = total_faults();
+  diag.governor_enabled = (governor_ != nullptr);
+  if (governor_) {
+    diag.governor_status = governor_->last_status();
+  }
   if (field_) {
     diag.map_hash = field_->map_hash();
   }
@@ -1390,6 +1427,11 @@ std::string LocalizerPipeline::handle_control_json(const std::string & req_json)
         << ",\"worker_dropped\":" << d.worker_dropped
         << ",\"blackbox_dumps\":" << d.blackbox_dumps
         << ",\"total_faults\":" << d.total_faults
+        << ",\"governor_enabled\":" << (d.governor_enabled ? "true" : "false")
+        << ",\"governor_state\":\"" << gov::governor_state_name(d.governor_status.state)
+        << "\",\"system_cpu_pct\":" << d.governor_status.system_cpu_pct
+        << ",\"max_temp_c\":" << d.governor_status.max_temp_c
+        << ",\"shed_level\":" << d.governor_status.shed_level
         << ",\"recording\":" << (recorder_.is_recording() ? "true" : "false")
         << ",\"recorded_scans\":" << recorder_.recorded_scans()
         << ",\"recorded_results\":" << recorder_.recorded_results()
