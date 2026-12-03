@@ -126,7 +126,6 @@ class TestInspectRecording(unittest.TestCase):
             self.assertEqual(crec['crc_errors'], 1)
             self.assertEqual(len(crec['scans']), 1)
 
-
     def test_gzip_sysstat_and_replay_diff(self) -> None:
         """Verify .gz transparent read, sys_stat summary, and online-vs-replay diff."""
         with tempfile.TemporaryDirectory() as tmp:
