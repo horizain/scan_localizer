@@ -22,8 +22,8 @@ import csv
 import json
 import struct
 import sys
-import zlib
 from typing import Any
+import zlib
 
 MAGIC = b'SLOCRAW1'
 FILE_HEADER_FMT = '<8sHHI'

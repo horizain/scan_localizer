@@ -533,7 +533,10 @@ void SlocdsRecorder::stop()
   if (!recording_.exchange(false, std::memory_order_acq_rel) && !writer_thread_.joinable()) {
     return;
   }
-  stop_requested_.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    stop_requested_.store(true, std::memory_order_release);
+  }
   cv_.notify_all();
   if (writer_thread_.joinable()) {
     writer_thread_.join();
