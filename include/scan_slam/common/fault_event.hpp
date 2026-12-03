@@ -125,6 +125,7 @@ enum class FaultCode : std::uint16_t
   kMapLoadSessionFailed = 218,
   kMapAsyncFinalizeTimeout = 219,
   kMapContinuousTimeFailed = 220,
+  kMapImuScaleAnomaly = 221,
 };
 
 inline const char * fault_source_name(FaultSource s)
@@ -223,6 +224,7 @@ inline const char * fault_code_name(FaultCode code)
     case FaultCode::kMapLoadSessionFailed: return "MAP_LOAD_SESSION_FAILED";
     case FaultCode::kMapAsyncFinalizeTimeout: return "MAP_ASYNC_FINALIZE_TIMEOUT";
     case FaultCode::kMapContinuousTimeFailed: return "MAP_CONTINUOUS_TIME_FAILED";
+    case FaultCode::kMapImuScaleAnomaly: return "MAP_IMU_SCALE_ANOMALY";
   }
   return "UNKNOWN";
 }

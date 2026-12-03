@@ -72,6 +72,7 @@ struct MapperConfig
   bool enable_tilt_projection{false};      // 默认关闭：开启后按 IMU 横滚/俯仰角做水平投影
   double gyro_bias_init_var{1.0};         // 初始陀螺零偏方差 (rad/s)^2（σ=0.20 rad/s）
   double gyro_bias_rw_var_per_s{1.0e-5};   // 陀螺零偏随机游走过程方差 (rad/s)^2/s
+  bool enable_imu_scale_guard{true};       // 自动检测 IMU 陀螺尺度严重失配（如 1/4x 或反号）并熔断回退
 
   // 前端 Scan-to-Submap 配准参数
   double match_window_lin{0.20};     // ±m
@@ -219,6 +220,7 @@ constexpr std::uint32_t kLocalLoopPcmRejected = 1u << 12;
 constexpr std::uint32_t kGlobalLoopConsistencyRejected = 1u << 13;
 constexpr std::uint32_t kPoseGraphNotConverged = 1u << 14;
 constexpr std::uint32_t kContinuousTimeFailed = 1u << 15;
+constexpr std::uint32_t kImuScaleAnomaly = 1u << 16;
 }  // namespace MapFaultFlag
 
 struct MapperUpdate
@@ -323,6 +325,8 @@ public:
 
   const Pose2 & currentPose() const {return current_pose_;}
   double gyroBias() const {return gyro_bias_;}
+  bool imuScaleAnomalyDetected() const {return imu_scale_fault_;}
+  double lastImuScaleRatio() const {return last_imu_scale_ratio_;}
   std::size_t numKeyframes() const {return keyframes_.size();}
   std::size_t numFinishedSubmaps() const {return finished_submaps_.size();}
   std::size_t numPrunedSubmaps() const {return pruned_submaps_;}
@@ -383,6 +387,11 @@ private:
   bool has_last_odom_{false};
 
   void resetPoseCovarianceKeepBias();
+  void checkImuScaleAnomaly(
+    double scan_dyaw, double step_imu_dyaw, double step_imu_dt,
+    const Pose2 & eff_odom_delta, bool has_odom, double inlier_ratio,
+    std::uint32_t & fault_flags);
+  void maybeAddImuPoseEdge(int prev_kf_id, int kf_id, double odom_meas_theta);
 
   // IMU 航向增量累积与 4D 各向异性 EKF [x, y, theta, b_g]
   double imu_dyaw_{0.0};
@@ -394,6 +403,9 @@ private:
   double imu_roll_{0.0};
   double imu_pitch_{0.0};
   double gyro_bias_{0.0};
+  bool imu_scale_fault_{false};
+  int imu_scale_anomaly_streak_{0};
+  double last_imu_scale_ratio_{1.0};
   Eigen::Matrix4d P4_{Eigen::Matrix4d::Identity()};
 
   struct PendingGlobalLoop

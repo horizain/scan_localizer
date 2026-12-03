@@ -1150,6 +1150,12 @@ void MapperPipeline::emit_map_fault_flags(
       FaultCode::kMapContinuousTimeFailed, score, inlier,
       "continuous-time B-Spline deskew failed, fell back"), false);
   }
+  if ((flags & MapFaultFlag::kImuScaleAnomaly) != 0u) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kMapper, FaultSeverity::kError,
+      FaultCode::kMapImuScaleAnomaly, core_.lastImuScaleRatio(), 1.0,
+      "IMU gyro scale anomaly detected; disabled IMU yaw fusion for session"), true);
+  }
 }
 
 std::string MapperPipeline::format_faults_json() const
