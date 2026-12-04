@@ -99,6 +99,6 @@ scan_mapper:
     auto_record_enabled: true
     auto_record_dir: "/tmp/scan_mapper_recordings"
     auto_record_max_files: 5
-    auto_record_max_file_mb: 128
+    auto_record_max_file_mb: 0
     auto_record_max_total_mb: 512
     auto_record_compress_rotated: true

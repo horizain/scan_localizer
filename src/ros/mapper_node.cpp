@@ -132,7 +132,7 @@ void MapperNode::declareParameters()
   declare_parameter<bool>("auto_record_enabled", true);
   declare_parameter<std::string>("auto_record_dir", "/tmp/scan_mapper_recordings");
   declare_parameter<int>("auto_record_max_files", 5);
-  declare_parameter<int>("auto_record_max_file_mb", 128);
+  declare_parameter<int>("auto_record_max_file_mb", 0);
   declare_parameter<int>("auto_record_max_total_mb", 512);
   declare_parameter<bool>("auto_record_compress_rotated", true);
   declare_parameter<bool>("enable_tilt_projection", false);

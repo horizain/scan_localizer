@@ -400,6 +400,218 @@ def build_summary(rec: dict[str, Any]) -> dict[str, Any]:
         'sys_stats': sys_summary,
         'faults_by_severity': dict(fault_by_sev),
         'faults_by_code': dict(fault_by_code),
+        'sensor_health': build_sensor_health(rec),
+    }
+
+
+def _pearson_corr(xs: list[float], ys: list[float]) -> float | None:
+    """Return Pearson correlation coefficient or None if variance is degenerate."""
+    n = len(xs)
+    if n < 5 or n != len(ys):
+        return None
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    sxx = 0.0
+    syy = 0.0
+    sxy = 0.0
+    for x, y in zip(xs, ys):
+        dx = x - mx
+        dy = y - my
+        sxx += dx * dx
+        syy += dy * dy
+        sxy += dx * dy
+    if sxx <= 1e-12 or syy <= 1e-12:
+        return None
+    return sxy / math.sqrt(sxx * syy)
+
+
+def build_sensor_health(rec: dict[str, Any]) -> dict[str, Any]:
+    """Compute hardware-vs-software attribution metrics from scans, odom, IMU, and results."""
+    scans = rec['scans']
+    mres = rec['mapper_results']
+    imus = rec['imus']
+    stats = rec['sys_stats']
+    faults = rec['faults']
+
+    hints: list[str] = []
+    if stats:
+        if max(s['worker_dropped'] for s in stats) >= 10:
+            hints.append('LOOP_WORKER_SATURATED')
+        if max(s['queue_depth'] for s in stats) >= 50:
+            hints.append('RECORDER_ROTATION_SPIKE')
+        rss_faults = sum(1 for f in faults if f['code'] == 20)
+        if rss_faults >= max(5, int(0.8 * len(stats))):
+            hints.append('RSS_LIMIT_EXCEEDED_FROM_START')
+
+    if not scans or not mres or len(scans) != len(mres):
+        return {
+            'odom_embedded_frames': sum(1 for s in scans if s.get('have_odom')),
+            'odom_embedded_ratio': (
+                round(sum(1 for s in scans if s.get('have_odom')) / len(scans), 4)
+                if scans else 0.0
+            ),
+            'attribution_hints': hints,
+        }
+
+    n = len(scans)
+    odom_frames = sum(1 for s in scans if s.get('have_odom'))
+    lon_errs: list[float] = []
+    yaw_errs_deg: list[float] = []
+    o_w_list: list[float] = []
+    s_w_list: list[float] = []
+    clean_flags: list[bool] = []
+
+    straight_yaw_err_rad = 0.0
+    straight_dist_m = 0.0
+    mov_s_lon = 0.0
+    mov_o_lon = 0.0
+    left_s_dth = 0.0
+    left_o_dth = 0.0
+    right_s_dth = 0.0
+    right_o_dth = 0.0
+    slam_unwrapped_yaw = 0.0
+
+    for i in range(1, n):
+        s0 = scans[i - 1]
+        s1 = scans[i]
+        m0 = mres[i - 1]
+        m1 = mres[i]
+        dt = m1['stamp_s'] - m0['stamp_s']
+        s_dx = m1['pose_x'] - m0['pose_x']
+        s_dy = m1['pose_y'] - m0['pose_y']
+        s_dth = _wrap_angle(m1['pose_theta'] - m0['pose_theta'])
+        slam_unwrapped_yaw += s_dth
+
+        have_both_odom = bool(s0.get('have_odom') and s1.get('have_odom'))
+        if not have_both_odom or dt <= 1e-4:
+            o_w_list.append(0.0)
+            s_w_list.append(0.0)
+            clean_flags.append(False)
+            continue
+
+        o_dx = s1['odom_x'] - s0['odom_x']
+        o_dy = s1['odom_y'] - s0['odom_y']
+        o_dth = _wrap_angle(s1['odom_theta'] - s0['odom_theta'])
+
+        o_w_list.append(o_dth / dt)
+        s_w_list.append(s_dth / dt)
+
+        m2o_jump = math.hypot(m1['m2o_x'] - m0['m2o_x'], m1['m2o_y'] - m0['m2o_y'])
+        is_clean = (
+            m1['new_loop_closures'] == 0
+            and m2o_jump < 0.15
+            and dt < 0.15
+        )
+        clean_flags.append(is_clean)
+        if not is_clean:
+            continue
+
+        co = math.cos(s0['odom_theta'])
+        so = math.sin(s0['odom_theta'])
+        o_lon = co * o_dx + so * o_dy
+
+        cs = math.cos(m0['pose_theta'])
+        ss = math.sin(m0['pose_theta'])
+        s_lon = cs * s_dx + ss * s_dy
+
+        lon_errs.append(s_lon - o_lon)
+        dyaw = _wrap_angle(s_dth - o_dth)
+        yaw_errs_deg.append(math.degrees(dyaw))
+
+        if abs(s_lon) > 0.02 and abs(o_lon) > 1e-4:
+            mov_s_lon += abs(s_lon)
+            mov_o_lon += abs(o_lon)
+        if abs(o_dth) < 0.005 and math.hypot(o_dx, o_dy) > 0.01:
+            straight_yaw_err_rad += dyaw
+            straight_dist_m += math.hypot(o_dx, o_dy)
+        if o_dth > 0.02 and abs(s_dth) > 0.02:
+            left_s_dth += s_dth
+            left_o_dth += o_dth
+        elif o_dth < -0.02 and abs(s_dth) > 0.02:
+            right_s_dth += abs(s_dth)
+            right_o_dth += abs(o_dth)
+
+    lin_scale = round(mov_s_lon / mov_o_lon, 4) if mov_o_lon > 0.5 else None
+    left_scale = round(left_s_dth / left_o_dth, 4) if left_o_dth > 0.2 else None
+    right_scale = round(right_s_dth / right_o_dth, 4) if right_o_dth > 0.2 else None
+    straight_drift = (
+        round(math.degrees(straight_yaw_err_rad) / straight_dist_m * 100.0, 3)
+        if straight_dist_m >= 5.0 else None
+    )
+    lon_rmse_mm = (
+        round(math.sqrt(sum(e * e for e in lon_errs) / len(lon_errs)) * 1000.0, 2)
+        if lon_errs else None
+    )
+    yaw_rmse_deg = (
+        round(math.sqrt(sum(e * e for e in yaw_errs_deg) / len(yaw_errs_deg)), 4)
+        if yaw_errs_deg else None
+    )
+
+    lag_corrs: dict[int, float | None] = {}
+    m_len = len(o_w_list)
+    for k in (-1, 0, 1):
+        xs_k: list[float] = []
+        ys_k: list[float] = []
+        for idx in range(m_len):
+            j = idx + k
+            if 0 <= j < m_len and clean_flags[idx] and clean_flags[j]:
+                xs_k.append(o_w_list[j])
+                ys_k.append(s_w_list[idx])
+        cval = _pearson_corr(xs_k, ys_k)
+        lag_corrs[k] = round(cval, 5) if cval is not None else None
+
+    best_lag: int | None = None
+    valid_lags = [(k, v) for k, v in lag_corrs.items() if v is not None]
+    if valid_lags:
+        best_lag = max(valid_lags, key=lambda kv: kv[1])[0]
+
+    imu_yaw_diff_deg: float | None = None
+    if len(imus) >= 2:
+        biases = [m['gyro_bias'] for m in mres]
+        med_bias = sorted(biases)[len(biases) // 2]
+        imu_yaw = 0.0
+        for idx in range(1, len(imus)):
+            idt = imus[idx]['stamp_s'] - imus[idx - 1]['stamp_s']
+            if 0.0 < idt < 0.2:
+                imu_yaw += (imus[idx - 1]['wz'] - med_bias) * idt
+        imu_yaw_diff_deg = round(math.degrees(imu_yaw - slam_unwrapped_yaw), 2)
+
+    if straight_drift is not None and abs(straight_drift) > 1.0:
+        hints.append('ODOM_STRAIGHT_YAW_BIAS')
+    if lin_scale is not None and abs(lin_scale - 1.0) > 0.03:
+        hints.append('ODOM_SCALE_OUT_OF_SPEC')
+    if (
+        left_scale is not None
+        and right_scale is not None
+        and abs(left_scale - right_scale) > 0.015
+    ):
+        hints.append('ODOM_TURN_ASYMMETRY')
+    if (
+        best_lag is not None
+        and best_lag != 0
+        and lag_corrs[0] is not None
+        and lag_corrs[best_lag] is not None
+        and (lag_corrs[best_lag] - lag_corrs[0]) > 0.02
+    ):
+        hints.append('TIME_SYNC_LAG')
+
+    return {
+        'odom_embedded_frames': odom_frames,
+        'odom_embedded_ratio': round(odom_frames / n, 4),
+        'evaluated_non_loop_frames': len(lon_errs),
+        'lin_scale_ratio': lin_scale,
+        'left_turn_ang_scale': left_scale,
+        'right_turn_ang_scale': right_scale,
+        'straight_yaw_drift_deg_per_100m': straight_drift,
+        'straight_distance_m': round(straight_dist_m, 2),
+        'frame_lon_rmse_mm': lon_rmse_mm,
+        'frame_yaw_rmse_deg': yaw_rmse_deg,
+        'time_sync_lag_frames': best_lag,
+        'corr_w_lag0': lag_corrs[0],
+        'corr_w_lag_m1': lag_corrs[-1],
+        'corr_w_lag_p1': lag_corrs[1],
+        'imu_bias_corrected_yaw_diff_deg': imu_yaw_diff_deg,
+        'attribution_hints': hints,
     }
 
 
