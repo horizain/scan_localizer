@@ -1056,8 +1056,14 @@ MatchResult windowed_correlative_bnb(
         }
       }
     }
-    if (n_child > 1) {
-      std::sort(children.begin(), children.begin() + n_child);
+    for (int i = 1; i < n_child; ++i) {
+      const BnBNode key = children[static_cast<std::size_t>(i)];
+      int j = i - 1;
+      while (j >= 0 && key < children[static_cast<std::size_t>(j)]) {
+        children[static_cast<std::size_t>(j + 1)] = children[static_cast<std::size_t>(j)];
+        --j;
+      }
+      children[static_cast<std::size_t>(j + 1)] = key;
     }
     for (int c = 0; c < n_child; ++c) {
       stack.push_back(children[static_cast<std::size_t>(c)]);
