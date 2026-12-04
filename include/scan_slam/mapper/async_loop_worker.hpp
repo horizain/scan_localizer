@@ -127,6 +127,10 @@ struct LoopJob
   // 后台异步构建冻结子图 MapField 与异步位姿图求解快照（彻底移出前端主线程）
   std::vector<PendingSubmapBuild> pending_submap_builds;
   bool run_async_opt{false};
+  int pending_unoptimized_loop_edges{0};
+  int async_opt_batch_edges{4};
+  double async_opt_immediate_trans_m{0.10};
+  double async_opt_immediate_rot_rad{0.026};
   PoseGraph2D graph_snapshot{};
   PoseGraphOptions graph_opt{};
 };
@@ -146,6 +150,7 @@ struct LoopWorkerResult
   double elapsed_ms{0.0};
   double cpu_ms{0.0};
   std::vector<Pose2> optimized_poses;
+  bool deferred_opt{false};
   std::vector<std::pair<int, std::shared_ptr<MapField>>> built_fields;
   std::vector<IntensitySubmapFeatures> built_intensity_features;
   int intensity_hints_evaluated{0};

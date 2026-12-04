@@ -291,20 +291,129 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
   }
 
   using Triplet = Eigen::Triplet<double>;
-  std::vector<Triplet> triplets;
-  triplets.reserve(edges_.size() * 36 + static_cast<std::size_t>(dim));
-  Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
-  bool pattern_analyzed = false;
+  Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>, Eigen::Lower> solver;
 
+  // 预构建下三角稀疏矩阵结构与直接写入偏移，避免每轮 LM 迭代重复 setFromTriplets 排序与分配
   auto run_lm_stage = [&](const std::vector<double> & scales, int max_iters, bool record_init) {
+      std::vector<std::size_t> active_edges;
+      active_edges.reserve(edges_.size());
+      for (std::size_t ei = 0; ei < edges_.size(); ++ei) {
+        if (edges_[ei].is_loop_closure && scales[ei] <= 0.0) {
+          continue;
+        }
+        active_edges.push_back(ei);
+      }
+
+      std::vector<Triplet> pat_triplets;
+      pat_triplets.reserve(active_edges.size() * 21u + static_cast<std::size_t>(dim));
+      for (int k = 0; k < dim; ++k) {
+        pat_triplets.emplace_back(k, k, 0.0);
+      }
+      auto add_lower_pat = [&](int r_blk, int c_blk) {
+          const int r0 = 3 * r_blk;
+          const int c0 = 3 * c_blk;
+          if (r_blk == c_blk) {
+            for (int r = 0; r < 3; ++r) {
+              for (int c = 0; c <= r; ++c) {
+                pat_triplets.emplace_back(r0 + r, c0 + c, 0.0);
+              }
+            }
+          } else {
+            for (int r = 0; r < 3; ++r) {
+              for (int c = 0; c < 3; ++c) {
+                pat_triplets.emplace_back(r0 + r, c0 + c, 0.0);
+              }
+            }
+          }
+        };
+      for (std::size_t ei : active_edges) {
+        const int fi = free_idx[static_cast<std::size_t>(edges_[ei].from_id)];
+        const int fj = free_idx[static_cast<std::size_t>(edges_[ei].to_id)];
+        if (fi >= 0) {add_lower_pat(fi, fi);}
+        if (fj >= 0) {add_lower_pat(fj, fj);}
+        if (fi >= 0 && fj >= 0) {
+          if (fi >= fj) {
+            add_lower_pat(fi, fj);
+          } else {
+            add_lower_pat(fj, fi);
+          }
+        }
+      }
+
+      Eigen::SparseMatrix<double> H(dim, dim);
+      H.setFromTriplets(pat_triplets.begin(), pat_triplets.end());
+      H.makeCompressed();
+      solver.analyzePattern(H);
+
+      const int * outer = H.outerIndexPtr();
+      const int * inner = H.innerIndexPtr();
+      auto find_slot = [&](int row, int col) -> int {
+          const int beg = outer[col];
+          const int end = outer[col + 1];
+          const int * it = std::lower_bound(inner + beg, inner + end, row);
+          return static_cast<int>(it - inner);
+        };
+
+      std::vector<int> diag_slots(static_cast<std::size_t>(dim));
+      for (int k = 0; k < dim; ++k) {
+        diag_slots[static_cast<std::size_t>(k)] = find_slot(k, k);
+      }
+
+      struct EdgeSlots
+      {
+        std::size_t ei{0};
+        int fi{-1};
+        int fj{-1};
+        bool off_transposed{false};
+        int ii[6]{};
+        int jj[6]{};
+        int off[9]{};
+      };
+      std::vector<EdgeSlots> edge_slots;
+      edge_slots.reserve(active_edges.size());
+      for (std::size_t ei : active_edges) {
+        EdgeSlots es;
+        es.ei = ei;
+        es.fi = free_idx[static_cast<std::size_t>(edges_[ei].from_id)];
+        es.fj = free_idx[static_cast<std::size_t>(edges_[ei].to_id)];
+        if (es.fi >= 0) {
+          const int r0 = 3 * es.fi;
+          int idx = 0;
+          for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c <= r; ++c) {
+              es.ii[idx++] = find_slot(r0 + r, r0 + c);
+            }
+          }
+        }
+        if (es.fj >= 0) {
+          const int r0 = 3 * es.fj;
+          int idx = 0;
+          for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c <= r; ++c) {
+              es.jj[idx++] = find_slot(r0 + r, r0 + c);
+            }
+          }
+        }
+        if (es.fi >= 0 && es.fj >= 0) {
+          const int rb = std::max(es.fi, es.fj);
+          const int cb = std::min(es.fi, es.fj);
+          es.off_transposed = (es.fi < es.fj);
+          const int r0 = 3 * rb;
+          const int c0 = 3 * cb;
+          for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+              es.off[r * 3 + c] = find_slot(r0 + r, c0 + c);
+            }
+          }
+        }
+        edge_slots.push_back(es);
+      }
+
       auto eval_weighted_cost = [&]() {
           double total = 0.0;
-          for (std::size_t ei = 0; ei < edges_.size(); ++ei) {
+          for (std::size_t ei : active_edges) {
             const auto & edge = edges_[ei];
             const double sc = scales[ei];
-            if (edge.is_loop_closure && sc <= 0.0) {
-              continue;
-            }
             const Eigen::Vector3d e = edgeError(
               nodes_[static_cast<std::size_t>(edge.from_id)].pose,
               nodes_[static_cast<std::size_t>(edge.to_id)].pose,
@@ -322,21 +431,21 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
       stats.final_cost = cur_cost;
       double lambda = std::max(1e-8, opt.lm_init_lambda);
 
-      for (int iter = 0; iter < max_iters; ++iter) {
-        triplets.clear();
-        Eigen::VectorXd b = Eigen::VectorXd::Zero(dim);
-        Eigen::VectorXd diag_h = Eigen::VectorXd::Zero(dim);
+      double * const h_vals = H.valuePtr();
+      const Eigen::Index nnz = H.nonZeros();
+      Eigen::VectorXd b(dim);
+      Eigen::VectorXd diag_h(dim);
 
-        for (std::size_t ei = 0; ei < edges_.size(); ++ei) {
-          const auto & edge = edges_[ei];
-          const double sc = scales[ei];
-          if (edge.is_loop_closure && sc <= 0.0) {
-            continue;
-          }
-          const int id_i = edge.from_id;
-          const int id_j = edge.to_id;
-          const Pose2 & pi = nodes_[static_cast<std::size_t>(id_i)].pose;
-          const Pose2 & pj = nodes_[static_cast<std::size_t>(id_j)].pose;
+      for (int iter = 0; iter < max_iters; ++iter) {
+        std::fill_n(h_vals, nnz, 0.0);
+        b.setZero();
+        diag_h.setZero();
+
+        for (const auto & es : edge_slots) {
+          const auto & edge = edges_[es.ei];
+          const double sc = scales[es.ei];
+          const Pose2 & pi = nodes_[static_cast<std::size_t>(edge.from_id)].pose;
+          const Pose2 & pj = nodes_[static_cast<std::size_t>(edge.to_id)].pose;
 
           const Eigen::Vector3d e = edgeError(pi, pj, edge.measurement);
           const double e_omega_e = std::max(0.0, e.dot(edge.information * e));
@@ -358,50 +467,53 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
             -s, c, 0.0,
             0.0, 0.0, 1.0;
 
-          const int fi = free_idx[static_cast<std::size_t>(id_i)];
-          const int fj = free_idx[static_cast<std::size_t>(id_j)];
-
-          auto add_block = [&](int row_blk, int col_blk, const Eigen::Matrix3d & M) {
-              const int r0 = 3 * row_blk;
-              const int c0 = 3 * col_blk;
+          if (es.fi >= 0) {
+            const Eigen::Matrix3d JiT_O = Ji.transpose() * Omega;
+            const Eigen::Matrix3d Hii = JiT_O * Ji;
+            h_vals[es.ii[0]] += Hii(0, 0);
+            h_vals[es.ii[1]] += Hii(1, 0);
+            h_vals[es.ii[2]] += Hii(1, 1);
+            h_vals[es.ii[3]] += Hii(2, 0);
+            h_vals[es.ii[4]] += Hii(2, 1);
+            h_vals[es.ii[5]] += Hii(2, 2);
+            b.segment<3>(3 * es.fi).noalias() += JiT_O * e;
+            diag_h.segment<3>(3 * es.fi) += Hii.diagonal();
+          }
+          if (es.fj >= 0) {
+            const Eigen::Matrix3d JjT_O = Jj.transpose() * Omega;
+            const Eigen::Matrix3d Hjj = JjT_O * Jj;
+            h_vals[es.jj[0]] += Hjj(0, 0);
+            h_vals[es.jj[1]] += Hjj(1, 0);
+            h_vals[es.jj[2]] += Hjj(1, 1);
+            h_vals[es.jj[3]] += Hjj(2, 0);
+            h_vals[es.jj[4]] += Hjj(2, 1);
+            h_vals[es.jj[5]] += Hjj(2, 2);
+            b.segment<3>(3 * es.fj).noalias() += JjT_O * e;
+            diag_h.segment<3>(3 * es.fj) += Hjj.diagonal();
+          }
+          if (es.fi >= 0 && es.fj >= 0) {
+            const Eigen::Matrix3d Hij = Ji.transpose() * Omega * Jj;
+            if (!es.off_transposed) {
               for (int r = 0; r < 3; ++r) {
                 for (int col = 0; col < 3; ++col) {
-                  triplets.emplace_back(r0 + r, c0 + col, M(r, col));
+                  h_vals[es.off[r * 3 + col]] += Hij(r, col);
                 }
               }
-            };
-
-          if (fi >= 0) {
-            const Eigen::Matrix3d Hii = Ji.transpose() * Omega * Ji;
-            add_block(fi, fi, Hii);
-            b.segment<3>(3 * fi).noalias() += Ji.transpose() * Omega * e;
-            diag_h.segment<3>(3 * fi) += Hii.diagonal();
-          }
-          if (fj >= 0) {
-            const Eigen::Matrix3d Hjj = Jj.transpose() * Omega * Jj;
-            add_block(fj, fj, Hjj);
-            b.segment<3>(3 * fj).noalias() += Jj.transpose() * Omega * e;
-            diag_h.segment<3>(3 * fj) += Hjj.diagonal();
-          }
-          if (fi >= 0 && fj >= 0) {
-            const Eigen::Matrix3d Hij = Ji.transpose() * Omega * Jj;
-            add_block(fi, fj, Hij);
-            add_block(fj, fi, Hij.transpose());
+            } else {
+              for (int r = 0; r < 3; ++r) {
+                for (int col = 0; col < 3; ++col) {
+                  h_vals[es.off[r * 3 + col]] += Hij(col, r);
+                }
+              }
+            }
           }
         }
 
         for (int k = 0; k < dim; ++k) {
-          const double damp = lambda * std::max(1.0, diag_h(k));
-          triplets.emplace_back(k, k, damp);
+          h_vals[diag_slots[static_cast<std::size_t>(k)]] +=
+            lambda * std::max(1.0, diag_h(k));
         }
 
-        Eigen::SparseMatrix<double> H(dim, dim);
-        H.setFromTriplets(triplets.begin(), triplets.end());
-
-        if (!pattern_analyzed) {
-          solver.analyzePattern(H);
-          pattern_analyzed = true;
-        }
         solver.factorize(H);
         if (solver.info() != Eigen::Success) {
           lambda = std::min(opt.lm_max_lambda, lambda * 10.0);

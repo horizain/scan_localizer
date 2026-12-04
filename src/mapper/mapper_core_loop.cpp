@@ -280,6 +280,10 @@ bool MapperCore::buildLoopJob(
 
   if (cfg_.async_loop_closure || cfg_.loop_max_edges_per_check > 1) {
     out.run_async_opt = cfg_.async_loop_closure;
+    out.pending_unoptimized_loop_edges = pending_unoptimized_loop_edges_;
+    out.async_opt_batch_edges = cfg_.async_opt_batch_edges;
+    out.async_opt_immediate_trans_m = cfg_.async_opt_immediate_trans_m;
+    out.async_opt_immediate_rot_rad = cfg_.async_opt_immediate_rot_rad;
     out.graph_snapshot = graph_;
     out.graph_opt = cfg_.graph_opt;
   }
@@ -623,6 +627,7 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
   // 2. 插入新闭环边并直接应用后台稀疏 LM 求解结果（前端 O(N) 刚体尾段传播，零求解阻塞）
   int added = 0;
   const std::vector<Pose2> * latest_poses = nullptr;
+  bool any_deferred_opt = false;
   for (const auto & r : results) {
     if (!r.found) {
       continue;
@@ -667,6 +672,8 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
       }
       if (!r.optimized_poses.empty() && r.optimized_poses.size() <= graph_.numNodes()) {
         latest_poses = &r.optimized_poses;
+      } else if (r.deferred_opt) {
+        any_deferred_opt = true;
       }
     }
   }
@@ -692,8 +699,11 @@ int MapperCore::applyAsyncLoopResults(const std::vector<LoopWorkerResult> & resu
       last_kf_pose_ = graph_.nodePose(keyframes_.back().id);
       resetPoseCovarianceKeepBias();
     }
+    pending_unoptimized_loop_edges_ = 0;
     rebuildSubmapSpatialHash();
     ++map_version_;
+  } else if (any_deferred_opt) {
+    pending_unoptimized_loop_edges_ += added;
   } else {
     const PoseGraphStats pgo_stats = optimizeGraph();
     if (!pgo_stats.converged) {
@@ -795,6 +805,7 @@ PoseGraphStats MapperCore::optimizeGraph()
     resetPoseCovarianceKeepBias();
   }
   online_calib_.break_continuity();
+  pending_unoptimized_loop_edges_ = 0;
   rebuildSubmapSpatialHash();
   ++map_version_;
   return stats;

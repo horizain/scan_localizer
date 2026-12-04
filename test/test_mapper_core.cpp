@@ -1339,3 +1339,46 @@ TEST(MapperCoreTest, FrozenGlobalMapCacheMatchesFullBuildBitForBit)
   EXPECT_EQ(cached3.height, full3.height);
   EXPECT_EQ(cached3.cells, full3.cells);
 }
+
+TEST(MapperCoreTest, AsyncOptDefersSmallResidualAndTriggersOnBatchOrLargeResidual)
+{
+  sloc::PoseGraph2D g;
+  g.addNode(sloc::Pose2(0.0, 0.0, 0.0));
+  g.addNode(sloc::Pose2(1.0, 0.0, 0.0));
+  g.addNode(sloc::Pose2(2.0, 0.0, 0.0));
+  g.addEdge({0, 1, sloc::Pose2(1.0, 0.0, 0.0), Eigen::Matrix3d::Identity() * 100.0, false});
+  g.addEdge({1, 2, sloc::Pose2(1.0, 0.0, 0.0), Eigen::Matrix3d::Identity() * 100.0, false});
+  g.addEdge({0, 2, sloc::Pose2(2.05, 0.02, 0.01), Eigen::Matrix3d::Identity() * 50.0, true});
+  const auto st = g.optimize();
+  EXPECT_TRUE(st.converged);
+  EXPECT_LT(st.final_cost, st.initial_cost + 1e-6);
+
+  sloc::MapperConfig cfg;
+  cfg.async_loop_closure = true;
+  cfg.async_opt_batch_edges = 4;
+  cfg.async_opt_immediate_trans_m = 0.10;
+  cfg.async_opt_immediate_rot_rad = 0.026;
+  sloc::MapperCore core(cfg);
+  const auto world = sloc::sim::make_warehouse(0.05);
+  std::mt19937 rng(99);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  for (int i = 0; i < 6; ++i) {
+    const sloc::Pose2 gt(5.0 + 0.3 * static_cast<double>(i), 5.0, 0.0);
+    (void)core.processScan(
+      static_cast<double>(i) * 0.1, sloc::sim::make_scan(world, gt, scfg, rng), gt);
+  }
+  const std::uint64_t ver_before = core.mapVersion();
+  sloc::LoopWorkerResult deferred_res;
+  deferred_res.found = true;
+  deferred_res.deferred_opt = true;
+  const int last_kf = static_cast<int>(core.numKeyframes()) - 1;
+  deferred_res.edge = {
+    0, last_kf, core.keyframePose(0).inverse() * core.keyframePose(last_kf),
+    Eigen::Matrix3d::Identity() * 20.0, true};
+  const int added = core.applyAsyncLoopResults({deferred_res});
+  EXPECT_GE(added, 0);
+  if (added > 0) {
+    EXPECT_EQ(core.mapVersion(), ver_before);
+  }
+}

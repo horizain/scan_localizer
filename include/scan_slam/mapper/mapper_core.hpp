@@ -109,6 +109,9 @@ struct MapperConfig
   int loop_check_every_n_keyframes{3};
   int loop_max_local_candidates{6};  // 每次闭环最多评估的局部候选子图数（取最优非共线约束）
   int loop_max_edges_per_check{2};   // 单次闭环最多添加的成对一致约束边数
+  int async_opt_batch_edges{4};
+  double async_opt_immediate_trans_m{0.10};
+  double async_opt_immediate_rot_rad{0.026};
   double map_field_sigma{0.20};      // 冻结子图 MapField 似然场尺度 (m)
   double loop_map_resolution_m{0.05};  // 闭环 MapField 分辨率（与 2.5cm 建图解耦，降内存提速 4×）
   int max_cached_loop_fields{32};      // 冻结子图 MapField LRU 常驻上限（<=0 不限制）
@@ -565,6 +568,7 @@ private:
   bool next_global_confirm_only_{false};
   int consecutive_match_failures_{0};
   std::size_t global_loop_closures_{0};
+  int pending_unoptimized_loop_edges_{0};
   std::size_t pruned_submaps_{0};
   std::uint64_t map_version_{0};
   OnlineCalibMonitor online_calib_{};
