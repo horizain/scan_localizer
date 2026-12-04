@@ -104,6 +104,7 @@ public:
   // 读取冻结后保留的 1B/格量化连续 TSDF（-128 未观测，[-127, 127] 映射 [-tau, +tau]）
   const std::vector<std::int8_t> & quantizedTsdfData() const {return tsdf_i8_;}
   double tsdfTruncM() const {return static_cast<double>(tsdf_trunc_);}
+  bool hasActiveTsdf() const {return !tsdf_.empty();}
   const IntensityLayer2D & intensityLayer() const {return intensity_layer_;}
   IntensityRefineResult refineTangentialWithIntensity(
     const Pose2 & pose_in_world,
