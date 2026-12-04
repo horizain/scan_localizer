@@ -1222,3 +1222,59 @@ TEST(MapperCoreTest, CompactScanPreservesMillimeterPrecisionAndFallback)
   EXPECT_NEAR(far_rt.points[0].x(), 45.5, 1e-4);
   EXPECT_NEAR(far_rt.points[0].y(), -38.25, 1e-4);
 }
+
+
+TEST(MapperCoreTest, CoarseFineLoopJobPreservesFarPointsAndFullFineScan)
+{
+  MapperConfig cfg;
+  cfg.scan_voxel_size_m = 0.0;  // 保留输入全量点，验证闭环阶段粗精分离
+  cfg.enable_loop_closure = true;
+  cfg.async_loop_closure = true;
+  cfg.submap_num_scans = 5;
+  cfg.keyframe_dist_m = 0.2;
+  cfg.loop_min_submap_gap = 1;
+  cfg.loop_search_radius_m = 10.0;
+  cfg.loop_map_resolution_m = 0.05;
+
+  MapperCore mapper(cfg);
+
+  // 世界系混合密度场景：近处 1.5m 圆环极密（1200 点，点距 < 8mm）+ 远处 12m 稀疏柱阵（36 点，点距 > 2m）
+  // 随位姿平移反变换到机器人系，确保扫描匹配准确跟踪位移并冻结子图。
+  auto make_scan_at = [](const Pose2 & p_world) {
+    Scan s;
+        for (int i = 0; i < 1200; ++i) {
+      const double a = (2.0 * M_PI * i) / 1200.0;
+      s.points.push_back({1.5 * std::cos(a) - p_world.x, 1.5 * std::sin(a) - p_world.y});
+    }
+    for (int i = 0; i < 36; ++i) {
+      const double a = (2.0 * M_PI * i) / 36.0;
+      s.points.push_back({12.0 * std::cos(a) - p_world.x, 12.0 * std::sin(a) - p_world.y});
+    }
+    return s;
+  };
+
+  // 推进足够关键帧以冻结至少 1 个子图（submap_num_scans=5 -> 第 10 帧后冻结首个子图）
+  for (int i = 0; i < 14; ++i) {
+    const Pose2 odom{0.25 * i, 0.0, 0.0};
+    mapper.processScan(1.0 + 0.1 * i, make_scan_at(odom), odom);
+  }
+  const std::size_t expected_pts = 1236u;
+  ASSERT_GE(mapper.numFinishedSubmaps(), 1u);
+  const int last_kf = static_cast<int>(mapper.numKeyframes()) - 1;
+  ASSERT_GE(last_kf, 0);
+
+  LoopJob job;
+  ASSERT_TRUE(mapper.buildLoopJob(last_kf, job, false));
+  // 1. 精修 scan 必须保留 100% 原始点（1236 点）
+  EXPECT_EQ(job.scan.points.size(), expected_pts);
+  // 2. 粗搜 coarse_scan 必须显著压缩近处冗余点，但 100% 保留 36 个远处稀疏点
+  EXPECT_FALSE(job.coarse_scan.points.empty());
+  EXPECT_LT(job.coarse_scan.points.size(), 300u);
+  int far_kept = 0;
+  for (const auto & pt : job.coarse_scan.points) {
+    if (pt.norm() > 8.0) {
+      ++far_kept;
+    }
+  }
+  EXPECT_EQ(far_kept, 36);
+}

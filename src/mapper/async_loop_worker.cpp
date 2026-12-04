@@ -245,12 +245,17 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
     }
   }
 
+  // 粗精分离：粗搜（宽窗 Correlative / 全局 B&B）使用空间体素粗点云去近距冗余，
+  // 精修（Field-GN）与射线物理校验（beam_physics）保留全量 job.scan 以维持亚像素精度。
+  const bool has_coarse_scan = !job.coarse_scan.points.empty();
+  const Scan & coarse_scan = has_coarse_scan ? job.coarse_scan : job.scan;
+
   // 物理退化拦截：仅含平行侧墙的 1D 退化扫描不得建立全秩 2D 闭环边（避免子图截断边界假刚度）
   const double scan_obs_ratio = scanObservabilityRatio(job.scan);
   const bool local_obs_ok = (scan_obs_ratio >= 0.08);
   const bool global_obs_ok = (scan_obs_ratio >= 0.18);
 
-  // Pass 1: 局部宽窗多候选择优（在预算内跨候选比较综合质量，避免首个弱候选早停）
+  // Pass 1: 局部宽窗多候选择优（粗搜用 coarse_scan 捕获，命中后在全量 job.scan 上精修）
   std::vector<int> local_evaluated_ids;
   if (local_obs_ok) {
     const int max_eval = std::max(1, job.max_local_candidates_eval);
@@ -266,8 +271,15 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
       }
       ++evaluated;
       local_evaluated_ids.push_back(cand.submap_id);
-      const MatchResult mr = local_matcher.match(
-        *cand.field, cand.prior_in_sm, job.scan, job.match_opt);
+      MatchResult mr = local_matcher.match(
+        *cand.field, cand.prior_in_sm, coarse_scan, job.match_opt);
+      if (has_coarse_scan && mr.valid) {
+        const MatchResult refined = fine_matcher.match(
+          *cand.field, mr.pose, job.scan, job.match_opt);
+        if (refined.valid) {
+          mr = refined;
+        }
+      }
       LoopWorkerResult saved = res;
       res.found = false;
       if (accept_match(
@@ -306,12 +318,26 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
       MatchOptions hint_opt = job.match_opt;
       hint_opt.window_lin = std::max(hint_opt.window_lin, 0.85);
       hint_opt.window_ang = std::max(hint_opt.window_ang, 0.30);
-      const MatchResult mr = local_matcher.match(
-        *cand.field, cand.intensity_pose_hint_in_sm, job.scan, hint_opt);
+      MatchResult mr = local_matcher.match(
+        *cand.field, cand.intensity_pose_hint_in_sm, coarse_scan, hint_opt);
+      if (has_coarse_scan && mr.valid) {
+        const MatchResult refined = fine_matcher.match(
+          *cand.field, mr.pose, job.scan, hint_opt);
+        if (refined.valid) {
+          mr = refined;
+        }
+      }
       bool competing_clear = true;
       if (mr.valid && cand.has_intensity_competing_hint) {
-        const MatchResult mr_comp = local_matcher.match(
-          *cand.field, cand.intensity_competing_hint_in_sm, job.scan, hint_opt);
+        MatchResult mr_comp = local_matcher.match(
+          *cand.field, cand.intensity_competing_hint_in_sm, coarse_scan, hint_opt);
+        if (has_coarse_scan && mr_comp.valid) {
+          const MatchResult refined_comp = fine_matcher.match(
+            *cand.field, mr_comp.pose, job.scan, hint_opt);
+          if (refined_comp.valid) {
+            mr_comp = refined_comp;
+          }
+        }
         if (mr_comp.valid &&
           (mr.score - mr_comp.score) < job.global_min_peak_margin)
         {
@@ -343,8 +369,15 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
       MatchOptions hint_opt = job.match_opt;
       hint_opt.window_lin = std::max(hint_opt.window_lin, 1.0);
       hint_opt.window_ang = std::max(hint_opt.window_ang, 0.35);
-      const MatchResult mr = local_matcher.match(
-        *cand.field, cand.bev_pose_hint_in_sm, job.scan, hint_opt);
+      MatchResult mr = local_matcher.match(
+        *cand.field, cand.bev_pose_hint_in_sm, coarse_scan, hint_opt);
+      if (has_coarse_scan && mr.valid) {
+        const MatchResult refined = fine_matcher.match(
+          *cand.field, mr.pose, job.scan, hint_opt);
+        if (refined.valid) {
+          mr = refined;
+        }
+      }
       if (accept_match(
           cand, mr,
           job.global_min_score,
@@ -488,9 +521,9 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
       job.global_min_score - job.global_min_peak_margin - 0.22, 0.0, 0.50);
     for (std::size_t idx : selected) {
       const auto & cand = resolved_candidates[idx];
-      const double ang_step = compute_adaptive_ang_step(*cand.field, job.scan);
+      const double ang_step = compute_adaptive_ang_step(*cand.field, coarse_scan);
       const GlobalResult gr = global_correlative(
-        *cand.field, job.scan, beams_sub, ang_step, 4,
+        *cand.field, coarse_scan, beams_sub, ang_step, 4,
         job.global_max_time_ms, safe_score_floor);
       if (!gr.valid) {
         continue;
