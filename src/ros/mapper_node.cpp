@@ -938,7 +938,11 @@ void MapperNode::publishMap()
   }
   if (!pipe) {return;}
 
-  const OccupancyGrid grid = pipe->build_global_map();
+  std::uint64_t map_ver = 0u;
+  const OccupancyGrid grid = pipe->poll_async_global_map(&map_ver);
+  if (map_ver != 0u && map_ver == last_published_map_version_) {
+    return;
+  }
   if (grid.width <= 0 || grid.height <= 0 || grid.cells.empty()) {
     return;
   }
@@ -956,6 +960,7 @@ void MapperNode::publishMap()
   msg.info.origin.orientation.w = 1.0;
   msg.data = grid.cells;
   map_pub_->publish(msg);
+  last_published_map_version_ = map_ver;
 }
 
 void MapperNode::publishPoseAndStatus(

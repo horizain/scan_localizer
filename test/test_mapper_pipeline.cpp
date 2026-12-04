@@ -785,3 +785,43 @@ TEST(MapperPipelineTest, AutoRecordDefaultEnabledEnforcesFiveFileCapAndConfigura
 
   fs::remove_all(rec_dir);
 }
+
+TEST(MapperPipelineTest, AsyncGlobalMapBuildCoalescesAndStaysNonBlocking)
+{
+  const auto world = sloc::sim::make_warehouse(0.05);
+  std::mt19937 rng(42);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+
+  sloc::MapperPipelineConfig pcfg;
+  pcfg.enable_resource_governor = false;
+  pcfg.core.async_loop_closure = false;
+  pcfg.core.submap.resolution = 0.05;
+  sloc::MapperPipeline pipe(pcfg);
+
+  for (int i = 0; i < 6; ++i) {
+    const sloc::Pose2 gt(5.0 + 0.3 * static_cast<double>(i), 5.0, 0.0);
+    const auto scan = sloc::sim::make_scan(world, gt, scfg, rng);
+    (void)pipe.process_scan_with_odom(static_cast<double>(i) * 0.1, scan, true, gt);
+  }
+
+  for (int k = 0; k < 8; ++k) {
+    pipe.request_async_global_map_build();
+  }
+  ASSERT_TRUE(pipe.wait_async_map_build_idle(5000));
+
+  std::uint64_t ver1 = 0u;
+  const auto grid1 = pipe.latest_global_map(&ver1);
+  EXPECT_GT(ver1, 0u);
+  EXPECT_GT(grid1.width, 0);
+  EXPECT_GT(grid1.height, 0);
+  EXPECT_FALSE(grid1.cells.empty());
+
+  const auto diag = pipe.diagnostics();
+  EXPECT_GE(diag.async_map_builds, 1u);
+
+  std::uint64_t ver2 = 0u;
+  const auto grid2 = pipe.poll_async_global_map(&ver2);
+  EXPECT_EQ(ver2, ver1);
+  EXPECT_EQ(grid2.cells.size(), grid1.cells.size());
+}
