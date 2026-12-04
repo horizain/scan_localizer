@@ -643,7 +643,7 @@ bool MapperPipeline::save_roi_patch_map(
 
 bool MapperPipeline::finalize_and_save_map(
   const std::string & base_path, std::string & err,
-  int wait_timeout_ms, bool * async_idle_out)
+  int wait_timeout_ms, bool * async_idle_out, bool force_auto_align)
 {
   const bool idle = loop_worker_.wait_idle(wait_timeout_ms);
   if (async_idle_out != nullptr) {
@@ -659,7 +659,7 @@ bool MapperPipeline::finalize_and_save_map(
       FaultCode::kMapSaveMapFailed, static_cast<double>(wait_timeout_ms), 0.0, err), true);
     return false;
   }
-  const bool ok = core_.saveMapYaml(base_path, err);
+  const bool ok = core_.saveMapYaml(base_path, err, force_auto_align);
   if (!ok) {
     emit_fault(make_fault(
       stamp, FaultSource::kMapper, FaultSeverity::kError,
@@ -934,11 +934,14 @@ std::string MapperPipeline::handle_control_json(const std::string & req_json)
     if (!json_get_string(req_json, "out", out_base)) {
       return "{\"ok\":false,\"error\":\"missing out\"}";
     }
+    bool auto_align = false;
+    (void)json_get_bool(req_json, "auto_align", auto_align);
     std::string err;
-    if (!finalize_and_save_map(out_base, err)) {
+    if (!finalize_and_save_map(out_base, err, 5000, nullptr, auto_align)) {
       return "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}";
     }
-    return "{\"ok\":true}";
+    return std::string("{\"ok\":true,\"auto_align\":") +
+           (auto_align ? "true}" : "false}");
   }
   if (cmd == "save_session") {
     std::string out_path;

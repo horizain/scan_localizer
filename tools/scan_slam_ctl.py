@@ -283,7 +283,10 @@ def build_command_payload(args, role='node'):
         return {'cmd': 'relocalize'}
     if action == 'save-map':
         out_path = args.out or default_output_path('map', role=role)
-        return {'cmd': 'save_map', 'out': out_path}
+        payload = {'cmd': 'save_map', 'out': out_path}
+        if getattr(args, 'align', False):
+            payload['auto_align'] = True
+        return payload
     if action == 'save-session':
         out_path = args.out or default_output_path('session', role=role)
         return {'cmd': 'save_session', 'out': out_path}
@@ -615,8 +618,8 @@ def _curses_main(stdscr, state):
 
         if state.role == 'mapper':
             keys_line = (
-                ' [r]Rec [b]Blackbox [m]SaveMap [s]SaveSession '
-                '[f]Refresh [Tab]Node [1-3]Tab [q]Quit'
+                ' [r]Rec [b]BB [m]SaveMap [a]AlignMap [s]Session '
+                '[f]Refr [Tab]Node [1-3]Tab [q]Quit'
             )
         else:
             keys_line = (
@@ -678,14 +681,19 @@ def _curses_main(stdscr, state):
                 else f'blackbox_trigger failed: {resp.get("error")}'
             )
             state.poll()
-        elif ch in (ord('m'), ord('M')):
+        elif ch in (ord('m'), ord('M'), ord('a'), ord('A')):
+            do_align = ch in (ord('a'), ord('A'))
             def_out = default_output_path('map', role=state.role)
-            out_path = _prompt_curses_input(stdscr, 'Save map base', def_out)
+            prompt = 'Save aligned map base' if do_align else 'Save map base'
+            out_path = _prompt_curses_input(stdscr, prompt, def_out)
+            req = {'cmd': 'save_map', 'out': out_path}
+            if do_align:
+                req['auto_align'] = True
             resp = send_uds_command(
-                state.current_sock, {'cmd': 'save_map', 'out': out_path},
-                timeout_s=max(state.timeout_s, 30.0))
+                state.current_sock, req, timeout_s=max(state.timeout_s, 30.0))
+            tag = 'aligned map' if do_align else 'map'
             state.message = (
-                f'Saved map -> {out_path}.pgm/.yaml' if resp.get('ok')
+                f'Saved {tag} -> {out_path}.pgm/.yaml' if resp.get('ok')
                 else f'save_map failed: {resp.get("error")}'
             )
             state.poll()
@@ -785,8 +793,11 @@ def run_plain_menu(sock_path, timeout_s=5.0, input_fn=input, output_fn=print):
         elif choice == '6':
             def_out = default_output_path('map', role=role)
             out_path = input_fn(f'Save map base [{def_out}]: ').strip() or def_out
-            resp = send_uds_command(
-                cur_sock, {'cmd': 'save_map', 'out': out_path}, timeout_s=max(timeout_s, 30.0))
+            align_ans = input_fn('Auto-align walls? [y/N]: ').strip().lower()
+            req = {'cmd': 'save_map', 'out': out_path}
+            if align_ans in ('y', 'yes'):
+                req['auto_align'] = True
+            resp = send_uds_command(cur_sock, req, timeout_s=max(timeout_s, 30.0))
             output_fn(json.dumps(resp, ensure_ascii=False))
         elif choice == '7':
             def_out = default_output_path('session', role=role)
@@ -894,6 +905,9 @@ def build_parser():
     sp_sm.add_argument(
         '--out', default=None,
         help='Output base path (default: /tmp/scan_slam_map_<timestamp>)')
+    sp_sm.add_argument(
+        '--align', action='store_true',
+        help='Auto-align dominant wall axes (Manhattan) before exporting map')
 
     sp_ss = sub.add_parser('save-session', help='Save binary .ssmap session')
     sp_ss.add_argument(

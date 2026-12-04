@@ -97,7 +97,7 @@ class ScanSlamCtlTest(unittest.TestCase):
                 'fine_mode=true', 'scan_stack_frames=4', 'min_score=0.65',
             ])
             self.assertEqual(rc1, 0)
-            rc2 = ctl.main(['--sock', sock_path, 'save-map'])
+            rc2 = ctl.main(['--sock', sock_path, 'save-map', '--align'])
             self.assertEqual(rc2, 0)
             rc3 = ctl.main(['--sock', sock_path, 'save-session'])
             self.assertEqual(rc3, 0)
@@ -110,6 +110,7 @@ class ScanSlamCtlTest(unittest.TestCase):
             self.assertEqual(received[0]['scan_stack_frames'], 4)
             self.assertAlmostEqual(received[0]['min_score'], 0.65)
             self.assertTrue(received[1]['out'].startswith('/tmp/scan_slam_map_'))
+            self.assertIs(received[1]['auto_align'], True)
             self.assertTrue(received[2]['out'].endswith('.ssmap'))
             self.assertTrue(received[3]['out'].startswith('/tmp/scan_slam_mapper_'))
             self.assertTrue(received[3]['out'].endswith('.slocraw'))
