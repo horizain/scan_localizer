@@ -179,6 +179,7 @@ MapperPipeline::~MapperPipeline()
     governor_->stop();
   }
   stop_control_ipc();
+  stop_async_map_worker();
   stop_recording();
   loop_worker_.invalidate();
   blackbox_.reset();
@@ -623,6 +624,112 @@ OccupancyGrid MapperPipeline::build_global_map() const
   return grid;
 }
 
+void MapperPipeline::stop_async_map_worker()
+{
+  {
+    std::lock_guard<std::mutex> lk(map_worker_mtx_);
+    map_worker_stop_ = true;
+  }
+  map_worker_cv_.notify_all();
+  if (map_worker_thread_.joinable()) {
+    map_worker_thread_.join();
+  }
+  std::lock_guard<std::mutex> lk(map_worker_mtx_);
+  map_worker_started_ = false;
+  map_build_requested_ = false;
+  map_build_in_flight_ = false;
+}
+
+void MapperPipeline::async_map_worker_loop() const
+{
+  set_current_thread_name("smap_mapbuild");
+  while (true) {
+    {
+      std::unique_lock<std::mutex> lk(map_worker_mtx_);
+      map_worker_cv_.wait(
+        lk, [this]() {return map_worker_stop_ || map_build_requested_;});
+      if (map_worker_stop_) {
+        break;
+      }
+      map_build_requested_ = false;
+      map_build_in_flight_ = true;
+    }
+
+    (void)build_global_map();
+
+    {
+      std::lock_guard<std::mutex> lk(map_worker_mtx_);
+      ++async_map_builds_;
+      map_build_in_flight_ = false;
+      if (!map_build_requested_) {
+        map_worker_idle_cv_.notify_all();
+      }
+    }
+  }
+}
+
+void MapperPipeline::request_async_global_map_build() const
+{
+  std::uint64_t cur_ver = 0u;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    cur_ver = core_.mapVersion();
+  }
+  {
+    std::lock_guard<std::mutex> clk(map_cache_mtx_);
+    if (cur_ver != 0u && cached_map_version_ == cur_ver && !cached_global_map_.cells.empty()) {
+      return;
+    }
+  }
+
+  bool notify = false;
+  {
+    std::lock_guard<std::mutex> lk(map_worker_mtx_);
+    if (map_worker_stop_) {
+      return;
+    }
+    if (!map_worker_started_) {
+      map_worker_started_ = true;
+      map_worker_thread_ = std::thread(&MapperPipeline::async_map_worker_loop, this);
+    }
+    if (map_build_requested_) {
+      ++async_map_coalesced_;
+    } else {
+      map_build_requested_ = true;
+      notify = true;
+    }
+  }
+  if (notify) {
+    map_worker_cv_.notify_one();
+  }
+}
+
+OccupancyGrid MapperPipeline::latest_global_map(std::uint64_t * version_out) const
+{
+  std::lock_guard<std::mutex> clk(map_cache_mtx_);
+  if (version_out != nullptr) {
+    *version_out = cached_map_version_;
+  }
+  return cached_global_map_;
+}
+
+OccupancyGrid MapperPipeline::poll_async_global_map(std::uint64_t * version_out) const
+{
+  request_async_global_map_build();
+  return latest_global_map(version_out);
+}
+
+bool MapperPipeline::wait_async_map_build_idle(int timeout_ms) const
+{
+  std::unique_lock<std::mutex> lk(map_worker_mtx_);
+  if (!map_worker_started_) {
+    return true;
+  }
+  return map_worker_idle_cv_.wait_for(
+    lk, std::chrono::milliseconds(std::max(1, timeout_ms)),
+    [this]() {return !map_build_requested_ && !map_build_in_flight_;});
+}
+
 
 OccupancyGrid MapperPipeline::build_roi_patch_map(
   double min_x, double max_x, double min_y, double max_y,
@@ -811,6 +918,11 @@ MapperPipelineDiagnostics MapperPipeline::diagnostics() const
   d.loop_cpu_ms = loop_worker_.last_cpu_ms();
   d.mapbuild_cpu_ms =
     static_cast<double>(last_mapbuild_cpu_us_.load(std::memory_order_acquire)) * 1e-3;
+  {
+    std::lock_guard<std::mutex> mlk(map_worker_mtx_);
+    d.async_map_builds = async_map_builds_;
+    d.async_map_coalesced = async_map_coalesced_;
+  }
   d.num_pruned_submaps = core_.numPrunedSubmaps();
   d.online_calib = core_.onlineCalibStatus();
   d.ct_time_offset_s = core_.continuousTimeOffsetS();

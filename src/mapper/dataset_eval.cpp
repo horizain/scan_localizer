@@ -111,6 +111,8 @@ struct EvalArgs
   bool drop_late_scans{false};
   bool enable_governor{false};
   std::string control_sock_path;
+  double map_publish_period_s{0.0};
+  bool sync_map_publish{false};
 };
 
 double read_peak_rss_mb()
@@ -723,6 +725,10 @@ bool parse_args(int argc, char ** argv, EvalArgs & a)
       a.enable_governor = true;
     } else if (arg == "--control-sock") {
       a.control_sock_path = need_val(arg);
+    } else if (arg == "--map-publish-period-s") {
+      a.map_publish_period_s = std::stod(need_val(arg));
+    } else if (arg == "--sync-map-publish") {
+      a.sync_map_publish = true;
     } else if (arg == "-h" || arg == "--help") {
       std::cout << "Usage: scan_mapper_dataset_eval --input <file.clf|.slocds|.slocraw> "
                 << "[--relations <file.relations>] [--gt-tum <gt.txt>] "
@@ -797,6 +803,8 @@ int main(int argc, char ** argv)
   std::size_t num_loops = 0;
   std::size_t num_global_loops = 0;
   std::uint64_t worker_dropped = 0;
+  std::uint64_t async_map_builds = 0;
+  std::uint64_t async_map_coalesced = 0;
   double mapbuild_ms = 0.0;
   std::vector<Pose2> final_poses;
 
@@ -908,6 +916,7 @@ int main(int argc, char ** argv)
   } else {
     MapperPipeline pipeline(pcfg);
     int last_kf = -1;
+    double last_map_pub_stamp = -1e18;
     for (std::size_t i = 0; i < frames.size(); ++i) {
       const auto & fr = frames[i];
       while (imu_idx < imus.size() && imus[imu_idx].stamp_s <= fr.stamp_s) {
@@ -922,6 +931,16 @@ int main(int argc, char ** argv)
       const auto t0 = std::chrono::steady_clock::now();
       const auto upd = pipeline.process_scan_with_odom(
         fr.stamp_s, fr.scan, fr.has_odom && !args.no_odom, fr.odom, fr.rel_times_s);
+      if (args.map_publish_period_s > 0.0 &&
+        (fr.stamp_s - last_map_pub_stamp) >= args.map_publish_period_s)
+      {
+        last_map_pub_stamp = fr.stamp_s;
+        if (args.sync_map_publish) {
+          (void)pipeline.build_global_map();
+        } else {
+          (void)pipeline.poll_async_global_map();
+        }
+      }
       const auto t1 = std::chrono::steady_clock::now();
       const double fms = std::chrono::duration<double, std::milli>(t1 - t0).count();
       frame_ms.push_back(fms);
@@ -959,6 +978,8 @@ int main(int argc, char ** argv)
     num_loops = diag.num_loop_closures;
     num_global_loops = diag.num_global_loop_closures;
     worker_dropped = diag.worker_dropped;
+    async_map_builds = diag.async_map_builds;
+    async_map_coalesced = diag.async_map_coalesced;
     reconstruct_final_poses(kf_opt);
 
     const auto mb0 = std::chrono::steady_clock::now();
@@ -1044,7 +1065,9 @@ int main(int argc, char ** argv)
        << "  \"pacing_overruns\": " << pacer.stats().overruns << ",\n"
        << "  \"pacing_max_lag_ms\": " << pacer.stats().max_lag_ms << ",\n"
        << "  \"pacing_mean_lag_ms\": " << pacer.stats().mean_lag_ms() << ",\n"
-       << "  \"dropped_late_scans\": " << pacer.stats().dropped_late_scans;
+       << "  \"dropped_late_scans\": " << pacer.stats().dropped_late_scans << ",\n"
+       << "  \"async_map_builds\": " << async_map_builds << ",\n"
+       << "  \"async_map_coalesced\": " << async_map_coalesced;
   if (has_rels) {
     json << ",\n"
          << "  \"relations\": {\n"

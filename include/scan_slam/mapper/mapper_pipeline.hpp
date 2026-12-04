@@ -27,7 +27,9 @@
 #include <deque>
 #include <cstddef>
 #include <cstdint>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -98,6 +100,8 @@ struct MapperPipelineDiagnostics
   double match_cpu_ms{0.0};
   double loop_cpu_ms{0.0};
   double mapbuild_cpu_ms{0.0};
+  std::uint64_t async_map_builds{0};
+  std::uint64_t async_map_coalesced{0};
   std::size_t num_pruned_submaps{0};
   OnlineCalibStatus online_calib{};
   double ct_time_offset_s{0.0};
@@ -146,6 +150,15 @@ public:
 
   // 线程安全导出当前全局地图（不阻塞或丢弃状态）
   OccupancyGrid build_global_map() const;
+
+  // 非阻塞触发后台 Latest-Only 全图拼接（合并过时发布请求，绝不阻塞扫描线程）
+  void request_async_global_map_build() const;
+  // 非阻塞读取最近一次已完成的全局地图缓存（O(1) 返回）
+  OccupancyGrid latest_global_map(std::uint64_t * version_out = nullptr) const;
+  // 触发后台按需更新并立即返回最新可用缓存地图
+  OccupancyGrid poll_async_global_map(std::uint64_t * version_out = nullptr) const;
+  // 等待后台异步拼图空闲（用于测试与优雅退出）
+  bool wait_async_map_build_idle(int timeout_ms = 5000) const;
 
   // 等待异步闭环完成、执行全局位姿图优化并保存 YAML + PGM
   // 在指定 ROI 框内导出局部高精度补丁图（如 2cm，供对接区定位复用）
@@ -231,6 +244,18 @@ private:
   mutable std::mutex map_cache_mtx_;
   mutable std::uint64_t cached_map_version_{0};
   mutable OccupancyGrid cached_global_map_{};
+  void stop_async_map_worker();
+  void async_map_worker_loop() const;
+  mutable std::mutex map_worker_mtx_;
+  mutable std::condition_variable map_worker_cv_;
+  mutable std::condition_variable map_worker_idle_cv_;
+  mutable bool map_worker_started_{false};
+  mutable bool map_worker_stop_{false};
+  mutable bool map_build_requested_{false};
+  mutable bool map_build_in_flight_{false};
+  mutable std::uint64_t async_map_builds_{0};
+  mutable std::uint64_t async_map_coalesced_{0};
+  mutable std::thread map_worker_thread_;
   void emit_fault(
     const FaultEvent & ev,
     bool trigger_blackbox_bundle = false,

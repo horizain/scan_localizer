@@ -123,6 +123,7 @@ private:
   double tf_publish_rate_{10.0};
   double tf_lookup_timeout_{0.05};
   double map_publish_period_s_{2.0};
+  std::uint64_t last_published_map_version_{0};
   double scan_timeout_{5.0};
   std::string save_map_path_{"/tmp/scan_mapper_map"};
   std::string save_session_path_{"/tmp/scan_mapper_session.ssmap"};
