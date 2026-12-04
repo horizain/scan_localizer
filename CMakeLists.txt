@@ -101,6 +101,8 @@ set(SLOC_MAPPER_SRCS
   src/mapper/intensity_loop_index.cpp
   src/mapper/continuous_time_spline.cpp
   src/mapper/mapper_core.cpp
+  src/mapper/mapper_core_loop.cpp
+  src/mapper/mapper_core_map.cpp
   src/mapper/mapper_pipeline.cpp
   src/mapper/mapper_session_io.cpp
   src/mapper/pose_graph_2d.cpp
