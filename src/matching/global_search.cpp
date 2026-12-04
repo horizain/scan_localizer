@@ -814,4 +814,270 @@ double compute_adaptive_ang_step(const MapField & field, const Scan & scan)
   return std::clamp(0.85 * sigma / r_p90, kMinStep, kMaxStep);
 }
 
+
+MatchResult windowed_correlative_bnb(
+  const MapField & field, const Pose2 & prior,
+  const Scan & scan, const MatchOptions & opt,
+  double min_score_floor)
+{
+  MatchResult res;
+  if (!field.valid() || !pose_is_finite(prior) || scan.points.empty() ||
+    !std::isfinite(opt.step_lin) || opt.step_lin <= 0.0 ||
+    !std::isfinite(opt.step_ang) || opt.step_ang <= 0.0 ||
+    !std::isfinite(opt.window_lin) || opt.window_lin < 0.0 ||
+    !std::isfinite(opt.window_ang) || opt.window_ang < 0.0)
+  {
+    return res;
+  }
+
+  const int K = field.poolLevels() - 1;
+  if (K < 1) {
+    CorrelativeMatcher fallback;
+    return fallback.match(field, prior, scan, opt);
+  }
+
+  const auto * grid = &field.grid();
+  const int W = grid->width;
+  const int H = grid->height;
+  constexpr int kMaxNodeIndex = std::numeric_limits<std::int16_t>::max();
+  if (W <= 0 || H <= 0 || W > kMaxNodeIndex || H > kMaxNodeIndex) {
+    return res;
+  }
+
+  std::vector<Vec2> valid_pts;
+  valid_pts.reserve(scan.points.size());
+  for (const auto & pt : scan.points) {
+    if (pt_is_finite(pt)) {
+      valid_pts.push_back(pt);
+    }
+  }
+  const int n = static_cast<int>(valid_pts.size());
+  if (n < 5) {
+    return res;
+  }
+  reorder_beams_bit_reversed(valid_pts);
+
+  const double inv_res = 1.0 / grid->resolution;
+  const int prior_gx = static_cast<int>(std::lround((prior.x - grid->origin_x) * inv_res - 0.5));
+  const int prior_gy = static_cast<int>(std::lround((prior.y - grid->origin_y) * inv_res - 0.5));
+  const int win_cells = std::max(1, static_cast<int>(std::ceil(opt.window_lin * inv_res)));
+  const int xmin = std::max(0, prior_gx - win_cells);
+  const int xmax = std::min(W - 1, prior_gx + win_cells);
+  const int ymin = std::max(0, prior_gy - win_cells);
+  const int ymax = std::min(H - 1, prior_gy + win_cells);
+  if (xmin > xmax || ymin > ymax) {
+    return res;
+  }
+
+  const int n_ang_half = std::max(0, static_cast<int>(std::ceil(opt.window_ang / opt.step_ang)));
+  const int n_ang = 2 * n_ang_half + 1;
+  if (n_ang > kMaxNodeIndex) {
+    return res;
+  }
+
+  struct LocalAngData
+  {
+    double th{0.0};
+    std::vector<Eigen::Vector2i> cells;
+    std::vector<std::int32_t> flat_offs;
+    int min_cx{0}, max_cx{0}, min_cy{0}, max_cy{0};
+  };
+  std::vector<LocalAngData> ang(static_cast<std::size_t>(n_ang));
+  for (int a = 0; a < n_ang; ++a) {
+    const double th = wrap_angle(prior.theta + static_cast<double>(a - n_ang_half) * opt.step_ang);
+    const double cc = std::cos(th);
+    const double ss = std::sin(th);
+    auto & A = ang[static_cast<std::size_t>(a)];
+    A.th = th;
+    A.cells.reserve(valid_pts.size());
+    A.flat_offs.reserve(valid_pts.size());
+    bool first_pt = true;
+    for (const auto & pt : valid_pts) {
+      const int cx = static_cast<int>(std::lround((cc * pt.x() - ss * pt.y()) * inv_res));
+      const int cy = static_cast<int>(std::lround((ss * pt.x() + cc * pt.y()) * inv_res));
+      A.cells.push_back({cx, cy});
+      A.flat_offs.push_back(static_cast<std::int32_t>(cy * W + cx));
+      if (first_pt) {
+        A.min_cx = A.max_cx = cx;
+        A.min_cy = A.max_cy = cy;
+        first_pt = false;
+      } else {
+        A.min_cx = std::min(A.min_cx, cx);
+        A.max_cx = std::max(A.max_cx, cx);
+        A.min_cy = std::min(A.min_cy, cy);
+        A.max_cy = std::max(A.max_cy, cy);
+      }
+    }
+  }
+
+  const double inv_n255 = 1.0 / (255.0 * static_cast<double>(n));
+  auto eval_block = [&](int level, int bx, int by, const LocalAngData & A, double min_bound) {
+      const std::uint8_t * plane = field.poolDataU8(level);
+      const std::uint32_t min_sum_u8 = (min_bound > 0.0) ?
+        static_cast<std::uint32_t>(std::floor(min_bound * 255.0 * static_cast<double>(n))) : 0u;
+      if (plane != nullptr) {
+        if (bx + A.min_cx >= 0 && bx + A.max_cx < W &&
+          by + A.min_cy >= 0 && by + A.max_cy < H)
+        {
+          const std::uint8_t * base =
+            plane + static_cast<std::size_t>(by) * static_cast<std::size_t>(W) +
+            static_cast<std::size_t>(bx);
+          return static_cast<double>(
+            eval_u8_inbounds_early_exit(base, A.flat_offs.data(), n, min_sum_u8)) * inv_n255;
+        }
+        const int span = 1 << level;
+        const std::uint8_t * base =
+          plane + static_cast<std::size_t>(by) * static_cast<std::size_t>(W) +
+          static_cast<std::size_t>(bx);
+        const auto * cells_ptr = A.cells.data();
+        const auto * offs_ptr = A.flat_offs.data();
+        std::uint32_t sum = 0u;
+        for (int i = 0; i < n; ++i) {
+          const int px = cells_ptr[i].x() + bx;
+          const int py = cells_ptr[i].y() + by;
+          if (static_cast<unsigned>(px) < static_cast<unsigned>(W) &&
+            static_cast<unsigned>(py) < static_cast<unsigned>(H))
+          {
+            sum += static_cast<std::uint32_t>(base[offs_ptr[i]]);
+          } else if (px < W && px + span > 0 && py < H && py + span > 0) {
+            const int cx = std::max(px, 0);
+            const int cy = std::max(py, 0);
+            sum += static_cast<std::uint32_t>(
+              plane[static_cast<std::size_t>(cy) * static_cast<std::size_t>(W) +
+              static_cast<std::size_t>(cx)]);
+          }
+          if (((i + 1) & 7) == 0 && min_sum_u8 > 0u) {
+            if (sum + static_cast<std::uint32_t>(n - 1 - i) * 255u <= min_sum_u8) {
+              return 0.0;
+            }
+          }
+        }
+        return static_cast<double>(sum) * inv_n255;
+      }
+      const int span = 1 << level;
+      double sc = 0.0;
+      for (const auto & c : A.cells) {
+        const int px = c.x() + bx;
+        const int py = c.y() + by;
+        if (px >= W || px + span <= 0 || py >= H || py + span <= 0) {
+          continue;
+        }
+        sc += field.poolScore(level, std::max(px, 0), std::max(py, 0));
+      }
+      return sc / static_cast<double>(n);
+    };
+
+  // 选择适配局部窗口尺度的根金字塔层（通常 2^4 = 16 格 = 0.8 m）
+  int root_lv = 1;
+  const int target_span = std::min(16, std::max(4, win_cells / 2));
+  while (root_lv < K && (1 << root_lv) < target_span) {
+    ++root_lv;
+  }
+  const int root_G = 1 << root_lv;
+  const int bx0 = (xmin / root_G) * root_G;
+  const int by0 = (ymin / root_G) * root_G;
+
+  double best_score = std::clamp(
+    std::isfinite(min_score_floor) ? min_score_floor : 0.0, 0.0, 0.99);
+  bool found = false;
+  int best_bx = prior_gx;
+  int best_by = prior_gy;
+  int best_a = n_ang_half;
+
+  // 先评估先验格，迅速抬高下界以加速剪枝
+  if (prior_gx >= xmin && prior_gx <= xmax && prior_gy >= ymin && prior_gy <= ymax) {
+    const double s0 = eval_block(0, prior_gx, prior_gy, ang[static_cast<std::size_t>(n_ang_half)],
+      best_score);
+    if (s0 > best_score) {
+      best_score = s0;
+      found = true;
+    }
+  }
+
+  std::vector<BnBNode> stack;
+  stack.reserve(256u);
+  for (int a = 0; a < n_ang; ++a) {
+    const auto & A = ang[static_cast<std::size_t>(a)];
+    for (int by = by0; by <= ymax; by += root_G) {
+      for (int bx = bx0; bx <= xmax; bx += root_G) {
+        const double ub = eval_block(root_lv, bx, by, A, best_score);
+        if (ub > best_score) {
+          stack.push_back({
+                static_cast<float>(ub),
+                static_cast<std::int16_t>(bx),
+                static_cast<std::int16_t>(by),
+                static_cast<std::int16_t>(a),
+                static_cast<std::uint8_t>(root_lv)});
+        }
+      }
+    }
+  }
+  std::sort(stack.begin(), stack.end());
+
+  std::array<BnBNode, 4> children{};
+  while (!stack.empty()) {
+    const BnBNode nd = stack.back();
+    stack.pop_back();
+    if (static_cast<double>(nd.bound) <= best_score) {
+      continue;
+    }
+    if (nd.level == 0u) {
+      if (nd.bx >= xmin && nd.bx <= xmax && nd.by >= ymin && nd.by <= ymax) {
+        best_score = static_cast<double>(nd.bound);
+        best_bx = nd.bx;
+        best_by = nd.by;
+        best_a = nd.aidx;
+        found = true;
+      }
+      continue;
+    }
+    const int child_lv = static_cast<int>(nd.level) - 1;
+    const int half = 1 << child_lv;
+    const auto & A = ang[static_cast<std::size_t>(nd.aidx)];
+    int n_child = 0;
+    for (int dy = 0; dy <= half; dy += half) {
+      const int cy = static_cast<int>(nd.by) + dy;
+      if (cy > ymax || cy + half - 1 < ymin) {
+        continue;
+      }
+      for (int dx = 0; dx <= half; dx += half) {
+        const int cx = static_cast<int>(nd.bx) + dx;
+        if (cx > xmax || cx + half - 1 < xmin) {
+          continue;
+        }
+        const double ub = eval_block(child_lv, cx, cy, A, best_score);
+        if (ub > best_score) {
+          children[static_cast<std::size_t>(n_child++)] = {
+            static_cast<float>(ub),
+            static_cast<std::int16_t>(cx),
+            static_cast<std::int16_t>(cy),
+            nd.aidx,
+            static_cast<std::uint8_t>(child_lv)};
+        }
+      }
+    }
+    for (int i = 1; i < n_child; ++i) {
+      const BnBNode key = children[static_cast<std::size_t>(i)];
+      int j = i - 1;
+      while (j >= 0 && key < children[static_cast<std::size_t>(j)]) {
+        children[static_cast<std::size_t>(j + 1)] = children[static_cast<std::size_t>(j)];
+        --j;
+      }
+      children[static_cast<std::size_t>(j + 1)] = key;
+    }
+    for (int c = 0; c < n_child; ++c) {
+      stack.push_back(children[static_cast<std::size_t>(c)]);
+    }
+  }
+
+  if (!found) {
+    return res;
+  }
+  const Eigen::Vector2d wpos = grid->gridToWorld(best_bx, best_by);
+  res.pose = Pose2(wpos.x(), wpos.y(), ang[static_cast<std::size_t>(best_a)].th);
+  res.score = best_score;
+  res.valid = true;
+  return res;
+}
+
 }  // namespace sloc

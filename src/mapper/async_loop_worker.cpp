@@ -271,17 +271,32 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
       }
       ++evaluated;
       local_evaluated_ids.push_back(cand.submap_id);
-      MatchResult mr = local_matcher.match(
-        *cand.field, cand.prior_in_sm, coarse_scan, job.match_opt);
-      if (has_coarse_scan && mr.valid) {
-        const MatchResult refined = fine_matcher.match(
-          *cand.field, mr.pose, job.scan, job.match_opt);
-        if (refined.valid) {
-          mr = refined;
+      MatchResult mr;
+      if (cand.field->poolLevels() > 1) {
+        const double bnb_floor = std::max(0.0, job.min_score * 0.78);
+        mr = windowed_correlative_bnb(
+          *cand.field, cand.prior_in_sm, coarse_scan, job.match_opt, bnb_floor);
+        if (mr.valid) {
+          const MatchResult refined = fine_matcher.match(
+            *cand.field, mr.pose, job.scan, job.match_opt);
+          if (refined.valid) {
+            mr = refined;
+          }
+        }
+      } else {
+        mr = local_matcher.match(
+          *cand.field, cand.prior_in_sm, coarse_scan, job.match_opt);
+        if (has_coarse_scan && mr.valid) {
+          const MatchResult refined = fine_matcher.match(
+            *cand.field, mr.pose, job.scan, job.match_opt);
+          if (refined.valid) {
+            mr = refined;
+          }
         }
       }
       LoopWorkerResult saved = res;
       res.found = false;
+      bool early_stop = false;
       if (accept_match(
           cand, mr, job.min_score, job.min_inlier_ratio, job.min_visibility, false))
       {
@@ -290,8 +305,17 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
           best_quality = q;
           best_local = res;
         }
+        // 高置信早停：候选已按先验距离排序，命中高分高可见性闭环后跳过冗余评估
+        if (res.score >= std::max(0.78, job.min_score + 0.15) &&
+          res.visibility >= std::max(0.80, job.min_visibility + 0.10))
+        {
+          early_stop = true;
+        }
       }
       res = std::move(saved);
+      if (early_stop) {
+        break;
+      }
     }
     if (best_local.found) {
       res = std::move(best_local);
