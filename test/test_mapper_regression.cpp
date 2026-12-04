@@ -568,8 +568,23 @@ TEST(MapperRegression, LongTrajectoryLruEvictionReclaimsCachedFieldsAndBoundsRss
   EXPECT_LE(mapper.numCachedLoopFields(), 4u);
   EXPECT_GE(mapper.numLoopClosures(), 2u);
 
+  // ASan quarantine 会延迟归还已释放堆页导致 VmRSS 虚高，仅在非 ASan 构建下校验物理 RSS 斜率；
+  // 缓存强引用计数门禁 (numCachedLoopFields <= 4) 在所有构建（含 ASan）中始终强制生效。
+#if defined(__SANITIZE_ADDRESS__)
+  constexpr bool kAsanActive = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+  constexpr bool kAsanActive = true;
+#else
+  constexpr bool kAsanActive = false;
+#endif
+#else
+  constexpr bool kAsanActive = false;
+#endif
   const double rss_end_mb = read_current_rss_mb();
-  if (rss_mid_mb > 0.0 && rss_end_mb > 0.0 && mapper.numFinishedSubmaps() > submaps_mid) {
+  if (!kAsanActive && rss_mid_mb > 0.0 && rss_end_mb > 0.0 &&
+    mapper.numFinishedSubmaps() > submaps_mid)
+  {
     const double delta_mb = rss_end_mb - rss_mid_mb;
     const double extra_submaps =
       static_cast<double>(mapper.numFinishedSubmaps() - submaps_mid);
