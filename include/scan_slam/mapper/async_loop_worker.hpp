@@ -97,6 +97,8 @@ struct LoopJob
   std::uint64_t epoch{0};
   int kf_id{0};
   Scan scan;
+  // 可选空间体素粗搜点云（空则回退 scan）：粗搜去近距冗余，精修与物理校验保留全量 scan
+  Scan coarse_scan;
   std::vector<LoopCandidateSnapshot> candidates;
   MatchOptions match_opt{};
   double min_score{0.58};

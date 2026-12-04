@@ -153,40 +153,52 @@ bool MapperCore::buildLoopJob(
   out = LoopJob{};
   out.kf_id = kf_id;
   out.scan = keyframes_[static_cast<std::size_t>(kf_id)].scan.toScan();
-  // 高点数雷达（如 ~2000 束）在闭环宽窗匹配与射线可见性评测中按均匀步长限幅至 ~540 束，
-  // 保持全向角分辨率 (~0.67°) 的同时避免后台 smap_loop 在大子图场景下超时与丢任务。
-  constexpr std::size_t kMaxLoopScanPoints = 540u;
-  if (out.scan.points.size() > kMaxLoopScanPoints) {
+  // 粗精分离：out.scan 保持全量供 Field-GN 精修与 beam_physics 校验；
+  // 高点数雷达额外构造空间体素粗搜点云 out.coarse_scan（按闭环地图分辨率合并近处同格冗余点，
+  // 100% 保留远处稀疏结构点），供宽窗 Correlative 与全局 B&B 粗搜提速。
+  constexpr std::size_t kCoarseVoxelMinPoints = 360u;
+  const double coarse_voxel_m = std::max(cfg_.loop_map_resolution_m, 0.06);
+  if (out.scan.points.size() > kCoarseVoxelMinPoints && coarse_voxel_m > 1e-3) {
     const std::size_t n = out.scan.points.size();
-    const std::size_t stride = (n + kMaxLoopScanPoints - 1u) / kMaxLoopScanPoints;
+    const double inv_v = 1.0 / coarse_voxel_m;
     const bool has_org = (out.scan.origins.size() == n);
-    const bool has_int = (out.scan.intensities.size() == n);
+    const bool has_int = out.scan.hasIntensities();
     const bool has_sid = (out.scan.sensor_ids.size() == n);
-    Scan sub;
-    const std::size_t cap = (n + stride - 1u) / stride;
-    sub.points.reserve(cap);
+    std::unordered_map<std::int64_t, std::size_t> seen_voxels;
+    seen_voxels.reserve(n / 2u);
+    Scan coarse;
+    coarse.points.reserve(n / 2u);
     if (has_org) {
-      sub.origins.reserve(cap);
+      coarse.origins.reserve(n / 2u);
     }
     if (has_int) {
-      sub.intensities.reserve(cap);
+      coarse.intensities.reserve(n / 2u);
     }
     if (has_sid) {
-      sub.sensor_ids.reserve(cap);
+      coarse.sensor_ids.reserve(n / 2u);
     }
-    for (std::size_t i = 0; i < n; i += stride) {
-      sub.points.push_back(out.scan.points[i]);
-      if (has_org) {
-        sub.origins.push_back(out.scan.origins[i]);
-      }
-      if (has_int) {
-        sub.intensities.push_back(out.scan.intensities[i]);
-      }
-      if (has_sid) {
-        sub.sensor_ids.push_back(out.scan.sensor_ids[i]);
+    for (std::size_t i = 0; i < n; ++i) {
+      const Vec2 & pt = out.scan.points[i];
+      const std::int64_t vx = static_cast<std::int64_t>(std::floor(pt.x() * inv_v));
+      const std::int64_t vy = static_cast<std::int64_t>(std::floor(pt.y() * inv_v));
+      const std::int64_t key =
+        (vx << 32) ^ static_cast<std::int64_t>(static_cast<std::uint32_t>(vy));
+      if (seen_voxels.emplace(key, coarse.points.size()).second) {
+        coarse.points.push_back(pt);
+        if (has_org) {
+          coarse.origins.push_back(out.scan.origins[i]);
+        }
+        if (has_int) {
+          coarse.intensities.push_back(out.scan.intensities[i]);
+        }
+        if (has_sid) {
+          coarse.sensor_ids.push_back(out.scan.sensor_ids[i]);
+        }
       }
     }
-    out.scan = std::move(sub);
+    if (coarse.points.size() >= 64u && coarse.points.size() < n) {
+      out.coarse_scan = std::move(coarse);
+    }
   }
   const ScanDescriptor query_desc = computeScanDescriptor(out.scan);
   ScanDescriptor query_bev_desc{};
