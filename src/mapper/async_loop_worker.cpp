@@ -596,15 +596,40 @@ LoopWorkerResult AsyncLoopWorker::evaluateJob(
     }
   }
 
-  // 命中闭环且启用异步图优化时，直接在后台线程完成稀疏 LM 求解并回传优化位姿
+  // 命中闭环且启用异步图优化时，按残差与批次决定立即求解或合并延后：
+  // 全局闭环 / 大残差闭环立即拉回，小残差局部闭环累计满批次后统一优化，降低求解与底图缓存失效频次。
   if (res.found && job.run_async_opt && job.graph_snapshot.numNodes() >= 2u) {
-    PoseGraph2D g = job.graph_snapshot;
-    g.addEdge(res.edge);
-    (void)g.optimize(job.graph_opt);
-    const std::size_t n_nodes = g.numNodes();
-    res.optimized_poses.reserve(n_nodes);
-    for (std::size_t i = 0; i < n_nodes; ++i) {
-      res.optimized_poses.push_back(g.nodePose(static_cast<int>(i)));
+    bool should_opt = res.used_global_fallback;
+    if (!should_opt &&
+      res.edge.from_id >= 0 && res.edge.to_id >= 0 &&
+      static_cast<std::size_t>(res.edge.from_id) < job.graph_snapshot.numNodes() &&
+      static_cast<std::size_t>(res.edge.to_id) < job.graph_snapshot.numNodes())
+    {
+      const Pose2 pi = job.graph_snapshot.nodePose(res.edge.from_id);
+      const Pose2 pj = job.graph_snapshot.nodePose(res.edge.to_id);
+      const Pose2 pred = pi.inverse() * pj;
+      const Pose2 innov = res.edge.measurement.inverse() * pred;
+      const bool large_residual =
+        std::hypot(innov.x, innov.y) >= job.async_opt_immediate_trans_m ||
+        std::abs(wrap_angle(innov.theta)) >= job.async_opt_immediate_rot_rad;
+      const bool batch_ready =
+        (job.pending_unoptimized_loop_edges + 1) >= std::max(1, job.async_opt_batch_edges);
+      should_opt = large_residual || batch_ready;
+    } else if (!should_opt) {
+      should_opt = true;
+    }
+
+    if (should_opt) {
+      PoseGraph2D g = job.graph_snapshot;
+      g.addEdge(res.edge);
+      (void)g.optimize(job.graph_opt);
+      const std::size_t n_nodes = g.numNodes();
+      res.optimized_poses.reserve(n_nodes);
+      for (std::size_t i = 0; i < n_nodes; ++i) {
+        res.optimized_poses.push_back(g.nodePose(static_cast<int>(i)));
+      }
+    } else {
+      res.deferred_opt = true;
     }
   }
 

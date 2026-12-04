@@ -186,6 +186,7 @@ void MapperCore::reset()
   next_global_confirm_only_ = false;
   consecutive_match_failures_ = 0;
   global_loop_closures_ = 0;
+  pending_unoptimized_loop_edges_ = 0;
   pruned_submaps_ = 0;
   online_calib_.reset();
   bev_index_.clear();
