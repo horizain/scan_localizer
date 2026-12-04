@@ -1082,6 +1082,9 @@ void MapperCore::enforceLoopFieldLru(int keep_submap_id)
     for (auto & sm : finished_submaps_) {
       if (sm.id == evict_id) {
         sm.field.reset();
+        if (sm.grid) {
+          sm.grid->releaseCachedMapField();
+        }
         break;
       }
     }

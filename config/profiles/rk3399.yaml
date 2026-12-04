@@ -18,6 +18,13 @@
     map_max_memory_mb: 384            # 2GB 板卡保守内存上限
     map_release_before_load: true     # 热切图前先释放旧场，规避 2x 内存峰值
 
+    # RK3399 2GB 建图内存上限与后台闭环吞吐调优（抑制 RSS 越限与闭环队列丢包）
+    max_cached_loop_fields: 12
+    loop_check_every_n_keyframes: 5
+    loop_max_local_candidates: 4
+    global_loop_max_candidates: 2
+    global_loop_max_time_ms: 40.0
+
     # 基础资源治理、主动降载与 6 维整机健康/外部进程监控（默认开启，可按需关闭）
     enable_resource_governor: true
     enable_active_shedding: true
