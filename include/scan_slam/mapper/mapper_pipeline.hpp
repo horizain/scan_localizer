@@ -244,6 +244,7 @@ private:
   double last_match_cpu_ms_{0.0};
   mutable std::atomic<std::uint64_t> last_mapbuild_cpu_us_{0};
   mutable std::mutex map_cache_mtx_;
+  std::atomic<std::uint64_t> map_epoch_{0};
   mutable std::uint64_t cached_map_version_{0};
   mutable OccupancyGrid cached_global_map_{};
   void stop_async_map_worker();

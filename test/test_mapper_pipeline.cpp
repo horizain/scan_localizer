@@ -825,3 +825,44 @@ TEST(MapperPipelineTest, AsyncGlobalMapBuildCoalescesAndStaysNonBlocking)
   EXPECT_EQ(ver2, ver1);
   EXPECT_EQ(grid2.cells.size(), grid1.cells.size());
 }
+
+TEST(MapperPipelineTest, ResetAndLoadSessionInvalidateGlobalAndFrozenMapCaches)
+{
+  const auto world = sloc::sim::make_warehouse(0.05);
+  std::mt19937 rng(55);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+
+  sloc::MapperPipelineConfig pcfg;
+  pcfg.enable_resource_governor = false;
+  pcfg.core.async_loop_closure = false;
+  pcfg.core.submap.resolution = 0.05;
+  pcfg.core.submap_num_scans = 4;
+  sloc::MapperPipeline pipe(pcfg);
+
+  for (int i = 0; i < 8; ++i) {
+    const sloc::Pose2 gt(5.0 + 0.3 * static_cast<double>(i), 5.0, 0.0);
+    (void)pipe.process_scan_with_odom(
+      static_cast<double>(i) * 0.1, sloc::sim::make_scan(world, gt, scfg, rng), true, gt);
+  }
+  pipe.request_async_global_map_build();
+  ASSERT_TRUE(pipe.wait_async_map_build_idle(5000));
+  std::uint64_t ver_before = 0u;
+  EXPECT_FALSE(pipe.latest_global_map(&ver_before).cells.empty());
+  EXPECT_GT(ver_before, 0u);
+
+  const std::string ssmap_path =
+    (std::filesystem::temp_directory_path() / "sloc_cache_inval_test.ssmap").string();
+  std::string err;
+  ASSERT_TRUE(pipe.save_session(ssmap_path, err)) << err;
+
+  pipe.reset();
+  std::uint64_t ver_after_reset = 999u;
+  EXPECT_TRUE(pipe.latest_global_map(&ver_after_reset).cells.empty());
+  EXPECT_EQ(ver_after_reset, 0u);
+
+  ASSERT_TRUE(pipe.load_session(ssmap_path, err)) << err;
+  const auto rebuilt = pipe.build_global_map();
+  EXPECT_FALSE(rebuilt.cells.empty());
+  std::filesystem::remove(ssmap_path);
+}

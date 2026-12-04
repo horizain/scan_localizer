@@ -588,6 +588,7 @@ bool MapperPipeline::finalize_and_keyframe_poses(
 
 OccupancyGrid MapperPipeline::build_global_map() const
 {
+  const std::uint64_t start_epoch = map_epoch_.load(std::memory_order_acquire);
   std::uint64_t cur_ver = 0;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
@@ -624,9 +625,11 @@ OccupancyGrid MapperPipeline::build_global_map() const
   last_mapbuild_cpu_us_.store(
     static_cast<std::uint64_t>(std::max(0.0, mapbuild_cpu.elapsed_ms() * 1e3)),
     std::memory_order_release);
-  {
+  if (map_epoch_.load(std::memory_order_acquire) == start_epoch) {
     std::lock_guard<std::mutex> clk(map_cache_mtx_);
-    if (snap.version >= cached_map_version_) {
+    if (map_epoch_.load(std::memory_order_acquire) == start_epoch &&
+      snap.version >= cached_map_version_)
+    {
       cached_map_version_ = snap.version;
       cached_global_map_ = grid;
     }
@@ -861,6 +864,16 @@ bool MapperPipeline::load_session(
       FaultCode::kMapLoadSessionFailed, 0.0, 0.0, err), true);
     return false;
   }
+  map_epoch_.fetch_add(1u, std::memory_order_acq_rel);
+  {
+    std::lock_guard<std::mutex> clk(map_cache_mtx_);
+    cached_map_version_ = 0u;
+    cached_global_map_ = OccupancyGrid{};
+  }
+  {
+    std::lock_guard<std::mutex> flk(frozen_map_cache_mtx_);
+    frozen_map_cache_.clear();
+  }
   map_to_odom_ = core_.currentPose();
   return true;
 }
@@ -883,6 +896,7 @@ void MapperPipeline::reset()
   last_match_cpu_ms_ = 0.0;
   last_mapbuild_cpu_us_.store(0u, std::memory_order_release);
   core_.reset();
+  map_epoch_.fetch_add(1u, std::memory_order_acq_rel);
   {
     std::lock_guard<std::mutex> clk(map_cache_mtx_);
     cached_map_version_ = 0u;
