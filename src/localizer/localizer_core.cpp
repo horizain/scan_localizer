@@ -295,31 +295,45 @@ Pose2 LocalizerCore::map_to_odom() const
 }
 
 void LocalizerCore::compute_motion_delta(
-  Pose2 & delta, bool & imu_used, double & dt_imu)
+  Pose2 & delta, bool & imu_used, double & dt_imu,
+  double * raw_odom_dyaw_out, double * raw_imu_dyaw_out)
 {
   delta = Pose2{};
   imu_used = false;
   dt_imu = 0.0;
+  double raw_odom_dyaw = 0.0;
+  double raw_imu_dyaw = 0.0;
 
   if (has_odom_) {
     const Pose2 odom_now = last_odom_;
     if (first_fix_ || !hypotheses_.empty()) {
       delta = odom_at_last_scan_.inverse() * odom_now;
+      raw_odom_dyaw = delta.theta;
     }
     odom_at_last_scan_ = odom_now;
   }
 
   if (cfg_.use_imu_yaw && has_imu_ && !imu_consumed_) {
     const double dth_raw = wrap_angle(imu_yaw_ - imu_yaw_at_last_scan_);
-    dt_imu = imu_dt_accum_;
-    const double dth_corr = (dt_imu > 0.0) ?
-      wrap_angle(dth_raw - gyro_bias_ * dt_imu) :
-      dth_raw;
-    delta.theta = dth_corr;
+    raw_imu_dyaw = dth_raw;
+    const double step_dt = imu_dt_accum_;
     imu_yaw_at_last_scan_ = imu_yaw_;
     imu_dt_accum_ = 0.0;
     imu_consumed_ = true;
-    imu_used = true;
+    if (!imu_scale_guard_.tripped()) {
+      dt_imu = step_dt;
+      const double dth_corr = (dt_imu > 0.0) ?
+        wrap_angle(dth_raw - gyro_bias_ * dt_imu) :
+        dth_raw;
+      delta.theta = dth_corr;
+      imu_used = true;
+    }
+  }
+  if (raw_odom_dyaw_out != nullptr) {
+    *raw_odom_dyaw_out = raw_odom_dyaw;
+  }
+  if (raw_imu_dyaw_out != nullptr) {
+    *raw_imu_dyaw_out = raw_imu_dyaw;
   }
 }
 
@@ -391,7 +405,9 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   Pose2 delta{};
   bool imu_used = false;
   double dt_imu = 0.0;
-  compute_motion_delta(delta, imu_used, dt_imu);
+  double raw_odom_dyaw = 0.0;
+  double raw_imu_dyaw = 0.0;
+  compute_motion_delta(delta, imu_used, dt_imu, &raw_odom_dyaw, &raw_imu_dyaw);
 
   // /odom 瞬时跳变/断流突变防护：单周期增量超过物理合理上限时，
   // 保留里程计先验以兼容真实长步长/断流位移，但自动膨胀过程噪声、放宽搜窗，
@@ -773,6 +789,27 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   const bool accept = mr_finite && gate_wall && gate_inlier && gate_score &&
     gate_mahal && gate_cov;
 
+  // 在线 IMU 陀螺尺度异常自检：只要激光几何高置信匹配（即使因坏 IMU 拖偏先验触发马氏拒帧），
+  // 即可结合 Odom 交叉确认并及时熔断，重置零偏并永久回退纯 Odom/激光航向。
+  if (first_fix_ && imu_used && cfg_.enable_imu_scale_guard &&
+    !imu_scale_guard_.tripped() && mr_finite && gate_wall && gate_inlier && gate_score)
+  {
+    const double scan_dyaw = wrap_angle(mr.pose.theta - th);
+    if (imu_scale_guard_.evaluate(
+        scan_dyaw, raw_imu_dyaw, dt_imu, gyro_bias_,
+        has_odom_, raw_odom_dyaw, mr.inlier_ratio))
+    {
+      gyro_bias_ = 0.0;
+      P4_.row(3).setZero();
+      P4_.col(3).setZero();
+      P4_(3, 3) = cfg_.gyro_bias_init_var;
+      P4_pred.row(3).setZero();
+      P4_pred.col(3).setZero();
+      P4_pred(3, 3) = cfg_.gyro_bias_init_var;
+      out.diag.imu_scale_anomaly = true;
+    }
+  }
+
   // 滑动窗口异常监测（绑架主动触发）：仅将匹配失效、极低分或得分与内点率均不达标
   // 视作绑架异常；高分高内点率但仅因马氏门控拒绝属于正常局部抖动/转弯，绝非绑架。
   const bool is_anomaly = !accept &&
@@ -803,14 +840,19 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
       }
       last_pose_ = Pose2(pred.x + dx(0), pred.y + dx(1), wrap_angle(pred.theta + dx(2)));
       const double max_b = std::max(0.0, cfg_.max_gyro_bias);
-      const double raw_next_b = gyro_bias_ + dx(3);
-      const double next_b = std::clamp(raw_next_b, -max_b, max_b);
-      out.diag.gyro_bias_saturated = (max_b > 0.0 && std::abs(raw_next_b) > max_b + 1e-9);
       double scale_b = 1.0;
-      if (std::abs(dx(3)) > 1e-12) {
-        scale_b = std::clamp((next_b - gyro_bias_) / dx(3), 0.0, 1.0);
+      if (out.diag.imu_scale_anomaly) {
+        gyro_bias_ = 0.0;
+        scale_b = 0.0;
+      } else {
+        const double raw_next_b = gyro_bias_ + dx(3);
+        const double next_b = std::clamp(raw_next_b, -max_b, max_b);
+        out.diag.gyro_bias_saturated = (max_b > 0.0 && std::abs(raw_next_b) > max_b + 1e-9);
+        if (std::abs(dx(3)) > 1e-12) {
+          scale_b = std::clamp((next_b - gyro_bias_) / dx(3), 0.0, 1.0);
+        }
+        gyro_bias_ = next_b;
       }
-      gyro_bias_ = next_b;
 
       // 步长/零偏限幅时按实际生效比例缩放增益再做 Joseph 更新，避免协方差过度收缩
       Eigen::Matrix<double, 4, 3> K_eff = K4;

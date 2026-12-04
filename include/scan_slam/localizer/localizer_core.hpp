@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "scan_slam/common/intensity_layer.hpp"
+#include "scan_slam/common/imu_scale_guard.hpp"
 #include "scan_slam/common/se2.hpp"
 #include "scan_slam/matching/matchers.hpp"
 
@@ -70,6 +71,7 @@ struct CoreConfig
   double odom_jump_max_rot{0.45};        // 单帧里程计转角突变阈值 (rad)，<=0 关闭
   // IMU 融合（可选）：陀螺积分 Δyaw 替换轮式 Δθ（平移仍取轮式）
   bool use_imu_yaw{false};
+  bool enable_imu_scale_guard{true};  // 自动检测 IMU 陀螺尺度失配并熔断回退 Odom
   // 可选已知地图反射纹理切向修正（默认关闭零开销；仅在走廊退化且加载伴随强度层时触发）
   bool use_intensity_frontend{false};
   IntensityFrontendConfig intensity_frontend{};
@@ -142,6 +144,7 @@ struct FrameDiagnostics
   bool ekf_solve_failed{false};
   bool ekf_update_clamped{false};
   bool gyro_bias_saturated{false};
+  bool imu_scale_anomaly{false};
   bool global_timeout_lost{false};
 };
 
@@ -210,6 +213,8 @@ public:
   Cov3 last_cov() const {return P4_.topLeftCorner<3, 3>();}
   double gyro_bias() const {return gyro_bias_;}
   double gyro_bias_var() const {return P4_(3, 3);}
+  bool imu_scale_anomaly_detected() const {return imu_scale_guard_.tripped();}
+  double last_imu_scale_ratio() const {return imu_scale_guard_.last_scale_ratio();}
   // map→odom TF（供 ROS 层发布；基于上一帧扫描时刻锚定的 odom，不受帧间 odom 抖动影响）
   Pose2 map_to_odom() const;
 
@@ -227,7 +232,9 @@ private:
     bool from_timed_out_weak{false};
   };
 
-  void compute_motion_delta(Pose2 & delta, bool & imu_used, double & dt_imu);
+  void compute_motion_delta(
+    Pose2 & delta, bool & imu_used, double & dt_imu,
+    double * raw_odom_dyaw_out = nullptr, double * raw_imu_dyaw_out = nullptr);
   bool handle_recovery_scan(const Scan & active_scan, CoreOutput & out);
   bool try_promote_hypotheses(
     const Scan & scan, const Pose2 & motion_delta, CoreOutput & out);
@@ -258,6 +265,7 @@ private:
   double imu_yaw_{0.0};
   double imu_yaw_at_last_scan_{0.0};
   double imu_dt_accum_{0.0};
+  ImuScaleGuard imu_scale_guard_{};
   bool has_imu_{false};
   bool imu_consumed_{true};    // true=上一帧已消费，新帧需重新积累
   int reject_streak_{0};

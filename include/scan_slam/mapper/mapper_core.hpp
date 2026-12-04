@@ -37,6 +37,7 @@
 #include "scan_slam/common/map_field.hpp"
 #include "scan_slam/common/map_io.hpp"
 #include "scan_slam/common/scan_filter.hpp"
+#include "scan_slam/common/imu_scale_guard.hpp"
 #include "scan_slam/common/se2.hpp"
 #include "scan_slam/localizer/online_calib_monitor.hpp"
 #include "scan_slam/mapper/async_loop_worker.hpp"
@@ -333,8 +334,8 @@ public:
 
   const Pose2 & currentPose() const {return current_pose_;}
   double gyroBias() const {return gyro_bias_;}
-  bool imuScaleAnomalyDetected() const {return imu_scale_fault_;}
-  double lastImuScaleRatio() const {return last_imu_scale_ratio_;}
+  bool imuScaleAnomalyDetected() const {return imu_scale_guard_.tripped();}
+  double lastImuScaleRatio() const {return imu_scale_guard_.last_scale_ratio();}
   std::size_t numKeyframes() const {return keyframes_.size();}
   std::size_t numFinishedSubmaps() const {return finished_submaps_.size();}
   std::size_t numPrunedSubmaps() const {return pruned_submaps_;}
@@ -411,9 +412,7 @@ private:
   double imu_roll_{0.0};
   double imu_pitch_{0.0};
   double gyro_bias_{0.0};
-  bool imu_scale_fault_{false};
-  int imu_scale_anomaly_streak_{0};
-  double last_imu_scale_ratio_{1.0};
+  ImuScaleGuard imu_scale_guard_{};
   Eigen::Matrix4d P4_{Eigen::Matrix4d::Identity()};
 
   struct PendingGlobalLoop

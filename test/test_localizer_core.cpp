@@ -2198,3 +2198,62 @@ TEST(LocalizerCoreTest, MahalSoftGateRequiresSameBasinConfirmationAfterUnrelated
   EXPECT_EQ(out6.state, sloc::LocState::TRACKING);
   EXPECT_GT(out6.pose.y, 5.15);
 }
+
+TEST(LocalizerCore, ImuScaleAnomalyTripsAndFallsBackToOdom)
+{
+  const auto grid = sloc::sim::make_warehouse(0.05);
+  auto field = std::make_shared<sloc::MapField>();
+  ASSERT_TRUE(field->build(grid, 0.20));
+
+  sloc::CoreConfig cfg;
+  cfg.use_imu_yaw = true;
+  cfg.enable_imu_scale_guard = true;
+  cfg.min_score = 0.45;
+  cfg.min_inlier_ratio = 0.45;
+  cfg.match_opt.window_lin = 0.35;
+  cfg.match_opt.window_ang = 0.35;
+  sloc::LocalizerCore core(cfg);
+  core.set_map(field);
+  core.set_matcher(std::make_shared<sloc::CorrelativeMatcher>());
+
+  sloc::Pose2 gt(5.0, 5.0, 0.0);
+  core.set_initial_pose(gt);
+  core.on_odom(gt);
+
+  std::mt19937 rng(42);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.noise_std = 0.01;
+
+  // Prime first_fix_
+  auto out0 = core.on_scan(sloc::sim::make_scan(grid, gt, scfg, rng));
+  ASSERT_TRUE(out0.accepted);
+
+  bool saw_trip_diag = false;
+  const double dt = 0.1;
+  const double true_dyaw = 0.08;  // 0.8 rad/s
+  for (int i = 0; i < 12; ++i) {
+    gt.theta = sloc::wrap_angle(gt.theta + true_dyaw);
+    core.on_odom(gt);
+    // Inject 1/4x scaled gyro (same 4x scale fault observed on RK3399 field robot)
+    core.on_imu_gyro(0.25 * (true_dyaw / dt), dt);
+    auto out = core.on_scan(sloc::sim::make_scan(grid, gt, scfg, rng));
+    if (out.diag.imu_scale_anomaly) {
+      saw_trip_diag = true;
+    }
+  }
+  EXPECT_TRUE(core.imu_scale_anomaly_detected());
+  EXPECT_TRUE(saw_trip_diag);
+  EXPECT_NEAR(core.last_imu_scale_ratio(), 0.25, 0.12);
+  EXPECT_NEAR(core.gyro_bias(), 0.0, 1e-6);
+
+  // After trip, even extreme bogus IMU gyro must be ignored and odom keeps tracking accurate
+  for (int i = 0; i < 6; ++i) {
+    gt.theta = sloc::wrap_angle(gt.theta + 0.15);
+    core.on_odom(gt);
+    core.on_imu_gyro(-3.0, dt);
+    auto out = core.on_scan(sloc::sim::make_scan(grid, gt, scfg, rng));
+    ASSERT_TRUE(out.accepted) << "post-trip step " << i;
+    EXPECT_LT(std::abs(sloc::wrap_angle(out.pose.theta - gt.theta)), 0.05);
+  }
+}
