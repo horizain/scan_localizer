@@ -831,3 +831,31 @@ TEST(MatchersTest, WindowedCorrelativeBnbMatchesCorrelativeAccuracyAndSpeed)
   const auto bnb_miss = sloc::windowed_correlative_bnb(field, bad_prior, scan, opt, 0.75);
   EXPECT_FALSE(bnb_miss.valid);
 }
+
+TEST(MatchersTest, WindowedCorrelativeBnbPrefersPriorInRepetitiveCorridor)
+{
+  const auto grid = sloc::sim::make_corridor(0.05);
+  sloc::MapField field;
+  ASSERT_TRUE(field.build(grid, 0.20));
+
+  std::mt19937 rng(321);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.noise_std = 0.0;
+  const sloc::Pose2 gt(15.0, 1.5, 0.0);
+  const auto scan = sloc::sim::make_scan(grid, gt, scfg, rng);
+
+  sloc::MatchOptions opt;
+  opt.window_lin = 1.5;
+  opt.window_ang = 0.45;
+  opt.step_lin = 0.05;
+  opt.step_ang = 0.03;
+  opt.correlative_two_stage = false;
+
+  const auto bnb = sloc::windowed_correlative_bnb(field, gt, scan, opt, 0.45);
+  ASSERT_TRUE(bnb.valid);
+  // In a featureless corridor, MAP tie-breaker must anchor along-axis near prior (not window edge).
+  EXPECT_LT(std::abs(bnb.pose.x - gt.x), 0.20);
+  EXPECT_LT(std::abs(bnb.pose.y - gt.y), 0.10);
+  EXPECT_LT(std::abs(sloc::wrap_angle(bnb.pose.theta - gt.theta)), 0.05);
+}

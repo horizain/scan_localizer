@@ -977,8 +977,61 @@ MatchResult windowed_correlative_bnb(
   const int bx0 = (xmin / root_G) * root_G;
   const int by0 = (ymin / root_G) * root_G;
 
-  double best_score = std::clamp(
+  const double prior_th = wrap_angle(prior.theta);
+  const double prior_sig_lin2 = std::max(0.04, 4.0 * opt.window_lin * opt.window_lin);
+  const double prior_sig_ang2 = std::max(0.01, 4.0 * opt.window_ang * opt.window_ang);
+  const float * const like_f32 = field.likeData();
+
+  // Level-0 精确浮点似然 + 与 CorrelativeMatcher 一致的弱运动先验破平局（MAP tie-breaker），
+  // 防止重复走廊/相似房间内 uint8 量化平顶导致位姿跳向窗口边缘伪峰。
+  // 因 prior_pen >= 0，level > 0 的原始 uint8 上界对 (sc - prior_pen) 仍严格可采纳。
+  auto eval_leaf_map = [&](int gx, int gy, const LocalAngData & A, double & raw_sc_out) {
+      double sc = 0.0;
+      if (like_f32 != nullptr) {
+        const auto * cells_ptr = A.cells.data();
+        const auto * offs_ptr = A.flat_offs.data();
+        if (gx + A.min_cx >= 0 && gx + A.max_cx < W &&
+          gy + A.min_cy >= 0 && gy + A.max_cy < H)
+        {
+          const float * base =
+            like_f32 + static_cast<std::size_t>(gy) * static_cast<std::size_t>(W) +
+            static_cast<std::size_t>(gx);
+          double s = 0.0;
+          for (int i = 0; i < n; ++i) {
+            s += static_cast<double>(base[offs_ptr[i]]);
+          }
+          sc = s / static_cast<double>(n);
+        } else {
+          double s = 0.0;
+          for (int i = 0; i < n; ++i) {
+            const int px = cells_ptr[i].x() + gx;
+            const int py = cells_ptr[i].y() + gy;
+            if (static_cast<unsigned>(px) < static_cast<unsigned>(W) &&
+              static_cast<unsigned>(py) < static_cast<unsigned>(H))
+            {
+              s += static_cast<double>(
+                like_f32[static_cast<std::size_t>(py) * static_cast<std::size_t>(W) + px]);
+            }
+          }
+          sc = s / static_cast<double>(n);
+        }
+      } else {
+        sc = eval_block(0, gx, gy, A, 0.0);
+      }
+      raw_sc_out = sc;
+      const Eigen::Vector2d wp = grid->gridToWorld(gx, gy);
+      const double dx = wp.x() - prior.x;
+      const double dy = wp.y() - prior.y;
+      const double dth = wrap_angle(A.th - prior_th);
+      const double prior_pen = 0.002 * (
+        (dx * dx + dy * dy) / prior_sig_lin2 + (dth * dth) / prior_sig_ang2);
+      return sc - prior_pen;
+    };
+
+  const double floor_score = std::clamp(
     std::isfinite(min_score_floor) ? min_score_floor : 0.0, 0.0, 0.99);
+  double best_map_score = floor_score;
+  double best_raw_score = floor_score;
   bool found = false;
   int best_bx = prior_gx;
   int best_by = prior_gy;
@@ -986,10 +1039,12 @@ MatchResult windowed_correlative_bnb(
 
   // 先评估先验格，迅速抬高下界以加速剪枝
   if (prior_gx >= xmin && prior_gx <= xmax && prior_gy >= ymin && prior_gy <= ymax) {
-    const double s0 = eval_block(0, prior_gx, prior_gy, ang[static_cast<std::size_t>(n_ang_half)],
-      best_score);
-    if (s0 > best_score) {
-      best_score = s0;
+    double raw0 = 0.0;
+    const double m0 = eval_leaf_map(
+      prior_gx, prior_gy, ang[static_cast<std::size_t>(n_ang_half)], raw0);
+    if (raw0 > floor_score && m0 > best_map_score) {
+      best_map_score = m0;
+      best_raw_score = raw0;
       found = true;
     }
   }
@@ -1000,8 +1055,8 @@ MatchResult windowed_correlative_bnb(
     const auto & A = ang[static_cast<std::size_t>(a)];
     for (int by = by0; by <= ymax; by += root_G) {
       for (int bx = bx0; bx <= xmax; bx += root_G) {
-        const double ub = eval_block(root_lv, bx, by, A, best_score);
-        if (ub > best_score) {
+        const double ub = eval_block(root_lv, bx, by, A, best_map_score);
+        if (ub > best_map_score) {
           stack.push_back({
                 static_cast<float>(ub),
                 static_cast<std::int16_t>(bx),
@@ -1018,16 +1073,22 @@ MatchResult windowed_correlative_bnb(
   while (!stack.empty()) {
     const BnBNode nd = stack.back();
     stack.pop_back();
-    if (static_cast<double>(nd.bound) <= best_score) {
+    if (static_cast<double>(nd.bound) <= best_map_score) {
       continue;
     }
     if (nd.level == 0u) {
       if (nd.bx >= xmin && nd.bx <= xmax && nd.by >= ymin && nd.by <= ymax) {
-        best_score = static_cast<double>(nd.bound);
-        best_bx = nd.bx;
-        best_by = nd.by;
-        best_a = nd.aidx;
-        found = true;
+        double raw_sc = 0.0;
+        const double map_sc = eval_leaf_map(
+          nd.bx, nd.by, ang[static_cast<std::size_t>(nd.aidx)], raw_sc);
+        if (raw_sc > floor_score && map_sc > best_map_score) {
+          best_map_score = map_sc;
+          best_raw_score = raw_sc;
+          best_bx = nd.bx;
+          best_by = nd.by;
+          best_a = nd.aidx;
+          found = true;
+        }
       }
       continue;
     }
@@ -1045,8 +1106,8 @@ MatchResult windowed_correlative_bnb(
         if (cx > xmax || cx + half - 1 < xmin) {
           continue;
         }
-        const double ub = eval_block(child_lv, cx, cy, A, best_score);
-        if (ub > best_score) {
+        const double ub = eval_block(child_lv, cx, cy, A, best_map_score);
+        if (ub > best_map_score) {
           children[static_cast<std::size_t>(n_child++)] = {
             static_cast<float>(ub),
             static_cast<std::int16_t>(cx),
@@ -1075,7 +1136,7 @@ MatchResult windowed_correlative_bnb(
   }
   const Eigen::Vector2d wpos = grid->gridToWorld(best_bx, best_by);
   res.pose = Pose2(wpos.x(), wpos.y(), ang[static_cast<std::size_t>(best_a)].th);
-  res.score = best_score;
+  res.score = best_raw_score;
   res.valid = true;
   return res;
 }
