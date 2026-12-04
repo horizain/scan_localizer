@@ -38,7 +38,8 @@ endif()
 option(SCAN_SLAM_WERROR "Treat compiler warnings as errors (recommended for CI)" OFF)
 set(SCAN_SLAM_WARN_FLAGS -Wall -Wextra -Wpedantic)
 if(SCAN_SLAM_WERROR)
-  list(APPEND SCAN_SLAM_WARN_FLAGS -Werror)
+  # 屏蔽 GCC 13 -O3 下 libstdc++ std::vector::copy 的已知 -Warray-bounds 误报
+  list(APPEND SCAN_SLAM_WARN_FLAGS -Werror -Wno-error=array-bounds)
 endif()
 
 # ============================================================================
