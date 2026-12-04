@@ -216,3 +216,41 @@ jobs:
             --event-handlers console_cohesion+ \
             --ctest-args -R "^(copyright|cppcheck|cpplint|flake8|lint_cmake|pep257|xmllint)$"
           colcon test-result --test-result-base /tmp/sloc_colcon_build --all --verbose
+
+  clang-tidy:
+    name: Static Analysis (clang-tidy)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake g++ clang-tidy libeigen3-dev
+
+      - name: Run high-signal clang-tidy checks on core C++ sources
+        run: |
+          set -e
+          cmake -S . -B /tmp/sloc_tidy \
+            -DSLOC_BUILD_ROS=OFF -DBUILD_TESTING=OFF \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_BUILD_TYPE=Release
+          python3 - << 'PY_TIDY'
+          import concurrent.futures, json, os, subprocess, sys
+          with open('/tmp/sloc_tidy/compile_commands.json') as f:
+              cmds = json.load(f)
+          files = sorted({c['file'] for c in cmds if '/src/' in c['file']})
+          failed = []
+          def run_one(path):
+              p = subprocess.run(
+                  ['clang-tidy', '-p', '/tmp/sloc_tidy', '--quiet', path],
+                  capture_output=True, text=True)
+              return path, p.returncode, p.stdout, p.stderr
+          with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as ex:
+              for path, rc, out, err in ex.map(run_one, files):
+                  if rc != 0:
+                      failed.append(path)
+                      print(f'=== {path} ===\n{out}\n{err}', file=sys.stderr)
+          print(f'clang-tidy checked {len(files)} files, failures={len(failed)}')
+          sys.exit(1 if failed else 0)
+          PY_TIDY

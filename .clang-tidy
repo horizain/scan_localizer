@@ -1,0 +1,15 @@
+---
+Checks: >
+  -*,
+  bugprone-dangling-handle,
+  bugprone-inaccurate-erase,
+  bugprone-infinite-loop,
+  bugprone-redundant-branch-condition,
+  bugprone-suspicious-semicolon,
+  bugprone-use-after-move,
+  performance-for-range-copy,
+  performance-inefficient-vector-operation,
+  performance-unnecessary-copy-initialization
+WarningsAsErrors: '*'
+HeaderFilterRegex: '.*/include/scan_slam/.*'
+...
