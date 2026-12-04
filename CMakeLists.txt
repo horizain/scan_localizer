@@ -35,7 +35,11 @@ else()
   include(CTest)
 endif()
 
+option(SCAN_SLAM_WERROR "Treat compiler warnings as errors (recommended for CI)" OFF)
 set(SCAN_SLAM_WARN_FLAGS -Wall -Wextra -Wpedantic)
+if(SCAN_SLAM_WERROR)
+  list(APPEND SCAN_SLAM_WARN_FLAGS -Werror)
+endif()
 
 # ============================================================================
 # 构建期自动注入版本号 + Git 短提交号 + 本地脏改动短哈希（仅内容变化时重写）

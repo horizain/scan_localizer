@@ -37,7 +37,7 @@ jobs:
         run: |
           set -e
           cmake -S . -B /tmp/sloc_ci \
-            -DSLOC_BUILD_ROS=OFF -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
+            -DSLOC_BUILD_ROS=OFF -DBUILD_TESTING=ON -DSCAN_SLAM_WERROR=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/sloc_ci -j"$(nproc)"
           ctest --test-dir /tmp/sloc_ci --output-on-failure
 
@@ -52,6 +52,7 @@ jobs:
             python3 -B test/test_eval_public_datasets.py -v
           PYTHONPATH=. python3 -B test/test_bag_to_slocds.py -v
           PYTHONPATH=. python3 -B test/test_scan_slam_ctl.py -v
+          PYTHONPATH=. python3 -B test/test_config_consistency.py -v
 
   core-asan-ubsan:
     name: Core Unit Tests (ASan + UBSan)

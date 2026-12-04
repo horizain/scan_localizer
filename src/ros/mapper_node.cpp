@@ -161,6 +161,8 @@ void MapperNode::declareParameters()
   declare_parameter<double>("loop_max_cov_eig", 0.50);
   declare_parameter<int>("loop_check_every_n_keyframes", 3);
   declare_parameter<int>("loop_max_local_candidates", 6);
+  declare_parameter<int>("global_loop_max_candidates", 3);
+  declare_parameter<double>("global_loop_max_time_ms", 60.0);
   declare_parameter<int>("loop_max_edges_per_check", 2);
   declare_parameter<double>("loop_map_resolution_m", 0.05);
   declare_parameter<int>("max_cached_loop_fields", 32);
@@ -281,6 +283,9 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
     static_cast<int>(get_parameter("loop_check_every_n_keyframes").as_int());
   cfg.core.loop_max_local_candidates =
     static_cast<int>(get_parameter("loop_max_local_candidates").as_int());
+  cfg.core.global_loop_max_candidates =
+    static_cast<int>(get_parameter("global_loop_max_candidates").as_int());
+  cfg.core.global_loop_max_time_ms = get_parameter("global_loop_max_time_ms").as_double();
   cfg.core.loop_max_edges_per_check =
     static_cast<int>(get_parameter("loop_max_edges_per_check").as_int());
   cfg.core.loop_map_resolution_m = get_parameter("loop_map_resolution_m").as_double();
