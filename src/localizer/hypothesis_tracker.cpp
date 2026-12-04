@@ -733,6 +733,7 @@ bool LocalizerCore::handle_recovery_scan(const Scan & active_scan, CoreOutput & 
               stable_tracking_streak_ = 0;
               anomaly_window_.clear();
               std::vector<Pose2> far_hyps;
+              far_hyps.reserve(dedup.size());
               for (const auto & d : dedup) {
                 far_hyps.push_back(d.pose);
               }

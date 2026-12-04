@@ -1070,8 +1070,8 @@ MatchResult SubmapGrid::matchScan(
 
   Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(H_metric);
   if (eig.info() == Eigen::Success) {
-    const Eigen::Vector3d vals = eig.eigenvalues();
-    const Eigen::Matrix3d vecs = eig.eigenvectors();
+    const Eigen::Vector3d & vals = eig.eigenvalues();
+    const Eigen::Matrix3d & vecs = eig.eigenvectors();
     Eigen::Vector3d inv_vals;
     constexpr double kNoiseScale = 0.02;  // 约 1.5cm 量级物理观测缩放
     for (int k = 0; k < 3; ++k) {
