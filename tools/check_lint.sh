@@ -170,6 +170,43 @@ def check_files(roots, exts, max_cols, check_copyright=True, is_python=False):
                     w = len(line) if is_python else display_width(line)
                     if w > max_cols:
                         errors.append(f'{path}:{idx}: line width {w} > {max_cols}')
+                if not is_python and path.endswith('.cpp') and not path.startswith('test/'):
+                    ns_depths = set()
+                    depth = 0
+                    fn_depth = None
+                    fn_start = 0
+                    fn_non_comment = 0
+                    prev_sig = ''
+                    for idx, raw in enumerate(lines, 1):
+                        s = raw.strip()
+                        in_code = bool(s) and not s.startswith('//')
+                        code_part = raw.split('//', 1)[0]
+                        opens = code_part.count('{')
+                        closes = code_part.count('}')
+                        if opens > 0 and fn_depth is None:
+                            sig = (prev_sig + ' ' + code_part).strip()
+                            if sig.startswith('namespace') or ' namespace ' in f' {sig} ':
+                                ns_depths.add(depth + 1)
+                            elif '(' in sig and not sig.startswith(('struct ', 'class ', 'enum ')):
+                                fn_depth = depth + 1
+                                fn_start = idx
+                                fn_non_comment = 0
+                        depth += opens - closes
+                        if fn_depth is not None:
+                            if in_code:
+                                fn_non_comment += 1
+                            if depth < fn_depth:
+                                if fn_non_comment > 500:
+                                    errors.append(
+                                        f'{path}:{fn_start}: function body {fn_non_comment} '
+                                        f'non-comment lines > 500 (cpplint fn_size limit)')
+                                fn_depth = None
+                                fn_non_comment = 0
+                        ns_depths = {d for d in ns_depths if d <= depth}
+                        if in_code and opens == 0 and closes == 0:
+                            prev_sig = s
+                        elif opens > 0 or closes > 0:
+                            prev_sig = ''
                 if is_python:
                     try:
                         py_compile.compile(path, doraise=True)
