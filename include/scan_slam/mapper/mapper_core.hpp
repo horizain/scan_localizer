@@ -338,6 +338,7 @@ public:
   double lastImuScaleRatio() const {return imu_scale_guard_.last_scale_ratio();}
   std::size_t numKeyframes() const {return keyframes_.size();}
   std::size_t numFinishedSubmaps() const {return finished_submaps_.size();}
+  std::size_t numCachedLoopFields() const;
   std::size_t numPrunedSubmaps() const {return pruned_submaps_;}
   std::size_t numLoopClosures() const {return graph_.numLoopEdges();}
   std::size_t numGlobalLoopClosures() const {return global_loop_closures_;}
@@ -401,6 +402,8 @@ private:
     const Pose2 & eff_odom_delta, bool has_odom, double inlier_ratio,
     std::uint32_t & fault_flags);
   void maybeAddImuPoseEdge(int prev_kf_id, int kf_id, double odom_meas_theta);
+  void commitKeyframeAndSubmaps(
+    double stamp_s, const Scan & scan, const Cov3 & match_cov, MapperUpdate & out);
 
   // IMU 航向增量累积与 4D 各向异性 EKF [x, y, theta, b_g]
   double imu_dyaw_{0.0};

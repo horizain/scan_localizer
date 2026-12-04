@@ -873,6 +873,24 @@ MapperUpdate MapperCore::processScanWithDelta(
     return out;
   }
 
+  commitKeyframeAndSubmaps(stamp_s, scan, match_cov, out);
+  return out;
+}
+
+std::size_t MapperCore::numCachedLoopFields() const
+{
+  std::size_t count = 0u;
+  for (const auto & sm : finished_submaps_) {
+    if (sm.field != nullptr || (sm.grid && sm.grid->cachedMapField() != nullptr)) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+void MapperCore::commitKeyframeAndSubmaps(
+  double stamp_s, const Scan & scan, const Cov3 & match_cov, MapperUpdate & out)
+{
   // 3. 插入新关键帧与相邻位姿图边
   const int prev_kf_id = keyframes_.back().id;
   const Pose2 prev_kf_pose = graph_.nodePose(prev_kf_id);
@@ -1013,7 +1031,6 @@ MapperUpdate MapperCore::processScanWithDelta(
   out.new_loop_closures = new_loops;
   out.total_loop_closures = static_cast<int>(graph_.numLoopEdges());
   out.num_finished_submaps = static_cast<int>(finished_submaps_.size());
-  return out;
 }
 
 std::int64_t MapperCore::spatialBucketKey(int bx, int by)

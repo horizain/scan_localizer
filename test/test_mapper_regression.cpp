@@ -20,6 +20,8 @@
 // ============================================================================
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <fstream>
 #include <memory>
 #include <random>
 #include <vector>
@@ -507,5 +509,88 @@ TEST(MapperRegressionTest, M7LargeScale5cmAndHighRes25mmSanity)
     const OccupancyGrid built = mapper.buildGlobalMap();
     EXPECT_NEAR(built.resolution, 0.025, 1e-6);
     EXPECT_LT(sum_ate / static_cast<double>(n_kf), 0.20);
+  }
+}
+
+TEST(MapperRegression, LongTrajectoryLruEvictionReclaimsCachedFieldsAndBoundsRss)
+{
+  auto read_current_rss_mb = []() -> double {
+      std::ifstream ifs("/proc/self/status");
+      std::string line;
+      while (std::getline(ifs, line)) {
+        if (line.rfind("VmRSS:", 0) == 0) {
+          double kb = 0.0;
+          if (std::sscanf(line.c_str(), "VmRSS: %lf kB", &kb) == 1) {
+            return kb / 1024.0;
+          }
+        }
+      }
+      return -1.0;
+    };
+
+  const auto map = sim::make_warehouse(0.05);
+  const auto traj = sim::make_warehouse_trajectory(3, 0.35);
+  std::mt19937 rng(777);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 240;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.01;
+
+  MapperConfig cfg = make_default_regression_cfg();
+  cfg.submap_num_scans = 18;
+  cfg.max_cached_loop_fields = 4;
+  cfg.loop_check_every_n_keyframes = 5;
+  MapperCore mapper(cfg);
+
+  Pose2 odom_acc{0.0, 0.0, 0.0};
+  double rss_mid_mb = -1.0;
+  std::size_t submaps_mid = 0u;
+  for (std::size_t i = 0; i < traj.size(); ++i) {
+    if (i > 0) {
+      Pose2 d = traj[i - 1].inverse() * traj[i];
+      d.x *= 1.015;
+      d.y *= 1.015;
+      d.theta = wrap_angle(d.theta * 1.01);
+      odom_acc = odom_acc * d;
+    }
+    (void)mapper.processScan(
+      static_cast<double>(i) * 0.1,
+      sim::make_scan(map, traj[i], scfg, rng),
+      odom_acc);
+    if (rss_mid_mb < 0.0 && mapper.numFinishedSubmaps() >= 10u) {
+      rss_mid_mb = read_current_rss_mb();
+      submaps_mid = mapper.numFinishedSubmaps();
+    }
+    EXPECT_LE(mapper.numCachedLoopFields(), 4u) << "step " << i;
+  }
+
+  ASSERT_GE(mapper.numFinishedSubmaps(), 20u);
+  EXPECT_LE(mapper.numCachedLoopFields(), 4u);
+  EXPECT_GE(mapper.numLoopClosures(), 2u);
+
+  // ASan quarantine 会延迟归还已释放堆页导致 VmRSS 虚高，仅在非 ASan 构建下校验物理 RSS 斜率；
+  // 缓存强引用计数门禁 (numCachedLoopFields <= 4) 在所有构建（含 ASan）中始终强制生效。
+#if defined(__SANITIZE_ADDRESS__)
+  constexpr bool kAsanActive = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+  constexpr bool kAsanActive = true;
+#else
+  constexpr bool kAsanActive = false;
+#endif
+#else
+  constexpr bool kAsanActive = false;
+#endif
+  const double rss_end_mb = read_current_rss_mb();
+  if (!kAsanActive && rss_mid_mb > 0.0 && rss_end_mb > 0.0 &&
+    mapper.numFinishedSubmaps() > submaps_mid)
+  {
+    const double delta_mb = rss_end_mb - rss_mid_mb;
+    const double extra_submaps =
+      static_cast<double>(mapper.numFinishedSubmaps() - submaps_mid);
+    // 确认驱逐生效后 RSS 不会按每子图多 MB 线性泄漏（每新增子图均摊增长 < 2.5 MB）
+    EXPECT_LT(delta_mb / extra_submaps, 2.5)
+      << "rss_mid=" << rss_mid_mb << "MB rss_end=" << rss_end_mb
+      << "MB extra_submaps=" << extra_submaps;
   }
 }
