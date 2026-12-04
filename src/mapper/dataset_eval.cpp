@@ -38,6 +38,7 @@
 #include <string>
 #include <vector>
 
+#include "scan_slam/common/replay_pacer.hpp"
 #include "scan_slam/common/se2.hpp"
 #include "scan_slam/common/slocds_recorder.hpp"
 #include "scan_slam/mapper/mapper_core.hpp"
@@ -105,6 +106,11 @@ struct EvalArgs
   int submap_scans{-1};
   double loop_radius{-1.0};
   int max_frames{0};
+  double playback_rate{0.0};
+  double max_gap_s{2.0};
+  bool drop_late_scans{false};
+  bool enable_governor{false};
+  std::string control_sock_path;
 };
 
 double read_peak_rss_mb()
@@ -705,11 +711,26 @@ bool parse_args(int argc, char ** argv, EvalArgs & a)
       a.loop_radius = std::stod(need_val(arg));
     } else if (arg == "--max-frames") {
       a.max_frames = std::stoi(need_val(arg));
+    } else if (arg == "--realtime") {
+      a.playback_rate = 1.0;
+    } else if (arg == "--rate") {
+      a.playback_rate = std::stod(need_val(arg));
+    } else if (arg == "--max-gap-s") {
+      a.max_gap_s = std::stod(need_val(arg));
+    } else if (arg == "--drop-late") {
+      a.drop_late_scans = true;
+    } else if (arg == "--enable-governor") {
+      a.enable_governor = true;
+    } else if (arg == "--control-sock") {
+      a.control_sock_path = need_val(arg);
     } else if (arg == "-h" || arg == "--help") {
-      std::cout << "Usage: scan_mapper_dataset_eval --input <file.clf|.slocds> "
+      std::cout << "Usage: scan_mapper_dataset_eval --input <file.clf|.slocds|.slocraw> "
                 << "[--relations <file.relations>] [--gt-tum <gt.txt>] "
                 << "[--profile lite|pro|max] [--sync] [--no-odom] "
-                << "[--json-out <out.json>] [--map-out <base>] [--traj-out <tum.txt>]\n";
+                << "[--realtime | --rate <mult>] [--max-gap-s <sec>] [--drop-late] "
+                << "[--control-sock <path>] [--enable-governor] "
+                << "[--algo-csv <out.csv>] [--json-out <out.json>] "
+                << "[--map-out <base>] [--traj-out <tum.txt>]\n";
       return false;
     }
   }
@@ -749,6 +770,14 @@ int main(int argc, char ** argv)
   if (!imus.empty()) {
     pcfg.core.use_imu = true;
   }
+  pcfg.enable_resource_governor = args.enable_governor;
+  pcfg.control_socket_path = args.control_sock_path;
+
+  sloc::ReplayPacerConfig pacer_cfg;
+  pacer_cfg.rate = args.playback_rate;
+  pacer_cfg.max_gap_s = args.max_gap_s;
+  pacer_cfg.drop_late_scans = args.drop_late_scans;
+  sloc::ReplayPacer pacer(pacer_cfg);
 
   std::vector<double> stamps;
   std::vector<Pose2> online_poses;
@@ -767,12 +796,13 @@ int main(int argc, char ** argv)
   std::size_t num_submaps = 0;
   std::size_t num_loops = 0;
   std::size_t num_global_loops = 0;
+  std::uint64_t worker_dropped = 0;
   double mapbuild_ms = 0.0;
   std::vector<Pose2> final_poses;
 
   auto reconstruct_final_poses = [&](const std::vector<Pose2> & kf_opt_poses) {
-      final_poses.resize(frames.size());
-      for (std::size_t i = 0; i < frames.size(); ++i) {
+      final_poses.resize(online_poses.size());
+      for (std::size_t i = 0; i < online_poses.size(); ++i) {
         const int kid = frame_kf_id[i];
         if (kid >= 0 && static_cast<std::size_t>(kid) < kf_opt_poses.size() &&
           static_cast<std::size_t>(kid) < kf_online_poses.size())
@@ -803,6 +833,7 @@ int main(int argc, char ** argv)
     for (std::size_t i = 0; i < frames.size(); ++i) {
       const auto & fr = frames[i];
       while (imu_idx < imus.size() && imus[imu_idx].stamp_s <= fr.stamp_s) {
+        (void)pacer.wait_for(imus[imu_idx].stamp_s, false);
         if (imu_idx > 0) {
           const double dt = imus[imu_idx].stamp_s - imus[imu_idx - 1].stamp_s;
           if (dt > 0.0 && dt <= 0.5) {
@@ -814,6 +845,10 @@ int main(int argc, char ** argv)
         }
         ++imu_idx;
       }
+      if (i + 1u < frames.size() && pacer.should_drop_scan(frames[i + 1u].stamp_s)) {
+        continue;
+      }
+      (void)pacer.wait_for(fr.stamp_s, true);
       const auto t0 = std::chrono::steady_clock::now();
       const auto upd = (fr.has_odom && !args.no_odom) ?
         core.processScan(fr.stamp_s, fr.scan, fr.odom) :
@@ -876,9 +911,14 @@ int main(int argc, char ** argv)
     for (std::size_t i = 0; i < frames.size(); ++i) {
       const auto & fr = frames[i];
       while (imu_idx < imus.size() && imus[imu_idx].stamp_s <= fr.stamp_s) {
+        (void)pacer.wait_for(imus[imu_idx].stamp_s, false);
         (void)pipeline.push_imu_gyro(imus[imu_idx].stamp_s, imus[imu_idx].wz);
         ++imu_idx;
       }
+      if (i + 1u < frames.size() && pacer.should_drop_scan(frames[i + 1u].stamp_s)) {
+        continue;
+      }
+      (void)pacer.wait_for(fr.stamp_s, true);
       const auto t0 = std::chrono::steady_clock::now();
       const auto upd = pipeline.process_scan_with_odom(
         fr.stamp_s, fr.scan, fr.has_odom && !args.no_odom, fr.odom, fr.rel_times_s);
@@ -918,6 +958,7 @@ int main(int argc, char ** argv)
     num_submaps = diag.num_finished_submaps;
     num_loops = diag.num_loop_closures;
     num_global_loops = diag.num_global_loop_closures;
+    worker_dropped = diag.worker_dropped;
     reconstruct_final_poses(kf_opt);
 
     const auto mb0 = std::chrono::steady_clock::now();
@@ -935,7 +976,8 @@ int main(int argc, char ** argv)
 
   const double total_ms = std::chrono::duration<double, std::milli>(
     std::chrono::steady_clock::now() - t_total_0).count();
-  const double duration_s = std::max(0.0, stamps.back() - stamps.front());
+  const double duration_s = stamps.size() >= 2u ?
+    std::max(0.0, stamps.back() - stamps.front()) : 0.0;
   const double rtf = (total_ms > 1e-3 && duration_s > 0.0) ?
     (duration_s / (total_ms * 1e-3)) : 0.0;
 
@@ -995,7 +1037,14 @@ int main(int argc, char ** argv)
        << "  \"dataset_duration_s\": " << duration_s << ",\n"
        << "  \"realtime_factor\": " << rtf << ",\n"
        << "  \"mapbuild_ms\": " << mapbuild_ms << ",\n"
-       << "  \"rss_mb\": " << rss_mb;
+       << "  \"rss_mb\": " << rss_mb << ",\n"
+       << "  \"worker_dropped\": " << worker_dropped << ",\n"
+       << "  \"playback_rate\": " << pacer.rate() << ",\n"
+       << "  \"realtime_sim\": " << (pacer.enabled() ? "true" : "false") << ",\n"
+       << "  \"pacing_overruns\": " << pacer.stats().overruns << ",\n"
+       << "  \"pacing_max_lag_ms\": " << pacer.stats().max_lag_ms << ",\n"
+       << "  \"pacing_mean_lag_ms\": " << pacer.stats().mean_lag_ms() << ",\n"
+       << "  \"dropped_late_scans\": " << pacer.stats().dropped_late_scans;
   if (has_rels) {
     json << ",\n"
          << "  \"relations\": {\n"

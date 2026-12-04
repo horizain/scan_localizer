@@ -13,13 +13,14 @@
 // limitations under the License.
 
 // ============================================================================
-// scan_localizer_dataset_eval —— 零 ROS 依赖定位离线 1:1 回放与自动 Diff 工具
+// scan_localizer_dataset_eval —— 零 ROS 依赖定位离线 1:1 回放与实机时序模拟工具
 //
 // 消费 SLOCRAW1 无损录制包（含由 SLOCBB03 黑匣子导出的包）与标准 YAML/PGM 地图，
-// 确定性回放里程计、IMU 与激光帧至 LocalizerPipeline，支持导出逐帧 --algo-csv
-// 供 tools/inspect_recording.py --compare-csv 与线上当时定位结果一键对齐对比。
+// 支持极速确定性回放与实机时序模拟回放（--realtime / --rate / --drop-late），
+// 按真实时间戳交错推进里程计、IMU 与激光帧，并支持 --control-sock 接入 TUI 实时观测。
 // ============================================================================
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "scan_slam/common/replay_pacer.hpp"
 #include "scan_slam/common/slocds_recorder.hpp"
 #include "scan_slam/localizer/localizer_pipeline.hpp"
 
@@ -53,13 +55,21 @@ void print_usage(const char * prog)
   std::cerr
     << "Usage: " << prog << " --input <rec.slocraw> --map <map.yaml> [options]\n"
     << "Options:\n"
-    << "  --zones <zones.json>     Optional semantic zones JSON\n"
-    << "  --matcher <name>         Matcher name (composed|likelihood|ndt|icp)\n"
-    << "  --init-x <m>             Initial pose X (overrides recorded first pose)\n"
-    << "  --init-y <m>             Initial pose Y\n"
-    << "  --init-theta <rad>       Initial pose theta\n"
-    << "  --global-init            Start with global relocalization instead of initial pose\n"
-    << "  --algo-csv <out.csv>     Export per-frame replay CSV for inspect_recording.py diff\n"
+    << "  --zones <zones.json>      Optional semantic zones JSON\n"
+    << "  --matcher <name>          Matcher name (composed|likelihood|ndt|icp)\n"
+    << "  --init-x <m>              Initial pose X (overrides recorded first pose)\n"
+    << "  --init-y <m>              Initial pose Y\n"
+    << "  --init-theta <rad>        Initial pose theta\n"
+    << "  --global-init             Start with global relocalization instead of initial pose\n"
+    << "  --realtime                Simulate 1x real-machine sensor timing (--rate 1.0)\n"
+    << "  --rate <mult>             Playback speed multiplier (<=0 AFAP, 1.0 realtime, 2.0 2x)\n"
+    << "  --max-gap-s <sec>         Clamp abnormal inter-event gaps in realtime mode (default 2.0)\n"
+    << "  --drop-late               Drop late scans like SensorDataQoS KeepLast(1) under load\n"
+    << "  --async                   Enable async global worker (default on in realtime mode)\n"
+    << "  --sync                    Force synchronous deterministic global worker\n"
+    << "  --control-sock <path>     Expose UDS control socket for live scan_slam_ctl TUI\n"
+    << "  --enable-governor         Enable ResourceGovernor during simulated realtime run\n"
+    << "  --algo-csv <out.csv>      Export per-frame replay CSV for inspect_recording.py diff\n"
     << "  --summary-json <out.json> Write JSON replay summary\n";
 }
 
@@ -73,8 +83,12 @@ int main(int argc, char ** argv)
   std::string matcher_name;
   std::string algo_csv_path;
   std::string summary_json_path;
+  std::string control_sock_path;
   bool has_init_pose = false;
   bool global_init = false;
+  bool enable_governor = false;
+  int async_override = -1;  // -1: auto (true if paced else false), 0: sync, 1: async
+  sloc::ReplayPacerConfig pacer_cfg;
   sloc::Pose2 init_pose{};
 
   for (int i = 1; i < argc; ++i) {
@@ -109,6 +123,26 @@ int main(int argc, char ** argv)
       has_init_pose = true;
     } else if (arg == "--global-init") {
       global_init = true;
+    } else if (arg == "--realtime") {
+      pacer_cfg.rate = 1.0;
+    } else if (arg == "--rate") {
+      std::string v;
+      if (!need_val(v)) {print_usage(argv[0]); return 2;}
+      pacer_cfg.rate = std::stod(v);
+    } else if (arg == "--max-gap-s") {
+      std::string v;
+      if (!need_val(v)) {print_usage(argv[0]); return 2;}
+      pacer_cfg.max_gap_s = std::stod(v);
+    } else if (arg == "--drop-late") {
+      pacer_cfg.drop_late_scans = true;
+    } else if (arg == "--async") {
+      async_override = 1;
+    } else if (arg == "--sync") {
+      async_override = 0;
+    } else if (arg == "--control-sock") {
+      if (!need_val(control_sock_path)) {print_usage(argv[0]); return 2;}
+    } else if (arg == "--enable-governor") {
+      enable_governor = true;
     } else if (arg == "--algo-csv") {
       if (!need_val(algo_csv_path)) {print_usage(argv[0]); return 2;}
     } else if (arg == "--summary-json") {
@@ -135,10 +169,14 @@ int main(int argc, char ** argv)
     return 1;
   }
 
+  sloc::ReplayPacer pacer(pacer_cfg);
+  const bool use_async = (async_override >= 0) ? (async_override == 1) : pacer.enabled();
+
   sloc::PipelineConfig pcfg;
   pcfg.blackbox.enabled = false;
-  pcfg.enable_resource_governor = false;
-  pcfg.global_async = false;  // 离线回放采用同步确定性模式
+  pcfg.enable_resource_governor = enable_governor;
+  pcfg.global_async = use_async;
+  pcfg.control_socket_path = control_sock_path;
   if (!matcher_name.empty()) {
     pcfg.matcher_name = matcher_name;
   }
@@ -175,6 +213,7 @@ int main(int argc, char ** argv)
     csv_ofs << std::fixed << std::setprecision(6);
   }
 
+  const auto t_wall_0 = std::chrono::steady_clock::now();
   std::size_t odom_idx = 0u;
   std::size_t imu_idx = 0u;
   std::size_t n_frames = 0u;
@@ -188,15 +227,30 @@ int main(int argc, char ** argv)
   std::vector<double> cpu_ms_list;
   cpu_ms_list.reserve(ds.scans.size());
 
-  for (const auto & sc : ds.scans) {
-    while (odom_idx < ds.odoms.size() && ds.odoms[odom_idx].stamp_s <= sc.stamp_s) {
-      const auto & od = ds.odoms[odom_idx++];
-      pipe.push_odom(od.stamp_s, od.pose, od.vx, od.vy, od.wz);
+  for (std::size_t si = 0u; si < ds.scans.size(); ++si) {
+    const auto & sc = ds.scans[si];
+    // Chronologically interleave Odom and IMU samples arriving up to sc.stamp_s.
+    while (true) {
+      const bool has_od = odom_idx < ds.odoms.size() && ds.odoms[odom_idx].stamp_s <= sc.stamp_s;
+      const bool has_im = imu_idx < ds.imus.size() && ds.imus[imu_idx].stamp_s <= sc.stamp_s;
+      if (!has_od && !has_im) {
+        break;
+      }
+      if (has_od && (!has_im || ds.odoms[odom_idx].stamp_s <= ds.imus[imu_idx].stamp_s)) {
+        const auto & od = ds.odoms[odom_idx++];
+        (void)pacer.wait_for(od.stamp_s, false);
+        pipe.push_odom(od.stamp_s, od.pose, od.vx, od.vy, od.wz);
+      } else {
+        const auto & im = ds.imus[imu_idx++];
+        (void)pacer.wait_for(im.stamp_s, false);
+        (void)pipe.push_imu_gyro(im.stamp_s, im.wz);
+      }
     }
-    while (imu_idx < ds.imus.size() && ds.imus[imu_idx].stamp_s <= sc.stamp_s) {
-      const auto & im = ds.imus[imu_idx++];
-      (void)pipe.push_imu_gyro(im.stamp_s, im.wz);
+
+    if (si + 1u < ds.scans.size() && pacer.should_drop_scan(ds.scans[si + 1u].stamp_s)) {
+      continue;
     }
+    (void)pacer.wait_for(sc.stamp_s, true);
 
     double scan_ms = 0.0;
     const sloc::CoreOutput out = sc.have_odom ?
@@ -238,6 +292,10 @@ int main(int argc, char ** argv)
     }
   }
 
+  const double wall_elapsed_s = std::chrono::duration<double>(
+    std::chrono::steady_clock::now() - t_wall_0).count();
+  const auto final_diag = pipe.diagnostics_snapshot(nullptr);
+  const auto & pstats = pacer.stats();
   const double acc_pct = n_frames > 0u ? (100.0 * static_cast<double>(n_accepted) / n_frames) : 0.0;
   const double mean_score = n_frames > 0u ? (score_sum / static_cast<double>(n_frames)) : 0.0;
   const double mean_inlier = n_frames > 0u ? (inlier_sum / static_cast<double>(n_frames)) : 0.0;
@@ -261,7 +319,13 @@ int main(int argc, char ** argv)
             << std::setprecision(4) << " mean_score=" << mean_score
             << " mean_inlier=" << mean_inlier
             << std::setprecision(2) << " mean_cpu_ms=" << mean_cpu_ms
-            << " p95_cpu_ms=" << p95_cpu_ms << "\n";
+            << " p95_cpu_ms=" << p95_cpu_ms
+            << " rate=" << pacer.rate()
+            << " wall_s=" << wall_elapsed_s
+            << " overruns=" << pstats.overruns
+            << " max_lag_ms=" << pstats.max_lag_ms
+            << " dropped_late=" << pstats.dropped_late_scans
+            << " worker_dropped=" << final_diag.worker_dropped << "\n";
 
   if (!summary_json_path.empty()) {
     std::ofstream jfs(summary_json_path, std::ios::trunc);
@@ -281,7 +345,15 @@ int main(int argc, char ** argv)
         << "  \"mean_score\": " << mean_score << ",\n"
         << "  \"mean_inlier\": " << mean_inlier << ",\n"
         << "  \"mean_cpu_ms\": " << mean_cpu_ms << ",\n"
-        << "  \"p95_cpu_ms\": " << p95_cpu_ms << "\n"
+        << "  \"p95_cpu_ms\": " << p95_cpu_ms << ",\n"
+        << "  \"playback_rate\": " << pacer.rate() << ",\n"
+        << "  \"realtime_sim\": " << (pacer.enabled() ? "true" : "false") << ",\n"
+        << "  \"wall_elapsed_s\": " << wall_elapsed_s << ",\n"
+        << "  \"pacing_overruns\": " << pstats.overruns << ",\n"
+        << "  \"pacing_max_lag_ms\": " << pstats.max_lag_ms << ",\n"
+        << "  \"pacing_mean_lag_ms\": " << pstats.mean_lag_ms() << ",\n"
+        << "  \"dropped_late_scans\": " << pstats.dropped_late_scans << ",\n"
+        << "  \"worker_dropped\": " << final_diag.worker_dropped << "\n"
         << "}\n";
   }
 
