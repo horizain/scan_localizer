@@ -409,7 +409,8 @@ public:
   std::uint64_t mapVersion() const {return map_version_;}
 
   // 执行最终优化并将全局地图保存为 nav2/scan_slam 兼容的 YAML + PGM
-  bool saveMapYaml(const std::string & base_path, std::string & err);
+  bool saveMapYaml(
+    const std::string & base_path, std::string & err, bool force_auto_align = false);
 
   // 基于优化后关键帧在指定 ROI 框内重投影导出局部高精度补丁图（如 1.5-2 cm，与全局 map 同坐标系）
   OccupancyGrid buildRoiPatchMap(

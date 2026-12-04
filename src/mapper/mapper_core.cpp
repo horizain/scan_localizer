@@ -2111,10 +2111,11 @@ double MapperCore::alignToDominantWallAxis()
   return rot_rad;
 }
 
-bool MapperCore::saveMapYaml(const std::string & base_path, std::string & err)
+bool MapperCore::saveMapYaml(
+  const std::string & base_path, std::string & err, bool force_auto_align)
 {
   optimizeGraph();
-  if (cfg_.enable_map_auto_align) {
+  if (cfg_.enable_map_auto_align || force_auto_align) {
     (void)alignToDominantWallAxis();
   }
   const OccupancyGrid grid = buildGlobalMap(cfg_.final_map_reproject);
