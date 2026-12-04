@@ -483,6 +483,7 @@ private:
   void indexFinishedSubmap(std::size_t sm_idx);
   Vec2 submapWorldCenter(std::size_t sm_idx) const;
   static std::int64_t spatialBucketKey(int bx, int by);
+  static ScanDescriptor computeScanDescriptor(const Scan & scan);
   static Eigen::Matrix3d covarianceToInfo(const Cov3 & cov, double scale);
   static Eigen::Matrix3d buildOdomEdgeInformation(
     const Pose2 & prev_kf_pose, const Cov3 & match_cov, const MapperConfig & cfg);
