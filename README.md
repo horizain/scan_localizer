@@ -372,10 +372,15 @@ sudo ./tools/setup_cgroup_v2.sh --service scan_slam.service
 ### 2. 无损录制（`SLOCRAW1`）、黑匣子（`SLOCBB03`）与离线自动 Diff
 
 ```bash
-# 通过 UDS 控制面（0600 权限）实时查询状态、外部进程占用或启停录制
-python3 tools/scan_slam_ctl.py --sock /tmp/scan_slam_localizer.sock status
-python3 tools/scan_slam_ctl.py --sock /tmp/scan_slam_localizer.sock sys-procs --refresh
-python3 tools/scan_slam_ctl.py --sock /tmp/scan_slam_localizer.sock record-start --out /tmp/run.slocraw
+# 通过 UDS 控制面（0600 权限）交互式 TUI 面板（无参直接进入，自动探测 socket，无 TTY 自动降级编号菜单）
+python3 tools/scan_slam_ctl.py
+python3 tools/scan_slam_ctl.py -m                              # 直接连接 mapper 节点进入 TUI
+
+# 也保留完整向后兼容 CLI（支持自动探测 socket、默认时间戳路径、key=val 热调参）
+python3 tools/scan_slam_ctl.py status
+python3 tools/scan_slam_ctl.py sys-procs --refresh
+python3 tools/scan_slam_ctl.py -m record-start                 # 自动生成 /tmp/scan_slam_mapper_<ts>.slocraw
+python3 tools/scan_slam_ctl.py -l set fine_mode=true min_score=0.6
 
 # 检查 SLOCBB03 黑匣子事故包（含系统健康与外部进程 Top-N），并无损导出为 SLOCRAW1
 python3 tools/inspect_blackbox.py /var/log/scan_localizer/blackbox/bb_*.slocbb --export-slocraw /tmp/bb.slocraw
