@@ -508,7 +508,7 @@ MapperUpdate MapperCore::processScanWithDelta(
     sm.member_kfs->push_back({kf_id, current_pose_});
     active_submaps_.push_back(std::move(sm));
 
-    keyframes_.push_back({kf_id, stamp_s, active_submaps_.front().id, scan});
+    keyframes_.push_back({kf_id, stamp_s, active_submaps_.front().id, CompactScan::fromScan(scan)});
     last_kf_pose_ = current_pose_;
     resetPoseCovarianceKeepBias();
 
@@ -543,7 +543,7 @@ MapperUpdate MapperCore::processScanWithDelta(
     sm.member_kfs->push_back({kf_id, current_pose_});
     active_submaps_.push_back(std::move(sm));
 
-    keyframes_.push_back({kf_id, stamp_s, active_submaps_.front().id, scan});
+    keyframes_.push_back({kf_id, stamp_s, active_submaps_.front().id, CompactScan::fromScan(scan)});
     initialized_ = true;
     ++map_version_;
 
@@ -906,7 +906,7 @@ MapperUpdate MapperCore::processScanWithDelta(
     }
   }
 
-  keyframes_.push_back({kf_id, stamp_s, active_submaps_.front().id, scan});
+  keyframes_.push_back({kf_id, stamp_s, active_submaps_.front().id, CompactScan::fromScan(scan)});
   last_kf_pose_ = current_pose_;
   ++map_version_;
 
@@ -1130,7 +1130,7 @@ bool MapperCore::buildLoopJob(
 
   out = LoopJob{};
   out.kf_id = kf_id;
-  out.scan = keyframes_[static_cast<std::size_t>(kf_id)].scan;
+  out.scan = keyframes_[static_cast<std::size_t>(kf_id)].scan.toScan();
   const ScanDescriptor query_desc = computeScanDescriptor(out.scan);
   ScanDescriptor query_bev_desc{};
   bool has_query_bev = false;
@@ -1973,6 +1973,7 @@ OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const
     SubmapConfig reproj_cfg = cfg_.submap;
     reproj_cfg.enable_dynamic_filter = false;
     reproj_cfg.dedup_log_odds_per_scan = true;
+    reproj_cfg.use_tsdf_matching = false;
     if (reproj_cfg.max_free_ray_range <= 0.0 && cfg_.reproj_max_free_ray_range > 0.0) {
       reproj_cfg.max_free_ray_range = cfg_.reproj_max_free_ray_range;
     }
@@ -1991,8 +1992,9 @@ OccupancyGrid MapperCore::buildGlobalMap(bool force_reproject) const
       cfg_.reproj_grazing_angle_deg < 89.5);
     SubmapGrid global_grid(-1, Pose2{}, reproj_cfg);
     for (const auto & kf : keyframes_) {
-      const Scan filtered = (use_grazing && kf.scan.points.size() >= 32u) ?
-        filter_scan(kf.scan, reproj_filter) : kf.scan;
+      const Scan kf_scan = kf.scan.toScan();
+      const Scan filtered = (use_grazing && kf_scan.points.size() >= 32u) ?
+        filter_scan(kf_scan, reproj_filter) : kf_scan;
       global_grid.insertScan(graph_.nodePose(kf.id), filtered);
     }
     return global_grid.toOccupancyGrid();
@@ -2014,7 +2016,8 @@ double MapperCore::alignToDominantWallAxis()
   const std::size_t kf_step = std::max<std::size_t>(1u, keyframes_.size() / 200u);
   for (std::size_t ki = 0; ki < keyframes_.size(); ki += kf_step) {
     const auto & kf = keyframes_[ki];
-    const std::size_t n = kf.scan.points.size();
+    const Scan kf_scan = kf.scan.toScan();
+    const std::size_t n = kf_scan.points.size();
     if (n < 16u) {
       continue;
     }
@@ -2023,8 +2026,8 @@ double MapperCore::alignToDominantWallAxis()
     const double s = std::sin(p.theta);
     const std::size_t stride = std::max<std::size_t>(1u, n / 180u);
     for (std::size_t i = 0; i + stride < n; i += stride) {
-      const Vec2 & a = kf.scan.points[i];
-      const Vec2 & b = kf.scan.points[i + stride];
+      const Vec2 & a = kf_scan.points[i];
+      const Vec2 & b = kf_scan.points[i + stride];
       const double dxb = b.x() - a.x();
       const double dyb = b.y() - a.y();
       const double len = std::hypot(dxb, dyb);
@@ -2138,7 +2141,7 @@ OccupancyGrid MapperCore::buildRoiPatchMap(
     {
       continue;
     }
-    fine_sm.insertScan(p, kf.scan);
+    fine_sm.insertScan(p, kf.scan.toScan());
     ++inserted;
   }
   if (inserted == 0 || fine_sm.empty()) {

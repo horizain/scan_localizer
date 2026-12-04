@@ -97,8 +97,10 @@ void SubmapGrid::ensureBounds(
     hit_streak_.assign(n, 0u);
     hit_scan_stamp_.assign(n, 0u);
     miss_scan_stamp_.assign(n, 0u);
-    tsdf_.assign(n, tsdf_trunc_);
-    tsdf_w_.assign(n, 0.0f);
+    if (cfg_.use_tsdf_matching) {
+      tsdf_.assign(n, tsdf_trunc_);
+      tsdf_w_.assign(n, 0.0f);
+    }
     return;
   }
 

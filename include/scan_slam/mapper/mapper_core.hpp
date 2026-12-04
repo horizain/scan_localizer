@@ -27,6 +27,8 @@
 // ============================================================================
 #include <cstddef>
 #include <array>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <unordered_map>
@@ -165,12 +167,108 @@ struct MapperConfig
   IntensityLoopConfig intensity_loop{};
 };
 
+// 紧凑关键帧点云存储：常规 <=32.5m 室内点云按 1mm int16_t 量化（4B/点，较 double 降 75% 内存），
+// 超过 32.5m 的超远程扫描自动回退 float32 存储，精度误差 <= 0.5mm。
+struct CompactScan
+{
+  std::vector<std::int16_t> xy_mm;
+  std::vector<float> xy_f32;
+  std::vector<std::uint8_t> intensity_u8;
+  float intensity_scale{1.0f};
+  bool use_float_fallback{false};
+
+  static CompactScan fromScan(const Scan & s)
+  {
+    CompactScan cs;
+    const std::size_t n = s.points.size();
+    bool need_f32 = false;
+    for (const auto & pt : s.points) {
+      if (std::abs(pt.x()) > 32.5 || std::abs(pt.y()) > 32.5) {
+        need_f32 = true;
+        break;
+      }
+    }
+    cs.use_float_fallback = need_f32;
+    if (need_f32) {
+      cs.xy_f32.resize(n * 2u);
+      for (std::size_t i = 0; i < n; ++i) {
+        cs.xy_f32[2u * i] = static_cast<float>(s.points[i].x());
+        cs.xy_f32[2u * i + 1u] = static_cast<float>(s.points[i].y());
+      }
+    } else {
+      cs.xy_mm.resize(n * 2u);
+      for (std::size_t i = 0; i < n; ++i) {
+        cs.xy_mm[2u * i] = static_cast<std::int16_t>(std::lround(s.points[i].x() * 1000.0));
+        cs.xy_mm[2u * i + 1u] = static_cast<std::int16_t>(std::lround(s.points[i].y() * 1000.0));
+      }
+    }
+    if (s.intensities.size() == n && n > 0u) {
+      double max_i = 0.0;
+      for (double v : s.intensities) {
+        if (std::isfinite(v) && v > max_i) {
+          max_i = v;
+        }
+      }
+      cs.intensity_scale = static_cast<float>(max_i > 1e-6 ? max_i : 1.0);
+      cs.intensity_u8.resize(n);
+      const double inv = 255.0 / static_cast<double>(cs.intensity_scale);
+      for (std::size_t i = 0; i < n; ++i) {
+        const double iv = static_cast<double>(s.intensities[i]);
+        const double v = std::isfinite(iv) ? std::max(0.0, iv) : 0.0;
+        const int q = static_cast<int>(std::lround(v * inv));
+        cs.intensity_u8[i] = static_cast<std::uint8_t>(std::clamp(q, 0, 255));
+      }
+    }
+    return cs;
+  }
+
+  Scan toScan() const
+  {
+    Scan s;
+    const std::size_t n = pointCount();
+    s.points.resize(n);
+    if (use_float_fallback) {
+      for (std::size_t i = 0; i < n; ++i) {
+        s.points[i] = Vec2(
+          static_cast<double>(xy_f32[2u * i]),
+          static_cast<double>(xy_f32[2u * i + 1u]));
+      }
+    } else {
+      for (std::size_t i = 0; i < n; ++i) {
+        s.points[i] = Vec2(
+          static_cast<double>(xy_mm[2u * i]) * 1e-3,
+          static_cast<double>(xy_mm[2u * i + 1u]) * 1e-3);
+      }
+    }
+    if (intensity_u8.size() == n && n > 0u) {
+      s.intensities.resize(n);
+      const double sc = static_cast<double>(intensity_scale) / 255.0;
+      for (std::size_t i = 0; i < n; ++i) {
+        s.intensities[i] = static_cast<float>(static_cast<double>(intensity_u8[i]) * sc);
+      }
+    }
+    return s;
+  }
+
+  std::size_t pointCount() const
+  {
+    return use_float_fallback ? (xy_f32.size() / 2u) : (xy_mm.size() / 2u);
+  }
+
+  std::size_t memoryBytes() const
+  {
+    return xy_mm.capacity() * sizeof(std::int16_t) +
+           xy_f32.capacity() * sizeof(float) +
+           intensity_u8.capacity() * sizeof(std::uint8_t);
+  }
+};
+
 struct Keyframe
 {
   int id{0};
   double stamp_s{0.0};
   int submap_id{0};
-  Scan scan;
+  CompactScan scan;
 };
 
 struct GlobalMapSubmapSlice

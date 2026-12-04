@@ -479,3 +479,20 @@ TEST(SubmapGridTest, ReleaseCachedMapFieldReclaimsMemoryForLruEviction)
   }
   EXPECT_TRUE(weak_field.expired());
 }
+
+TEST(SubmapGridTest, LazyTsdfSkipsAllocationWhenMatchingDisabled)
+{
+  SubmapConfig cfg;
+  cfg.resolution = 0.05;
+  cfg.use_tsdf_matching = false;
+  SubmapGrid sm(1, Pose2{0.0, 0.0, 0.0}, cfg);
+  Scan s;
+  s.points = {{2.0, 0.0}, {2.0, 0.2}, {0.0, 2.0}};
+  sm.insertScan(Pose2{0.0, 0.0, 0.0}, s);
+  EXPECT_FALSE(sm.hasActiveTsdf());
+  sm.compressOnFreeze();
+  EXPECT_TRUE(sm.quantizedTsdfData().empty());
+  const auto g = sm.toOccupancyGrid();
+  EXPECT_GT(g.width, 0);
+  EXPECT_GT(g.height, 0);
+}

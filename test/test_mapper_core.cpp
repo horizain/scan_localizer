@@ -1190,3 +1190,35 @@ TEST(MapperCoreTest, AlignToDominantWallAxisLevelsTiltedMap)
   // 再次调用应已对齐，不再旋转
   EXPECT_NEAR(mapper.alignToDominantWallAxis(), 0.0, 1e-6);
 }
+
+TEST(MapperCoreTest, CompactScanPreservesMillimeterPrecisionAndFallback)
+{
+  Scan s;
+  for (int i = 0; i < 360; ++i) {
+    const double ang = static_cast<double>(i) * 0.01745329;
+    s.points.emplace_back(5.1234 * std::cos(ang), 5.1234 * std::sin(ang));
+    s.intensities.push_back(static_cast<float>(i % 200));
+  }
+  const CompactScan cs = CompactScan::fromScan(s);
+  EXPECT_FALSE(cs.use_float_fallback);
+  EXPECT_EQ(cs.pointCount(), 360u);
+  EXPECT_LE(cs.memoryBytes(), 360u * 6u);
+  const Scan rt = cs.toScan();
+  ASSERT_EQ(rt.points.size(), s.points.size());
+  ASSERT_EQ(rt.intensities.size(), s.intensities.size());
+  for (std::size_t i = 0; i < s.points.size(); ++i) {
+    EXPECT_NEAR(rt.points[i].x(), s.points[i].x(), 6e-4);
+    EXPECT_NEAR(rt.points[i].y(), s.points[i].y(), 6e-4);
+    EXPECT_NEAR(rt.intensities[i], s.intensities[i], 1.0);
+  }
+
+  // Long-range scan (> 32.5m) automatically falls back to float32 without overflow
+  Scan far_s;
+  far_s.points = {{45.5, -38.25}};
+  const CompactScan far_cs = CompactScan::fromScan(far_s);
+  EXPECT_TRUE(far_cs.use_float_fallback);
+  const Scan far_rt = far_cs.toScan();
+  ASSERT_EQ(far_rt.points.size(), 1u);
+  EXPECT_NEAR(far_rt.points[0].x(), 45.5, 1e-4);
+  EXPECT_NEAR(far_rt.points[0].y(), -38.25, 1e-4);
+}
