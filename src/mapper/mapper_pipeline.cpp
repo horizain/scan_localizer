@@ -610,7 +610,17 @@ OccupancyGrid MapperPipeline::build_global_map() const
   }
 
   const ThreadCpuTimer mapbuild_cpu;
-  OccupancyGrid grid = MapperCore::buildGlobalMapFromSnapshot(snap);
+  OccupancyGrid grid;
+  {
+    std::lock_guard<std::mutex> flk(frozen_map_cache_mtx_);
+    bool cache_hit = false;
+    grid = MapperCore::buildGlobalMapFromSnapshot(snap, &frozen_map_cache_, &cache_hit);
+    if (cache_hit) {
+      ++frozen_map_cache_hits_;
+    } else {
+      ++frozen_map_cache_misses_;
+    }
+  }
   last_mapbuild_cpu_us_.store(
     static_cast<std::uint64_t>(std::max(0.0, mapbuild_cpu.elapsed_ms() * 1e3)),
     std::memory_order_release);
@@ -878,6 +888,10 @@ void MapperPipeline::reset()
     cached_map_version_ = 0u;
     cached_global_map_ = OccupancyGrid{};
   }
+  {
+    std::lock_guard<std::mutex> flk(frozen_map_cache_mtx_);
+    frozen_map_cache_.clear();
+  }
 }
 
 Pose2 MapperPipeline::pose() const
@@ -922,6 +936,11 @@ MapperPipelineDiagnostics MapperPipeline::diagnostics() const
     std::lock_guard<std::mutex> mlk(map_worker_mtx_);
     d.async_map_builds = async_map_builds_;
     d.async_map_coalesced = async_map_coalesced_;
+  }
+  {
+    std::lock_guard<std::mutex> flk(frozen_map_cache_mtx_);
+    d.frozen_map_cache_hits = frozen_map_cache_hits_;
+    d.frozen_map_cache_misses = frozen_map_cache_misses_;
   }
   d.num_pruned_submaps = core_.numPrunedSubmaps();
   d.online_calib = core_.onlineCalibStatus();
