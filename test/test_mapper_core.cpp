@@ -1278,3 +1278,64 @@ TEST(MapperCoreTest, CoarseFineLoopJobPreservesFarPointsAndFullFineScan)
   }
   EXPECT_EQ(far_kept, 36);
 }
+
+TEST(MapperCoreTest, FrozenGlobalMapCacheMatchesFullBuildBitForBit)
+{
+  const auto world = sloc::sim::make_warehouse(0.05);
+  std::mt19937 rng(77);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+
+  sloc::MapperConfig cfg;
+  cfg.submap.resolution = 0.05;
+  cfg.submap_num_scans = 5;
+  cfg.keyframe_dist_m = 0.20;
+  cfg.enable_loop_closure = false;
+  sloc::MapperCore core(cfg);
+
+  // Drive enough keyframes to produce >= 2 frozen submaps + 1 active submap.
+  for (int i = 0; i < 16; ++i) {
+    const sloc::Pose2 gt(4.0 + 0.35 * static_cast<double>(i), 5.0 + 0.05 * (i % 3), 0.0);
+    const auto scan = sloc::sim::make_scan(world, gt, scfg, rng);
+    (void)core.processScan(static_cast<double>(i) * 0.1, scan, gt);
+  }
+  ASSERT_GE(core.numFinishedSubmaps(), 2u);
+
+  sloc::FrozenGlobalMapCache cache;
+  bool hit = true;
+  const auto snap1 = core.captureGlobalMapSnapshot();
+  const auto full1 = sloc::MapperCore::buildGlobalMapFromSnapshot(snap1);
+  const auto cached1 = sloc::MapperCore::buildGlobalMapFromSnapshot(snap1, &cache, &hit);
+  EXPECT_FALSE(hit);
+  EXPECT_EQ(cached1.width, full1.width);
+  EXPECT_EQ(cached1.height, full1.height);
+  EXPECT_DOUBLE_EQ(cached1.origin_x, full1.origin_x);
+  EXPECT_DOUBLE_EQ(cached1.origin_y, full1.origin_y);
+  EXPECT_EQ(cached1.cells, full1.cells);
+
+  // Add 1 more scan to active submap without freezing a new submap -> must hit cache!
+  const sloc::Pose2 gt_next(4.0 + 0.35 * 16.0, 5.2, 0.05);
+  const auto scan_next = sloc::sim::make_scan(world, gt_next, scfg, rng);
+  (void)core.processScan(1.7, scan_next, gt_next);
+
+  const auto snap2 = core.captureGlobalMapSnapshot();
+  const auto full2 = sloc::MapperCore::buildGlobalMapFromSnapshot(snap2);
+  const auto cached2 = sloc::MapperCore::buildGlobalMapFromSnapshot(snap2, &cache, &hit);
+  EXPECT_TRUE(hit);
+  EXPECT_EQ(cached2.width, full2.width);
+  EXPECT_EQ(cached2.height, full2.height);
+  EXPECT_DOUBLE_EQ(cached2.origin_x, full2.origin_x);
+  EXPECT_DOUBLE_EQ(cached2.origin_y, full2.origin_y);
+  EXPECT_EQ(cached2.cells, full2.cells);
+
+  // Mutate a frozen submap pose (simulating loop-closure pose graph update) -> must invalidate!
+  auto snap3 = snap2;
+  ASSERT_FALSE(snap3.slices.empty());
+  snap3.slices[0].sm_to_world.x += 0.25;
+  const auto full3 = sloc::MapperCore::buildGlobalMapFromSnapshot(snap3);
+  const auto cached3 = sloc::MapperCore::buildGlobalMapFromSnapshot(snap3, &cache, &hit);
+  EXPECT_FALSE(hit);
+  EXPECT_EQ(cached3.width, full3.width);
+  EXPECT_EQ(cached3.height, full3.height);
+  EXPECT_EQ(cached3.cells, full3.cells);
+}

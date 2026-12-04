@@ -292,6 +292,33 @@ struct GlobalMapSnapshot
   std::vector<GlobalMapSubmapSlice> slices;
 };
 
+struct FrozenGlobalMapCache
+{
+  std::uint64_t signature{0};
+  double resolution{0.05};
+  double occ_thresh{0.65};
+  double free_thresh{0.25};
+  int min_ix{0};
+  int min_iy{0};
+  int width{0};
+  int height{0};
+  std::vector<float> sum_lo;
+  std::vector<float> sum_w;
+  std::vector<std::int8_t> cells;
+
+  void clear()
+  {
+    signature = 0u;
+    min_ix = 0;
+    min_iy = 0;
+    width = 0;
+    height = 0;
+    sum_lo.clear();
+    sum_w.clear();
+    cells.clear();
+  }
+};
+
 
 struct IntensityDiagnostics
 {
@@ -406,6 +433,10 @@ public:
 
   // 纯只读、锁外从快照合成全局 OccupancyGrid
   static OccupancyGrid buildGlobalMapFromSnapshot(const GlobalMapSnapshot & snap);
+  static OccupancyGrid buildGlobalMapFromSnapshot(
+    const GlobalMapSnapshot & snap,
+    FrozenGlobalMapCache * frozen_cache,
+    bool * cache_hit_out = nullptr);
 
   std::uint64_t mapVersion() const {return map_version_;}
 

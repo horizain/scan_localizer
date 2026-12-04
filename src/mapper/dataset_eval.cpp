@@ -805,6 +805,8 @@ int main(int argc, char ** argv)
   std::uint64_t worker_dropped = 0;
   std::uint64_t async_map_builds = 0;
   std::uint64_t async_map_coalesced = 0;
+  std::uint64_t frozen_map_cache_hits = 0;
+  std::uint64_t frozen_map_cache_misses = 0;
   double mapbuild_ms = 0.0;
   std::vector<Pose2> final_poses;
 
@@ -980,6 +982,8 @@ int main(int argc, char ** argv)
     worker_dropped = diag.worker_dropped;
     async_map_builds = diag.async_map_builds;
     async_map_coalesced = diag.async_map_coalesced;
+    frozen_map_cache_hits = diag.frozen_map_cache_hits;
+    frozen_map_cache_misses = diag.frozen_map_cache_misses;
     reconstruct_final_poses(kf_opt);
 
     const auto mb0 = std::chrono::steady_clock::now();
@@ -1067,7 +1071,9 @@ int main(int argc, char ** argv)
        << "  \"pacing_mean_lag_ms\": " << pacer.stats().mean_lag_ms() << ",\n"
        << "  \"dropped_late_scans\": " << pacer.stats().dropped_late_scans << ",\n"
        << "  \"async_map_builds\": " << async_map_builds << ",\n"
-       << "  \"async_map_coalesced\": " << async_map_coalesced;
+       << "  \"async_map_coalesced\": " << async_map_coalesced << ",\n"
+       << "  \"frozen_map_cache_hits\": " << frozen_map_cache_hits << ",\n"
+       << "  \"frozen_map_cache_misses\": " << frozen_map_cache_misses;
   if (has_rels) {
     json << ",\n"
          << "  \"relations\": {\n"

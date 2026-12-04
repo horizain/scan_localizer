@@ -102,6 +102,8 @@ struct MapperPipelineDiagnostics
   double mapbuild_cpu_ms{0.0};
   std::uint64_t async_map_builds{0};
   std::uint64_t async_map_coalesced{0};
+  std::uint64_t frozen_map_cache_hits{0};
+  std::uint64_t frozen_map_cache_misses{0};
   std::size_t num_pruned_submaps{0};
   OnlineCalibStatus online_calib{};
   double ct_time_offset_s{0.0};
@@ -256,6 +258,10 @@ private:
   mutable std::uint64_t async_map_builds_{0};
   mutable std::uint64_t async_map_coalesced_{0};
   mutable std::thread map_worker_thread_;
+  mutable std::mutex frozen_map_cache_mtx_;
+  mutable FrozenGlobalMapCache frozen_map_cache_{};
+  mutable std::uint64_t frozen_map_cache_hits_{0};
+  mutable std::uint64_t frozen_map_cache_misses_{0};
   void emit_fault(
     const FaultEvent & ev,
     bool trigger_blackbox_bundle = false,
