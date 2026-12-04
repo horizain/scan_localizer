@@ -16,9 +16,11 @@
 """scan_slam sidecar UDS control CLI and zero-dependency curses TUI."""
 
 import argparse
+from collections import deque
 from datetime import datetime
 import glob
 import json
+import locale
 import math
 import os
 import socket
@@ -54,6 +56,54 @@ LOCALIZER_STATE_NAMES = {
     3: 'LOST',
     4: 'RELOCALIZING',
 }
+
+FAULT_FILTER_MODES = ('ALL', 'WARN+', 'ERROR+')
+SPARK_CHARS_UTF8 = '▁▂▃▄▅▆▇█'
+SPARK_CHARS_ASCII = '._-:=+*#'
+
+ANSI_RESET = '\033[0m'
+ANSI_BOLD = '\033[1m'
+ANSI_DIM = '\033[2m'
+ANSI_RED = '\033[31m'
+ANSI_GREEN = '\033[32m'
+ANSI_YELLOW = '\033[33m'
+ANSI_CYAN = '\033[36m'
+
+
+def _supports_utf8():
+    """Return True if the terminal encoding supports UTF-8 box/block glyphs."""
+    enc = getattr(sys.stdout, 'encoding', None) or locale.getpreferredencoding(False) or ''
+    return 'utf' in enc.lower()
+
+
+def _supports_ansi(stream=None):
+    """Return True if ANSI color escapes should be emitted to the stream."""
+    if os.environ.get('NO_COLOR'):
+        return False
+    target = sys.stdout if stream is None else stream
+    return bool(getattr(target, 'isatty', lambda: False)())
+
+
+def render_bar(ratio, width=12, utf8=True):
+    """Render a compact progress/gauge bar for ratio in [0.0, 1.0]."""
+    clamped = max(0.0, min(1.0, float(ratio)))
+    filled = int(round(clamped * width))
+    fill_ch = '█' if utf8 else '#'
+    empty_ch = '░' if utf8 else '-'
+    return fill_ch * filled + empty_ch * (width - filled)
+
+
+def render_sparkline(values, width=20, utf8=True):
+    """Render a compact sparkline for a sequence of non-negative numbers."""
+    pts = [max(0.0, float(v)) for v in values][-width:]
+    if not pts:
+        return '-'
+    chars = SPARK_CHARS_UTF8 if utf8 else SPARK_CHARS_ASCII
+    hi = max(pts)
+    if hi <= 1e-9:
+        return chars[0] * len(pts)
+    n_levels = len(chars) - 1
+    return ''.join(chars[min(n_levels, int(round((v / hi) * n_levels)))] for v in pts)
 
 
 def is_unix_socket(path):
@@ -379,20 +429,48 @@ def format_overview_lines(status_resp, role):
     return lines
 
 
-def format_fault_lines(faults_resp, limit=15):
+def _fault_matches_filter(sev, severity_filter):
+    """Return True if severity passes the active filter ('ALL', 'WARN+', 'ERROR+')."""
+    if severity_filter == 'ERROR+':
+        return sev in ('ERROR', 'CRITICAL', 'FATAL')
+    if severity_filter == 'WARN+':
+        return sev in ('WARN', 'WARNING', 'ERROR', 'CRITICAL', 'FATAL')
+    return True
+
+
+def format_fault_lines(faults_resp, limit=15, severity_filter='ALL', scroll_offset=0):
     """Format faults JSON into display rows as (severity, text) tuples."""
     if not isinstance(faults_resp, dict) or not faults_resp.get('ok'):
         err = (faults_resp or {}).get('error', 'no response')
         return [('ERROR', f'Faults unavailable: {err}')]
 
     total = faults_resp.get('total_faults', 0)
-    items = faults_resp.get('faults', [])
-    rows = [('HEADER', f'Total faults: {total}  (showing latest {min(len(items), limit)})')]
-    if not items:
-        rows.append(('INFO', 'No recent fault events.'))
+    raw_items = faults_resp.get('faults', [])
+    filtered = [
+        item for item in reversed(raw_items)
+        if _fault_matches_filter(str(item.get('severity', 'INFO')).upper(), severity_filter)
+    ]
+    n_filt = len(filtered)
+    max_offset = max(0, n_filt - max(1, limit))
+    offset = max(0, min(int(scroll_offset), max_offset))
+    page = filtered[offset:offset + max(1, limit)]
+
+    filter_tag = f'  filter={severity_filter}' if severity_filter != 'ALL' else ''
+    scroll_tag = f'  [{offset + 1}-{offset + len(page)}/{n_filt}]' if n_filt > 0 else ''
+    header = (
+        f'Total faults: {total}  (showing latest {len(page)}'
+        f'{filter_tag}{scroll_tag})'
+    )
+    rows = [('HEADER', header)]
+    if not page:
+        msg = (
+            'No recent fault events.' if severity_filter == 'ALL'
+            else f'No fault events matching {severity_filter}.'
+        )
+        rows.append(('INFO', msg))
         return rows
 
-    for item in reversed(items[-limit:]):
+    for item in page:
         sev = str(item.get('severity', 'INFO')).upper()
         stamp = float(item.get('stamp_s', 0.0))
         code = item.get('code', '?')
@@ -406,8 +484,8 @@ def format_fault_lines(faults_resp, limit=15):
     return rows
 
 
-def format_sys_procs_lines(procs_resp, limit=6):
-    """Format sys_procs JSON into concise display lines."""
+def format_sys_procs_lines(procs_resp, limit=6, utf8=True):
+    """Format sys_procs JSON into concise display lines with optional CPU bars."""
     if not isinstance(procs_resp, dict) or not procs_resp.get('ok'):
         err = (procs_resp or {}).get('error', 'no response')
         return [f'Sys-Procs unavailable: {err}']
@@ -429,8 +507,10 @@ def format_sys_procs_lines(procs_resp, limit=6):
         lines.append('  (none)')
     else:
         for p in top_cpu:
+            cpu_pct = float(p.get('cpu_pct', 0.0))
+            bar = render_bar(min(1.0, cpu_pct / 100.0), width=8, utf8=utf8)
             lines.append(
-                f'  PID {p.get("pid", 0):<6} cpu={p.get("cpu_pct", 0.0):5.1f}%  '
+                f'  PID {p.get("pid", 0):<6} [{bar}] cpu={cpu_pct:5.1f}%  '
                 f'rss={p.get("rss_mb", 0.0):6.1f} MB  [{p.get("state", "?")}]  '
                 f'{p.get("comm", "")}')
 
@@ -445,6 +525,74 @@ def format_sys_procs_lines(procs_resp, limit=6):
                 f'cpu={p.get("cpu_pct", 0.0):5.1f}%  [{p.get("state", "?")}]  '
                 f'{p.get("comm", "")}')
     return lines
+
+
+def format_nodes_table(sockets, timeout_s=1.0):
+    """Probe discovered sockets and return a list of node status dicts."""
+    rows = []
+    for role, path in sockets:
+        resp = send_uds_command(path, {'cmd': 'status'}, timeout_s=timeout_s)
+        online = bool(resp.get('ok'))
+        live_role = infer_role_from_status(resp, path) if online else role
+        rows.append({
+            'role': live_role,
+            'socket': path,
+            'online': online,
+            'recording': bool(resp.get('recording', False)) if online else False,
+            'faults': int(resp.get('total_faults', 0)) if online else 0,
+            'error': '' if online else str(resp.get('error', 'unreachable')),
+        })
+    return rows
+
+
+def format_pretty_response(action, resp, role='node', color=False, utf8=True):
+    """Format one-shot CLI response into clean human-readable text."""
+    def _c(text, code):
+        """Wrap text in ANSI code when color is enabled."""
+        return f'{code}{text}{ANSI_RESET}' if color else text
+
+    if action == 'status':
+        ok = bool(isinstance(resp, dict) and resp.get('ok'))
+        badge = _c('ONLINE', ANSI_GREEN + ANSI_BOLD) if ok else _c('OFFLINE', ANSI_RED + ANSI_BOLD)
+        header = f'scan_slam [{role.upper()}] {badge}'
+        sep = ('─' if utf8 else '-') * 62
+        out = [header, sep]
+        for line in format_overview_lines(resp, role):
+            if 'REC' in line and line.startswith('Recording'):
+                out.append(_c(line, ANSI_GREEN + ANSI_BOLD))
+            elif 'OFFLINE' in line:
+                out.append(_c(line, ANSI_RED + ANSI_BOLD))
+            else:
+                out.append(line)
+        if ok and resp.get('governor_enabled'):
+            cpu = float(resp.get('system_cpu_pct', 0.0))
+            temp = float(resp.get('max_temp_c', 0.0))
+            cpu_bar = render_bar(cpu / 100.0, width=16, utf8=utf8)
+            tmp_bar = render_bar(temp / 100.0, width=16, utf8=utf8)
+            out.append(f'CPU Gauge  : [{cpu_bar}] {cpu:5.1f}%')
+            out.append(f'Temp Gauge : [{tmp_bar}] {temp:5.1f}C')
+        return '\n'.join(out)
+
+    if action == 'faults':
+        out = []
+        for sev, text in format_fault_lines(resp, limit=20):
+            if sev in ('ERROR', 'CRITICAL', 'FATAL'):
+                out.append(_c(text, ANSI_RED + ANSI_BOLD))
+            elif sev in ('WARN', 'WARNING'):
+                out.append(_c(text, ANSI_YELLOW))
+            elif sev == 'HEADER':
+                out.append(_c(text, ANSI_CYAN + ANSI_BOLD))
+            else:
+                out.append(text)
+        return '\n'.join(out)
+
+    if action == 'sys-procs':
+        return '\n'.join(format_sys_procs_lines(resp, limit=8, utf8=utf8))
+
+    ok = bool(isinstance(resp, dict) and resp.get('ok'))
+    tag = _c('OK', ANSI_GREEN + ANSI_BOLD) if ok else _c('FAIL', ANSI_RED + ANSI_BOLD)
+    body = json.dumps(resp, indent=2, ensure_ascii=False)
+    return f'[{tag}] {action}\n{body}'
 
 
 def _safe_addstr(win, y, x, text, attr=0):
@@ -462,6 +610,25 @@ def _safe_addstr(win, y, x, text, attr=0):
         pass
 
 
+def _draw_box(win, y, x, h, w, title='', attr=0, utf8=True):
+    """Draw a lightweight bordered panel with an optional title."""
+    if h < 3 or w < 6:
+        return
+    tl, tr, bl, br, hz, vt = (
+        ('┌', '┐', '└', '┘', '─', '│') if utf8 else ('+', '+', '+', '+', '-', '|')
+    )
+    top = tl + hz * (w - 2) + tr
+    bot = bl + hz * (w - 2) + br
+    _safe_addstr(win, y, x, top, attr)
+    if title:
+        label = f' {title} '
+        _safe_addstr(win, y, x + 2, label[:max(0, w - 4)], attr | curses.A_BOLD)
+    for row in range(y + 1, y + h - 1):
+        _safe_addstr(win, row, x, vt, attr)
+        _safe_addstr(win, row, x + w - 1, vt, attr)
+    _safe_addstr(win, y + h - 1, x, bot, attr)
+
+
 def _prompt_curses_input(stdscr, prompt, default_val=''):
     """Prompt for a single line of text at the bottom of the curses screen."""
     max_y, max_x = stdscr.getmaxyx()
@@ -471,6 +638,7 @@ def _prompt_curses_input(stdscr, prompt, default_val=''):
     stdscr.refresh()
 
     curses.echo()
+    curses.curs_set(1)
     stdscr.nodelay(False)
     try:
         start_x = min(len(hint), max(0, max_x - 2))
@@ -480,6 +648,7 @@ def _prompt_curses_input(stdscr, prompt, default_val=''):
         text = ''
     finally:
         curses.noecho()
+        curses.curs_set(0)
         stdscr.nodelay(True)
     return text if text else default_val
 
@@ -488,29 +657,65 @@ class _TuiState:
     """Mutable state container for the curses TUI loop."""
 
     def __init__(self, sockets, active_idx, timeout_s, refresh_s):
-        """Initialize TUI polling and navigation state."""
+        """Initialize TUI polling, trend history, and navigation state."""
         self.sockets = sockets
         self.active_idx = active_idx
         self.timeout_s = timeout_s
         self.refresh_s = refresh_s
         self.tab = 1
         self.last_poll = 0.0
+        self.paused = False
+        self.show_help = False
+        self.fault_filter_idx = 0
+        self.fault_scroll = 0
         self.status_resp = {}
         self.faults_resp = {}
         self.procs_resp = {}
         self.role = infer_role_from_path(self.current_sock)
-        self.message = 'Ready. Press 1/2/3 for tabs, Tab to switch node, q to quit.'
+        self.message = 'Ready. Press 1-3 tabs, Space pause, +/- rate, ? help, q quit.'
+        self.message_level = 'info'
+        self.match_ms_hist = deque(maxlen=32)
+        self.worker_ms_hist = deque(maxlen=32)
+        self.cpu_pct_hist = deque(maxlen=32)
 
     @property
     def current_sock(self):
         """Return currently selected socket path."""
         return self.sockets[self.active_idx][1]
 
+    @property
+    def fault_filter(self):
+        """Return active fault severity filter label."""
+        return FAULT_FILTER_MODES[self.fault_filter_idx]
+
+    def set_toast(self, text, level='info'):
+        """Update bottom status toast message with timestamp and severity."""
+        ts = datetime.now().strftime('%H:%M:%S')
+        self.message = f'[{ts}] {text}'
+        self.message_level = level
+
+    def cycle_fault_filter(self):
+        """Cycle fault severity filter across ALL -> WARN+ -> ERROR+."""
+        self.fault_filter_idx = (self.fault_filter_idx + 1) % len(FAULT_FILTER_MODES)
+        self.fault_scroll = 0
+        self.set_toast(f'Fault filter -> {self.fault_filter}')
+
+    def adjust_refresh(self, delta):
+        """Adjust refresh interval clamped to [0.2, 5.0] seconds."""
+        self.refresh_s = round(max(0.2, min(5.0, self.refresh_s + delta)), 1)
+        self.set_toast(f'Refresh interval -> {self.refresh_s:.1f}s')
+
     def poll(self, force_procs_refresh=False):
-        """Poll active tab endpoints from current UDS socket."""
+        """Poll active tab endpoints from current UDS socket and update sparklines."""
         sock = self.current_sock
         self.status_resp = send_uds_command(sock, {'cmd': 'status'}, timeout_s=self.timeout_s)
         self.role = infer_role_from_status(self.status_resp, sock)
+        if self.status_resp.get('ok'):
+            self.match_ms_hist.append(float(self.status_resp.get('match_cpu_ms', 0.0)))
+            w_key = 'loop_cpu_ms' if self.role == 'mapper' else 'global_cpu_ms'
+            self.worker_ms_hist.append(float(self.status_resp.get(w_key, 0.0)))
+            if self.status_resp.get('governor_enabled'):
+                self.cpu_pct_hist.append(float(self.status_resp.get('system_cpu_pct', 0.0)))
         if self.tab == 2:
             self.faults_resp = send_uds_command(sock, {'cmd': 'faults'}, timeout_s=self.timeout_s)
         elif self.tab == 3:
@@ -533,8 +738,159 @@ class _TuiState:
         else:
             self.active_idx = (self.active_idx + 1) % len(self.sockets)
         self.role = infer_role_from_path(self.current_sock)
-        self.message = f'Switched target -> {self.current_sock}'
+        self.match_ms_hist.clear()
+        self.worker_ms_hist.clear()
+        self.cpu_pct_hist.clear()
+        self.fault_scroll = 0
+        self.set_toast(f'Switched target -> {self.current_sock}')
         self.poll()
+
+
+def _render_overview_cards(stdscr, state, body_top, body_bottom, max_x, color_fn, utf8):
+    """Render two-column card dashboard on wide screens or stacked layout on narrow screens."""
+    avail_h = body_bottom - body_top
+    status = state.status_resp
+    if not isinstance(status, dict) or not status.get('ok'):
+        err = (status or {}).get('error', 'no response')
+        _draw_box(stdscr, body_top, 1, min(5, avail_h), max_x - 2, 'Connection', color_fn(3), utf8)
+        _safe_addstr(
+            stdscr, body_top + 1, 3,
+            f'Status : OFFLINE ({err})', color_fn(3, curses.A_BOLD))
+        _safe_addstr(
+            stdscr, body_top + 2, 3,
+            'Hint   : Press [Tab] to switch socket or [f] to retry')
+        return
+
+    # Left card: SLAM & Timing + Sparklines
+    slam_rows = []
+    pose = status.get('pose')
+    if isinstance(pose, list) and len(pose) >= 3:
+        deg = math.degrees(float(pose[2]))
+        slam_rows.append((
+            f'Pose     : ({pose[0]:.2f}, {pose[1]:.2f}) m  yaw {deg:.1f} deg', 0))
+    if state.role == 'mapper':
+        slam_rows.append((
+            f'Graph    : kf={status.get("num_keyframes", 0)}  '
+            f'submaps={status.get("num_finished_submaps", 0)}  '
+            f'loops={status.get("num_loop_closures", 0)} '
+            f'(G={status.get("num_global_loop_closures", 0)})', 0))
+        dropped = int(status.get('worker_dropped', 0))
+        drop_attr = color_fn(3 if dropped >= 10 else 2, curses.A_BOLD) if dropped > 0 else 0
+        slam_rows.append((
+            f'Match    : {status.get("match_cpu_ms", 0.0):.2f} ms  '
+            f'Loop: {status.get("loop_cpu_ms", 0.0):.1f} ms', 0))
+        slam_rows.append((f'Worker   : dropped={dropped}', drop_attr))
+    else:
+        st_code = status.get('state', -1)
+        st_name = LOCALIZER_STATE_NAMES.get(st_code, str(st_code))
+        st_attr = (
+            color_fn(1, curses.A_BOLD) if st_name == 'TRACKING'
+            else color_fn(2 if st_name == 'DEGRADED' else 3, curses.A_BOLD)
+        )
+        fine_on = 'ON' if status.get('fine_on') else 'OFF'
+        slam_rows.append((f'State    : {st_name}  fine={fine_on}', st_attr))
+        slam_rows.append((
+            f'Zones    : {status.get("active_zones") or "-"}  '
+            f'patch={status.get("active_patch_zone") or "-"}', 0))
+        slam_rows.append((
+            f'Timing   : match={status.get("match_cpu_ms", 0.0):.2f} ms  '
+            f'global={status.get("global_cpu_ms", 0.0):.1f} ms', 0))
+        slam_rows.append((
+            f'GyroBias : {status.get("gyro_bias", 0.0):.4f} rad/s  '
+            f'dropped={status.get("worker_dropped", 0)}', 0))
+
+    sp_match = render_sparkline(state.match_ms_hist, width=18, utf8=utf8)
+    sp_work = render_sparkline(state.worker_ms_hist, width=18, utf8=utf8)
+    slam_rows.append((f'MatchTrd : {sp_match}', color_fn(4)))
+    slam_rows.append((f'WorkTrd  : {sp_work}', color_fn(4)))
+
+    # Right card: Recording, Diagnostics & Governor Gauges
+    sys_rows = []
+    rec_on = bool(status.get('recording'))
+    rec_attr = color_fn(1, curses.A_BOLD) if rec_on else 0
+    sys_rows.append((
+        f'Record   : {"REC" if rec_on else "IDLE"}  '
+        f'scans={status.get("recorded_scans", 0)}  '
+        f'drop={status.get("recorder_dropped", 0)}', rec_attr))
+    faults_n = int(status.get('total_faults', 0))
+    f_attr = color_fn(2, curses.A_BOLD) if faults_n > 0 else 0
+    sys_rows.append((
+        f'Faults   : {faults_n}  blackbox={status.get("blackbox_dumps", 0)}', f_attr))
+    if status.get('governor_enabled'):
+        cpu = float(status.get('system_cpu_pct', 0.0))
+        temp = float(status.get('max_temp_c', 0.0))
+        cpu_attr = color_fn(3 if cpu >= 85 else (2 if cpu >= 65 else 1))
+        tmp_attr = color_fn(3 if temp >= 80 else (2 if temp >= 68 else 1))
+        sys_rows.append((
+            f'CPU      : [{render_bar(cpu / 100.0, 10, utf8)}] {cpu:5.1f}%  '
+            f'shed={status.get("shed_level", 0)}', cpu_attr))
+        sys_rows.append((
+            f'Temp     : [{render_bar(temp / 100.0, 10, utf8)}] {temp:5.1f}C  '
+            f'state={status.get("governor_state", "?")}', tmp_attr))
+        sys_rows.append((
+            f'Memory   : avail={status.get("mem_avail_mb", 0.0):.0f} MB  '
+            f'disk={status.get("disk_free_mb", 0.0):.0f} MB', 0))
+        sys_rows.append((
+            f'Load/PSI : load={status.get("loadavg_1m", 0.0):.2f}  '
+            f'psi_c={status.get("psi_cpu10", 0.0):.1f}  '
+            f'jit={status.get("jitter_ms", 0.0):.1f}ms', 0))
+        sys_rows.append((
+            f'CPUTrd   : {render_sparkline(state.cpu_pct_hist, 18, utf8)}', color_fn(4)))
+    else:
+        sys_rows.append(('Governor : disabled', 0))
+
+    if max_x >= 92 and avail_h >= 10:
+        col_w = (max_x - 3) // 2
+        card_h = min(avail_h, max(len(slam_rows), len(sys_rows)) + 2)
+        _draw_box(
+            stdscr, body_top, 1, card_h, col_w,
+            f'SLAM ({state.role.upper()})', color_fn(4), utf8)
+        for i, (txt, attr) in enumerate(slam_rows[:card_h - 2]):
+            _safe_addstr(stdscr, body_top + 1 + i, 3, txt[:col_w - 4], attr)
+
+        rx = 2 + col_w
+        rw = max_x - rx - 1
+        _draw_box(stdscr, body_top, rx, card_h, rw, 'Recording & System', color_fn(4), utf8)
+        for i, (txt, attr) in enumerate(sys_rows[:card_h - 2]):
+            _safe_addstr(stdscr, body_top + 1 + i, rx + 2, txt[:rw - 4], attr)
+    else:
+        row = body_top
+        for txt, attr in slam_rows + sys_rows:
+            if row >= body_bottom:
+                break
+            _safe_addstr(stdscr, row, 2, txt, attr)
+            row += 1
+
+
+def _render_help_overlay(stdscr, max_y, max_x, color_fn, utf8):
+    """Render centered keyboard shortcuts modal overlay."""
+    lines = [
+        '1 / 2 / 3      Switch tab (Overview / Faults / Sys-Procs)',
+        'Tab            Cycle active scan_slam UDS socket',
+        'Space          Pause / Resume auto-refresh',
+        '+ / -          Increase / Decrease refresh interval (0.2-5.0s)',
+        'f              Force immediate refresh (/proc scan on Tab 3)',
+        'v              Cycle fault severity filter (ALL/WARN+/ERROR+)',
+        'Up/Down, j/k   Scroll fault list on Tab 2',
+        'r              Toggle SLOCRAW1 recording start / stop',
+        'b              Trigger manual blackbox dump',
+        'm / a          Save global map / Save auto-aligned map',
+        's              Save binary .ssmap session',
+        'g / p          Trigger global relocalize / Set runtime params',
+        '? / h / Esc    Toggle or close this help window',
+        'q              Quit TUI',
+    ]
+    box_w = min(max_x - 4, 68)
+    box_h = min(max_y - 4, len(lines) + 3)
+    if box_w < 30 or box_h < 6:
+        return
+    top = max(1, (max_y - box_h) // 2)
+    left = max(1, (max_x - box_w) // 2)
+    for r in range(top, top + box_h):
+        _safe_addstr(stdscr, r, left, ' ' * box_w)
+    _draw_box(stdscr, top, left, box_h, box_w, 'Keyboard Shortcuts', color_fn(4), utf8)
+    for i, line in enumerate(lines[:box_h - 2]):
+        _safe_addstr(stdscr, top + 1 + i, left + 2, line[:box_w - 4])
 
 
 def _curses_main(stdscr, state):
@@ -542,6 +898,7 @@ def _curses_main(stdscr, state):
     curses.curs_set(0)
     stdscr.nodelay(True)
     stdscr.keypad(True)
+    utf8 = _supports_utf8()
 
     has_colors = curses.has_colors()
     if has_colors:
@@ -562,7 +919,7 @@ def _curses_main(stdscr, state):
 
     while True:
         now = time.monotonic()
-        if now - state.last_poll >= state.refresh_s:
+        if not state.paused and (now - state.last_poll >= state.refresh_s):
             state.poll()
 
         stdscr.erase()
@@ -570,64 +927,76 @@ def _curses_main(stdscr, state):
 
         online = bool(state.status_resp.get('ok'))
         badge = 'ONLINE' if online else 'OFFLINE'
+        pause_tag = ' [PAUSED]' if state.paused else ''
         header = (
             f' scan_slam TUI | [{state.role.upper()}] {state.current_sock} '
-            f'| {badge} | {state.refresh_s:.1f}s '
+            f'| {badge}{pause_tag} | {state.refresh_s:.1f}s '
         )
-        _safe_addstr(stdscr, 0, 0, header.ljust(max(0, max_x - 1)), curses.A_REVERSE)
+        hdr_attr = _color(1 if online else 3, curses.A_REVERSE | curses.A_BOLD)
+        _safe_addstr(stdscr, 0, 0, header.ljust(max(0, max_x - 1)), hdr_attr)
 
+        t1 = '[1] Overview' if state.tab == 1 else ' 1  Overview '
+        t2 = '[2] Faults' if state.tab == 2 else ' 2  Faults '
+        t3 = '[3] Sys-Procs' if state.tab == 3 else ' 3  Sys-Procs '
         tab_bar = (
-            f' {"[1] Overview" if state.tab == 1 else " 1  Overview "} | '
-            f'{"[2] Faults" if state.tab == 2 else " 2  Faults "} | '
-            f'{"[3] Sys-Procs" if state.tab == 3 else " 3  Sys-Procs "} | '
-            f'Nodes: {len(state.sockets)} (Tab switch)'
+            f' {t1} | {t2} | {t3} | '
+            f'Nodes: {len(state.sockets)} (Tab) | [?] Help'
         )
         _safe_addstr(stdscr, 1, 0, tab_bar, _color(4, curses.A_BOLD))
-        _safe_addstr(stdscr, 2, 0, '-' * max(0, max_x - 1))
+        sep_ch = '─' if utf8 else '-'
+        _safe_addstr(stdscr, 2, 0, sep_ch * max(0, max_x - 1))
 
         body_top = 3
         body_bottom = max(body_top + 1, max_y - 3)
         avail_rows = body_bottom - body_top
 
         if state.tab == 1:
-            lines = format_overview_lines(state.status_resp, state.role)
-            for idx, line in enumerate(lines[:avail_rows]):
-                attr = 0
-                if 'OFFLINE' in line:
-                    attr = _color(3, curses.A_BOLD)
-                elif 'REC' in line and line.startswith('Recording'):
-                    attr = _color(1, curses.A_BOLD)
-                _safe_addstr(stdscr, body_top + idx, 1, line, attr)
+            _render_overview_cards(
+                stdscr, state, body_top, body_bottom, max_x, _color, utf8)
         elif state.tab == 2:
-            rows = format_fault_lines(state.faults_resp, limit=max(1, avail_rows - 1))
+            rows = format_fault_lines(
+                state.faults_resp,
+                limit=max(1, avail_rows - 1),
+                severity_filter=state.fault_filter,
+                scroll_offset=state.fault_scroll,
+            )
             for idx, (sev, text) in enumerate(rows[:avail_rows]):
                 attr = 0
                 if sev in ('ERROR', 'CRITICAL', 'FATAL'):
                     attr = _color(3, curses.A_BOLD)
-                elif sev == 'WARN' or sev == 'WARNING':
+                elif sev in ('WARN', 'WARNING'):
                     attr = _color(2)
                 elif sev == 'HEADER':
-                    attr = curses.A_BOLD
+                    attr = _color(4, curses.A_BOLD)
                 _safe_addstr(stdscr, body_top + idx, 1, text, attr)
         else:
             proc_limit = max(2, (avail_rows - 4) // 2)
-            lines = format_sys_procs_lines(state.procs_resp, limit=proc_limit)
+            lines = format_sys_procs_lines(state.procs_resp, limit=proc_limit, utf8=utf8)
             for idx, line in enumerate(lines[:avail_rows]):
-                attr = curses.A_BOLD if line.startswith('Top ') else 0
+                attr = _color(4, curses.A_BOLD) if line.startswith('Top ') else 0
+                if '[D]' in line:
+                    attr = _color(3, curses.A_BOLD)
                 _safe_addstr(stdscr, body_top + idx, 1, line, attr)
+
+        if state.show_help:
+            _render_help_overlay(stdscr, max_y, max_x, _color, utf8)
 
         if state.role == 'mapper':
             keys_line = (
-                ' [r]Rec [b]BB [m]SaveMap [a]AlignMap [s]Session '
-                '[f]Refr [Tab]Node [1-3]Tab [q]Quit'
+                ' [r]Rec [b]BB [m]Map [a]Align [s]Sess '
+                '[Spc]Pause [+/-]Rate [v]Filt [?]Help [q]Quit'
             )
         else:
             keys_line = (
-                ' [r]Rec [b]Blackbox [g]Relocalize [p]SetParam '
-                '[f]Refresh [Tab]Node [1-3]Tab [q]Quit'
+                ' [r]Rec [b]BB [g]Reloc [p]Param '
+                '[Spc]Pause [+/-]Rate [v]Filt [?]Help [q]Quit'
             )
         _safe_addstr(stdscr, max_y - 2, 0, keys_line.ljust(max(0, max_x - 1)), curses.A_REVERSE)
-        _safe_addstr(stdscr, max_y - 1, 0, f' {state.message}')
+        toast_attr = (
+            _color(1, curses.A_BOLD) if state.message_level == 'ok'
+            else (_color(3, curses.A_BOLD) if state.message_level == 'err' else 0)
+        )
+        _safe_addstr(stdscr, max_y - 1, 0, f' {state.message}', toast_attr)
         stdscr.refresh()
 
         ch = stdscr.getch()
@@ -635,13 +1004,32 @@ def _curses_main(stdscr, state):
             time.sleep(0.05)
             continue
 
+        if state.show_help and ch in (27, ord('?'), ord('h'), ord('H'), ord('q')):
+            state.show_help = False
+            continue
         if ch in (ord('q'), ord('Q')):
             break
-        if ch == ord('1'):
+        if ch in (ord('?'), ord('h'), ord('H')):
+            state.show_help = not state.show_help
+        elif ch == ord(' '):
+            state.paused = not state.paused
+            state.set_toast('Paused auto-refresh.' if state.paused else 'Resumed auto-refresh.')
+        elif ch in (ord('+'), ord('=')):
+            state.adjust_refresh(0.2)
+        elif ch in (ord('-'), ord('_')):
+            state.adjust_refresh(-0.2)
+        elif ch in (ord('v'), ord('V')):
+            state.cycle_fault_filter()
+        elif ch in (curses.KEY_DOWN, ord('j')) and state.tab == 2:
+            state.fault_scroll += 1
+        elif ch in (curses.KEY_UP, ord('k')) and state.tab == 2:
+            state.fault_scroll = max(0, state.fault_scroll - 1)
+        elif ch == ord('1'):
             state.tab = 1
             state.poll()
         elif ch == ord('2'):
             state.tab = 2
+            state.fault_scroll = 0
             state.poll()
         elif ch == ord('3'):
             state.tab = 3
@@ -650,15 +1038,15 @@ def _curses_main(stdscr, state):
             state.switch_socket()
         elif ch in (ord('f'), ord('F')):
             state.poll(force_procs_refresh=(state.tab == 3))
-            state.message = 'Refreshed.'
+            state.set_toast('Refreshed.', 'ok')
         elif ch in (ord('r'), ord('R')):
             if state.status_resp.get('recording'):
                 resp = send_uds_command(
                     state.current_sock, {'cmd': 'record_stop'}, timeout_s=state.timeout_s)
-                state.message = (
-                    'Recording stopped.' if resp.get('ok')
-                    else f'record_stop failed: {resp.get("error")}'
-                )
+                if resp.get('ok'):
+                    state.set_toast('Recording stopped.', 'ok')
+                else:
+                    state.set_toast(f'record_stop failed: {resp.get("error")}', 'err')
             else:
                 def_out = default_output_path('record', role=state.role)
                 out_path = _prompt_curses_input(stdscr, 'Record path', def_out)
@@ -666,20 +1054,20 @@ def _curses_main(stdscr, state):
                     state.current_sock,
                     {'cmd': 'record_start', 'out': out_path, 'max_mb': 0.0, 'max_files': 5},
                     timeout_s=state.timeout_s)
-                state.message = (
-                    f'Recording -> {out_path}' if resp.get('ok')
-                    else f'record_start failed: {resp.get("error")}'
-                )
+                if resp.get('ok'):
+                    state.set_toast(f'Recording -> {out_path}', 'ok')
+                else:
+                    state.set_toast(f'record_start failed: {resp.get("error")}', 'err')
             state.poll()
         elif ch in (ord('b'), ord('B')):
             detail = _prompt_curses_input(stdscr, 'Blackbox detail', 'tui_manual')
             resp = send_uds_command(
                 state.current_sock, {'cmd': 'blackbox_trigger', 'detail': detail},
                 timeout_s=state.timeout_s)
-            state.message = (
-                f'Blackbox triggered ({detail}).' if resp.get('ok')
-                else f'blackbox_trigger failed: {resp.get("error")}'
-            )
+            if resp.get('ok'):
+                state.set_toast(f'Blackbox triggered ({detail}).', 'ok')
+            else:
+                state.set_toast(f'blackbox_trigger failed: {resp.get("error")}', 'err')
             state.poll()
         elif ch in (ord('m'), ord('M'), ord('a'), ord('A')):
             do_align = ch in (ord('a'), ord('A'))
@@ -692,10 +1080,10 @@ def _curses_main(stdscr, state):
             resp = send_uds_command(
                 state.current_sock, req, timeout_s=max(state.timeout_s, 30.0))
             tag = 'aligned map' if do_align else 'map'
-            state.message = (
-                f'Saved {tag} -> {out_path}.pgm/.yaml' if resp.get('ok')
-                else f'save_map failed: {resp.get("error")}'
-            )
+            if resp.get('ok'):
+                state.set_toast(f'Saved {tag} -> {out_path}.pgm/.yaml', 'ok')
+            else:
+                state.set_toast(f'save_map failed: {resp.get("error")}', 'err')
             state.poll()
         elif ch in (ord('s'), ord('S')):
             def_out = default_output_path('session', role=state.role)
@@ -703,18 +1091,18 @@ def _curses_main(stdscr, state):
             resp = send_uds_command(
                 state.current_sock, {'cmd': 'save_session', 'out': out_path},
                 timeout_s=max(state.timeout_s, 30.0))
-            state.message = (
-                f'Saved session -> {out_path}' if resp.get('ok')
-                else f'save_session failed: {resp.get("error")}'
-            )
+            if resp.get('ok'):
+                state.set_toast(f'Saved session -> {out_path}', 'ok')
+            else:
+                state.set_toast(f'save_session failed: {resp.get("error")}', 'err')
             state.poll()
         elif ch in (ord('g'), ord('G')):
             resp = send_uds_command(
                 state.current_sock, {'cmd': 'relocalize'}, timeout_s=state.timeout_s)
-            state.message = (
-                'Relocalization requested.' if resp.get('ok')
-                else f'relocalize failed: {resp.get("error")}'
-            )
+            if resp.get('ok'):
+                state.set_toast('Relocalization requested.', 'ok')
+            else:
+                state.set_toast(f'relocalize failed: {resp.get("error")}', 'err')
             state.poll()
         elif ch in (ord('p'), ord('P')):
             raw = _prompt_curses_input(stdscr, 'Set params (key=val ...)', '')
@@ -724,12 +1112,12 @@ def _curses_main(stdscr, state):
                     payload['cmd'] = 'set_param'
                     resp = send_uds_command(
                         state.current_sock, payload, timeout_s=state.timeout_s)
-                    state.message = (
-                        f'Updated params: {raw}' if resp.get('ok')
-                        else f'set_param failed: {resp.get("error")}'
-                    )
+                    if resp.get('ok'):
+                        state.set_toast(f'Updated params: {raw}', 'ok')
+                    else:
+                        state.set_toast(f'set_param failed: {resp.get("error")}', 'err')
                 except ValueError as exc:
-                    state.message = f'Invalid params: {exc}'
+                    state.set_toast(f'Invalid params: {exc}', 'err')
                 state.poll()
 
 
@@ -867,14 +1255,21 @@ def build_parser():
     p.add_argument('--timeout', type=float, default=5.0, help='Socket timeout in seconds')
     p.add_argument(
         '--refresh', type=float, default=1.0,
-        help='TUI refresh interval in seconds (default: 1.0)')
+        help='TUI / watch refresh interval in seconds (default: 1.0)')
     p.add_argument(
         '--plain', action='store_true',
         help='Use plain numbered text menu instead of curses TUI')
+    p.add_argument(
+        '-P', '--pretty', action='store_true',
+        help='Format one-shot CLI output as human-readable panels instead of raw JSON')
+    p.add_argument(
+        '-w', '--watch', action='store_true',
+        help='Continuously poll status/faults/sys-procs at --refresh interval')
 
     sub = p.add_subparsers(dest='action')
 
     sub.add_parser('tui', help='Launch interactive TUI dashboard (default when no action given)')
+    sub.add_parser('nodes', help='List discovered scan_slam UDS sockets and live status')
     sub.add_parser('status', help='Query live diagnostics JSON')
 
     sp_set = sub.add_parser('set-param', help='Hot-update runtime parameters from JSON object')
@@ -943,6 +1338,25 @@ def main(argv=None):
     """CLI entry point: launch TUI when no subcommand is given, else execute one-shot command."""
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.action == 'nodes':
+        sockets = discover_sockets()
+        rows = format_nodes_table(sockets, timeout_s=min(args.timeout, 1.5))
+        if args.pretty:
+            if not rows:
+                print('No active scan_slam UDS sockets found.')
+            else:
+                for row in rows:
+                    st = 'ONLINE' if row['online'] else 'OFFLINE'
+                    rec = ' REC' if row['recording'] else ''
+                    print(
+                        f'[{row["role"].upper():<9}] {st:<7}{rec}  '
+                        f'faults={row["faults"]:<4}  {row["socket"]}'
+                    )
+        else:
+            print(json.dumps({'ok': True, 'nodes': rows}, indent=2, ensure_ascii=False))
+        return 0
+
     sock_path = resolve_socket(args.sock, target=args.target)
 
     if args.action is None or args.action == 'tui':
@@ -960,10 +1374,35 @@ def main(argv=None):
         print(json.dumps({'ok': False, 'error': str(exc)}, indent=2, ensure_ascii=False))
         return 2
 
-    resp = send_uds_command(sock_path, payload, timeout_s=args.timeout)
-    if 'out' in payload and isinstance(resp, dict) and 'out' not in resp and resp.get('ok'):
-        resp['out'] = payload['out']
-    print(json.dumps(resp, indent=2, ensure_ascii=False))
+    def _run_once():
+        """Execute one UDS request and print formatted output."""
+        resp = send_uds_command(sock_path, payload, timeout_s=args.timeout)
+        if 'out' in payload and isinstance(resp, dict) and 'out' not in resp and resp.get('ok'):
+            resp['out'] = payload['out']
+        live_role = infer_role_from_status(resp, sock_path) if args.action == 'status' else role
+        if args.pretty or args.watch:
+            print(format_pretty_response(
+                args.action, resp, role=live_role,
+                color=_supports_ansi(), utf8=_supports_utf8()))
+        else:
+            print(json.dumps(resp, indent=2, ensure_ascii=False))
+        return resp
+
+    if args.watch and args.action in ('status', 'faults', 'sys-procs'):
+        interval = max(0.2, args.refresh)
+        try:
+            while True:
+                if _supports_ansi():
+                    sys.stdout.write('\033[2J\033[H')
+                ts = datetime.now().strftime('%H:%M:%S')
+                print(f'[{ts}] Watching {args.action} on {sock_path} (every {interval:.1f}s)')
+                _run_once()
+                sys.stdout.flush()
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            return 0
+
+    resp = _run_once()
     return 0 if resp.get('ok', False) else 1
 
 
