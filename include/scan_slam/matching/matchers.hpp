@@ -161,6 +161,12 @@ GlobalResult global_correlative(
 // 按扫描有效量程 p90 与似然场平滑尺度 σ 物理推导全局粗搜自适应角步长 ∈ [0.75°, 3.0°]
 double compute_adaptive_ang_step(const MapField & field, const Scan & scan);
 
+// 局部窗口分支定界相关性搜索（复用 MapField 滑窗最大值金字塔 + uint8 LUT + 下界剪枝）
+MatchResult windowed_correlative_bnb(
+  const MapField & field, const Pose2 & prior,
+  const Scan & scan, const MatchOptions & opt,
+  double min_score_floor = 0.0);
+
 // 四态物理波束评估结果（基于精确 SDF 球面跳跃追踪）：
 //   1) STATIC_HIT    : 射线经自由空间命中真实墙面
 //   2) Z_SHORT       : 自由空间内提前截断的新增动态遮挡（从有效静态内点分母中合理扣除）

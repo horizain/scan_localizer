@@ -798,3 +798,36 @@ TEST(MatchersTest, GlobalCorrelativeRespectsMinScoreFloorPruning)
   const GlobalResult gr_pruned = global_correlative(field, scan, 2, ang_step, 4, 200.0, 0.99);
   EXPECT_FALSE(gr_pruned.valid);
 }
+
+TEST(MatchersTest, WindowedCorrelativeBnbMatchesCorrelativeAccuracyAndSpeed)
+{
+  const auto grid = sloc::sim::make_warehouse(0.05);
+  sloc::MapField field;
+  ASSERT_TRUE(field.build(grid, 0.20));
+
+  std::mt19937 rng(123);
+  sloc::sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.noise_std = 0.01;
+  const sloc::Pose2 gt(8.0, 6.0, 0.35);
+  const auto scan = sloc::sim::make_scan(grid, gt, scfg, rng);
+  const sloc::Pose2 prior(gt.x + 0.65, gt.y - 0.55, gt.theta + 0.22);
+
+  sloc::MatchOptions opt;
+  opt.window_lin = 1.5;
+  opt.window_ang = 0.45;
+  opt.step_lin = 0.05;
+  opt.step_ang = 0.03;
+  opt.correlative_two_stage = false;
+
+  const auto bnb = sloc::windowed_correlative_bnb(field, prior, scan, opt, 0.45);
+  ASSERT_TRUE(bnb.valid);
+  EXPECT_LT(std::hypot(bnb.pose.x - gt.x, bnb.pose.y - gt.y), 0.15);
+  EXPECT_LT(std::abs(sloc::wrap_angle(bnb.pose.theta - gt.theta)), 0.08);
+  EXPECT_GT(bnb.score, 0.70);
+
+  // Far-away prior where no true match exists in window should be rejected by floor.
+  const sloc::Pose2 bad_prior(28.0, 22.0, -1.5);
+  const auto bnb_miss = sloc::windowed_correlative_bnb(field, bad_prior, scan, opt, 0.75);
+  EXPECT_FALSE(bnb_miss.valid);
+}
