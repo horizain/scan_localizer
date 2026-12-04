@@ -51,7 +51,7 @@ struct MapperAutoRecordConfig
   bool enabled{true};  // 建图默认开启 SLOCRAW1 无损自动录制（可置 false 关闭）
   std::string output_dir{"/tmp/scan_mapper_recordings"};
   std::size_t max_files{5u};      // 目录内最多保留最近 N 个数据包（0=不限制）
-  std::size_t max_file_mb{128u};  // 单文件轮转上限 (MB, 0=不按大小切分)
+  std::size_t max_file_mb{0u};    // 单文件轮转上限 (MB, 0=建图期不按大小切分)
   std::size_t max_total_mb{512u};  // 目录总容量上限 (MB, 0=不限制)
   bool compress_rotated{true};    // 轮转旧分片自动后台 gzip 压缩（需 ZLIB）
 };

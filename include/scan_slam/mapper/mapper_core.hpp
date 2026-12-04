@@ -393,6 +393,7 @@ public:
 
   // 触发一次全局位姿图优化并同步当前位姿
   PoseGraphStats optimizeGraph();
+  int detectAndAddLoopClosures(int kf_id, bool allow_global_fallback);
 
   // 按曼哈顿主墙轴刚性旋转位姿图与当前位姿使地图横平竖直（返回旋转角 rad）
   double alignToDominantWallAxis();
@@ -476,7 +477,6 @@ private:
 
   Scan preprocessScan(const Scan & raw_scan) const;
   bool shouldInsertKeyframe(const Pose2 & pose) const;
-  int detectAndAddLoopClosures(int kf_id, bool allow_global_fallback);
   void enforceLoopFieldLru(int keep_submap_id = -1);
   void pruneStaleSubmapsIfNeeded();
   void rebuildSubmapSpatialHash();

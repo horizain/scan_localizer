@@ -549,6 +549,14 @@ bool MapperPipeline::wait_async_idle(int timeout_ms)
       "wait_async_idle timed out"), true);
   }
   (void)drain_and_apply_async_loops_locked();
+  // 若在线阶段存在异步闭环任务被丢弃，在收尾阶段对末帧执行一次同步闭环补检
+  if (cfg_.core.enable_loop_closure &&
+    loop_worker_.dropped_count() > 0u &&
+    core_.numKeyframes() > 0u)
+  {
+    const int last_kf_id = static_cast<int>(core_.numKeyframes() - 1u);
+    (void)core_.detectAndAddLoopClosures(last_kf_id, true);
+  }
   if (core_.numLoopClosures() > 0u) {
     const PoseGraphStats stats = core_.optimizeGraph();
     if (!stats.converged) {

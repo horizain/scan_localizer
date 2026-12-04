@@ -153,6 +153,41 @@ bool MapperCore::buildLoopJob(
   out = LoopJob{};
   out.kf_id = kf_id;
   out.scan = keyframes_[static_cast<std::size_t>(kf_id)].scan.toScan();
+  // 高点数雷达（如 ~2000 束）在闭环宽窗匹配与射线可见性评测中按均匀步长限幅至 ~540 束，
+  // 保持全向角分辨率 (~0.67°) 的同时避免后台 smap_loop 在大子图场景下超时与丢任务。
+  constexpr std::size_t kMaxLoopScanPoints = 540u;
+  if (out.scan.points.size() > kMaxLoopScanPoints) {
+    const std::size_t n = out.scan.points.size();
+    const std::size_t stride = (n + kMaxLoopScanPoints - 1u) / kMaxLoopScanPoints;
+    const bool has_org = (out.scan.origins.size() == n);
+    const bool has_int = (out.scan.intensities.size() == n);
+    const bool has_sid = (out.scan.sensor_ids.size() == n);
+    Scan sub;
+    const std::size_t cap = (n + stride - 1u) / stride;
+    sub.points.reserve(cap);
+    if (has_org) {
+      sub.origins.reserve(cap);
+    }
+    if (has_int) {
+      sub.intensities.reserve(cap);
+    }
+    if (has_sid) {
+      sub.sensor_ids.reserve(cap);
+    }
+    for (std::size_t i = 0; i < n; i += stride) {
+      sub.points.push_back(out.scan.points[i]);
+      if (has_org) {
+        sub.origins.push_back(out.scan.origins[i]);
+      }
+      if (has_int) {
+        sub.intensities.push_back(out.scan.intensities[i]);
+      }
+      if (has_sid) {
+        sub.sensor_ids.push_back(out.scan.sensor_ids[i]);
+      }
+    }
+    out.scan = std::move(sub);
+  }
   const ScanDescriptor query_desc = computeScanDescriptor(out.scan);
   ScanDescriptor query_bev_desc{};
   bool has_query_bev = false;

@@ -155,6 +155,125 @@ class TestInspectRecording(unittest.TestCase):
             self.assertAlmostEqual(diff['pos_diff_max_m'], 0.10, places=2)
             self.assertGreater(diff['replayed_mean_score'], diff['online_mean_score'])
 
+    def test_sensor_health_attribution(self) -> None:
+        """Verify straight yaw drift, time-sync lag, and system hints in sensor_health."""
+        scans = []
+        mres = []
+        odom_x = 0.0
+        pose_x = 0.0
+        pose_th = 0.0
+        for i in range(250):
+            t = 100.0 + i * 0.1
+            scans.append({
+                'stamp_s': t,
+                'have_odom': True,
+                'odom_x': odom_x,
+                'odom_y': 0.0,
+                'odom_theta': 0.0,
+                'has_rel_times': False,
+                'has_intensities': False,
+                'has_origins': False,
+                'has_sensor_ids': False,
+            })
+            mres.append({
+                'stamp_s': t,
+                'pose_x': pose_x,
+                'pose_y': 0.0,
+                'pose_theta': pose_th,
+                'm2o_x': 0.0,
+                'm2o_y': 0.0,
+                'm2o_theta': 0.0,
+                'match_score': 0.8,
+                'match_inlier_ratio': 0.95,
+                'known_overlap_ratio': 1.0,
+                'match_cpu_ms': 3.0,
+                'gyro_bias': 0.0,
+                'keyframe_id': i,
+                'num_keyframes': i + 1,
+                'num_finished_submaps': 1,
+                'num_loop_closures': 0,
+                'new_loop_closures': 0,
+                'consecutive_match_failures': 0,
+                'fault_flags': 0,
+                'keyframe_inserted': True,
+                'match_accepted': True,
+                'map_write_allowed': True,
+            })
+            odom_x += 0.05
+            pose_x += 0.05
+            pose_th += 0.000026
+
+        rec = {
+            'scans': scans,
+            'odoms': [],
+            'imus': [],
+            'mapper_results': mres,
+            'localizer_results': [],
+            'faults': [],
+            'sys_stats': [{
+                'stamp_s': 110.0,
+                'rss_mb': 500.0,
+                'match_cpu_ms': 3.0,
+                'worker_cpu_ms': 1500.0,
+                'queue_depth': 120,
+                'recorder_dropped': 0,
+                'worker_dropped': 15,
+                'total_faults': 0,
+                'system_cpu_pct': 40.0,
+                'max_temp_c': 50.0,
+                'governor_state': 0,
+                'shed_level': 0,
+                'iowait_pct': 0.0,
+                'cpu_freq_ratio': 1.0,
+                'psi_cpu_some10': 0.0,
+                'psi_mem_some10': 0.0,
+                'psi_io_some10': 0.0,
+                'mem_available_mb': 1500.0,
+                'swap_used_mb': 0.0,
+                'wakeup_jitter_ms': 0.0,
+                'clock_jump_ms': 0.0,
+                'd_state_count': 0,
+            }],
+            'sys_proc_snapshots': [],
+            'metas': {},
+            'crc_errors': 0,
+            'truncated_tail': False,
+        }
+        sh = ir.build_sensor_health(rec)
+        self.assertEqual(sh['odom_embedded_frames'], 250)
+        self.assertIsNotNone(sh['straight_yaw_drift_deg_per_100m'])
+        self.assertGreater(abs(sh['straight_yaw_drift_deg_per_100m']), 2.0)
+        self.assertIn('ODOM_STRAIGHT_YAW_BIAS', sh['attribution_hints'])
+        self.assertIn('LOOP_WORKER_SATURATED', sh['attribution_hints'])
+        self.assertIn('RECORDER_ROTATION_SPIKE', sh['attribution_hints'])
+
+        lag_scans = []
+        lag_mres = []
+        w_prof = [0.0, 0.2, 0.5, 0.8, 0.5, 0.0, -0.4, -0.8, -0.4, 0.0] * 4
+        s_th = 0.0
+        o_th = 0.0
+        for i, w in enumerate(w_prof):
+            t = 200.0 + i * 0.1
+            w_lag = w_prof[i - 1] if i > 0 else 0.0
+            s_th += w * 0.1
+            o_th += w_lag * 0.1
+            lag_scans.append({
+                'stamp_s': t, 'have_odom': True,
+                'odom_x': 0.0, 'odom_y': 0.0, 'odom_theta': o_th,
+            })
+            lag_mres.append({
+                'stamp_s': t, 'pose_x': 0.0, 'pose_y': 0.0, 'pose_theta': s_th,
+                'm2o_x': 0.0, 'm2o_y': 0.0, 'm2o_theta': 0.0,
+                'new_loop_closures': 0, 'gyro_bias': 0.0,
+            })
+        sh_lag = ir.build_sensor_health({
+            'scans': lag_scans, 'odoms': [], 'imus': [],
+            'mapper_results': lag_mres, 'localizer_results': [],
+            'faults': [], 'sys_stats': [], 'sys_proc_snapshots': [],
+        })
+        self.assertEqual(sh_lag['time_sync_lag_frames'], 1)
+        self.assertIn('TIME_SYNC_LAG', sh_lag['attribution_hints'])
+
 
 if __name__ == '__main__':
     unittest.main()
