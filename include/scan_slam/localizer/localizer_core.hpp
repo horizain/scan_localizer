@@ -235,6 +235,13 @@ private:
   void compute_motion_delta(
     Pose2 & delta, bool & imu_used, double & dt_imu,
     double * raw_odom_dyaw_out = nullptr, double * raw_imu_dyaw_out = nullptr);
+  MatchOptions build_adaptive_match_options(
+    bool odom_jump, bool imu_used, double dt_imu,
+    double raw_dtrans, double raw_drot, const Cov4 & P4_pred) const;
+  void check_imu_scale_anomaly(
+    double prev_theta, double matched_theta, double raw_imu_dyaw,
+    double dt_imu, double raw_odom_dyaw, double inlier_ratio,
+    Cov4 & P4_pred, FrameDiagnostics & diag);
   bool handle_recovery_scan(const Scan & active_scan, CoreOutput & out);
   bool try_promote_hypotheses(
     const Scan & scan, const Pose2 & motion_delta, CoreOutput & out);
