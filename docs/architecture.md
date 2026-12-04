@@ -1,6 +1,12 @@
 # scan_slam 架构与长期维护指南
 
-本文档面向长期维护者，聚焦**模块依赖边界、多线程锁序约定、二进制格式兼容规范**与 **CI 质量门禁**。日常部署与调参请参见根目录 `README.md`。
+本文档面向长期维护者，聚焦**模块依赖边界、多线程锁序约定、二进制格式兼容规范**与 **CI 质量门禁**。日常部署、调参与现场运维请参见：
+- 根目录 [README.md](../README.md)
+- [CLI / TUI 现场运维与控制手册](cli_tui_guide.md)
+- [分层配置、Launch 启动与嵌入式部署指南](configuration_and_deployment.md)
+- [离线诊断、标定与 1:1 复现工具链指南](tools_and_diagnostics.md)
+
+![scan_slam 系统分层架构与运维观测闭环](images/system_architecture.png)
 
 ---
 
