@@ -102,6 +102,7 @@ enum class FaultCode : std::uint16_t
   kLocEkfUpdateClamped = 121,
   kLocEkfSolveFailed = 122,
   kLocOdomJumpFallback = 123,
+  kLocImuScaleAnomaly = 124,
 
   // ---- 建图全链路 (200..299) ----
   kMapMatchFailed = 200,
@@ -202,6 +203,7 @@ inline const char * fault_code_name(FaultCode code)
     case FaultCode::kLocEkfUpdateClamped: return "LOC_EKF_UPDATE_CLAMPED";
     case FaultCode::kLocEkfSolveFailed: return "LOC_EKF_SOLVE_FAILED";
     case FaultCode::kLocOdomJumpFallback: return "LOC_ODOM_JUMP_FALLBACK";
+    case FaultCode::kLocImuScaleAnomaly: return "LOC_IMU_SCALE_ANOMALY";
     case FaultCode::kMapMatchFailed: return "MAP_MATCH_FAILED";
     case FaultCode::kMapMatchLowScore: return "MAP_MATCH_LOW_SCORE";
     case FaultCode::kMapMatchLowInlier: return "MAP_MATCH_LOW_INLIER";

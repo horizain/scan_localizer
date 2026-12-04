@@ -295,31 +295,45 @@ Pose2 LocalizerCore::map_to_odom() const
 }
 
 void LocalizerCore::compute_motion_delta(
-  Pose2 & delta, bool & imu_used, double & dt_imu)
+  Pose2 & delta, bool & imu_used, double & dt_imu,
+  double * raw_odom_dyaw_out, double * raw_imu_dyaw_out)
 {
   delta = Pose2{};
   imu_used = false;
   dt_imu = 0.0;
+  double raw_odom_dyaw = 0.0;
+  double raw_imu_dyaw = 0.0;
 
   if (has_odom_) {
     const Pose2 odom_now = last_odom_;
     if (first_fix_ || !hypotheses_.empty()) {
       delta = odom_at_last_scan_.inverse() * odom_now;
+      raw_odom_dyaw = delta.theta;
     }
     odom_at_last_scan_ = odom_now;
   }
 
   if (cfg_.use_imu_yaw && has_imu_ && !imu_consumed_) {
     const double dth_raw = wrap_angle(imu_yaw_ - imu_yaw_at_last_scan_);
-    dt_imu = imu_dt_accum_;
-    const double dth_corr = (dt_imu > 0.0) ?
-      wrap_angle(dth_raw - gyro_bias_ * dt_imu) :
-      dth_raw;
-    delta.theta = dth_corr;
+    raw_imu_dyaw = dth_raw;
+    const double step_dt = imu_dt_accum_;
     imu_yaw_at_last_scan_ = imu_yaw_;
     imu_dt_accum_ = 0.0;
     imu_consumed_ = true;
-    imu_used = true;
+    if (!imu_scale_guard_.tripped()) {
+      dt_imu = step_dt;
+      const double dth_corr = (dt_imu > 0.0) ?
+        wrap_angle(dth_raw - gyro_bias_ * dt_imu) :
+        dth_raw;
+      delta.theta = dth_corr;
+      imu_used = true;
+    }
+  }
+  if (raw_odom_dyaw_out != nullptr) {
+    *raw_odom_dyaw_out = raw_odom_dyaw;
+  }
+  if (raw_imu_dyaw_out != nullptr) {
+    *raw_imu_dyaw_out = raw_imu_dyaw;
   }
 }
 
@@ -345,6 +359,95 @@ void clamp_cov_upper_spd(Cov4 & P, const CoreConfig & cfg)
 }
 
 }  // namespace
+
+MatchOptions LocalizerCore::build_adaptive_match_options(
+  bool odom_jump, bool imu_used, double dt_imu,
+  double raw_dtrans, double raw_drot, const Cov4 & P4_pred) const
+{
+  MatchOptions active_opt = cfg_.match_opt;
+  const double base_wlin = cfg_.match_opt.window_lin;
+  const double base_wang = cfg_.match_opt.window_ang;
+  if (odom_jump) {
+    if (cfg_.adaptive_window && state_ == LocState::TRACKING && reject_streak_ == 0) {
+      const double nq_t = raw_dtrans * cfg_.odom_trans_var_per_m +
+        raw_drot * cfg_.odom_trans_var_per_rad;
+      const double nq_r = raw_dtrans * cfg_.odom_rot_var_per_m +
+        raw_drot * (imu_used ? cfg_.imu_rot_var_per_rad : cfg_.odom_rot_var_per_rad) +
+        ((imu_used && dt_imu > 0.0) ? dt_imu * cfg_.imu_rot_var_per_rad : 0.0);
+      const double base_p_var = std::max(0.0, std::max(P4_(0, 0), P4_(1, 1)));
+      const double base_a_var = std::max(0.0, P4_(2, 2));
+      const double n_pos_std = std::sqrt(
+        std::max(
+          cfg_.min_pred_trans_var,
+          base_p_var + nq_t + raw_dtrans * raw_dtrans * base_a_var));
+      const double n_ang_std = std::sqrt(
+        std::max(cfg_.min_pred_rot_var, base_a_var + nq_r));
+      active_opt.window_lin = std::clamp(
+        3.5 * n_pos_std + 0.03, std::max(0.06, 0.55 * base_wlin), base_wlin);
+      active_opt.window_ang = std::clamp(
+        3.5 * n_ang_std + 0.02, std::max(0.04, 0.55 * base_wang), base_wang);
+    }
+  } else if (cfg_.adaptive_window) {
+    const double pos_std = std::sqrt(
+      std::max(0.0, std::max(P4_pred(0, 0), P4_pred(1, 1))));
+    const double ang_std = std::sqrt(std::max(0.0, P4_pred(2, 2)));
+    if (state_ == LocState::TRACKING && reject_streak_ == 0) {
+      if (has_odom_) {
+        active_opt.window_lin = std::clamp(
+          3.5 * pos_std + 0.03, std::max(0.06, 0.55 * base_wlin), base_wlin);
+        active_opt.window_ang = std::clamp(
+          3.5 * ang_std + 0.02, std::max(0.04, 0.55 * base_wang), base_wang);
+      }
+    } else {
+      const double streak_scale = 1.0 + 0.25 * std::min(reject_streak_, 8);
+      const double max_wlin = std::min(0.50, std::max(base_wlin, 3.0 * base_wlin));
+      const double max_wang = std::min(0.45, std::max(base_wang, 3.0 * base_wang));
+      active_opt.window_lin = std::clamp(
+        std::max(3.5 * pos_std + 0.05, streak_scale * base_wlin), base_wlin, max_wlin);
+      active_opt.window_ang = std::clamp(
+        std::max(3.5 * ang_std + 0.04, streak_scale * base_wang), base_wang, max_wang);
+      constexpr double kMaxWideStepLin = 0.06;
+      constexpr double kMaxWideStepAng = 0.04;
+      if (active_opt.window_lin > 0.25 && cfg_.match_opt.step_lin > 0.0) {
+        active_opt.step_lin = std::clamp(
+          active_opt.window_lin / 10.0,
+          cfg_.match_opt.step_lin,
+          std::max(cfg_.match_opt.step_lin, kMaxWideStepLin));
+      }
+      if (active_opt.window_ang > 0.15 && cfg_.match_opt.step_ang > 0.0) {
+        active_opt.step_ang = std::clamp(
+          active_opt.window_ang / 15.0,
+          cfg_.match_opt.step_ang,
+          std::max(cfg_.match_opt.step_ang, kMaxWideStepAng));
+      }
+    }
+  }
+  return active_opt;
+}
+
+void LocalizerCore::check_imu_scale_anomaly(
+  double prev_theta, double matched_theta, double raw_imu_dyaw,
+  double dt_imu, double raw_odom_dyaw, double inlier_ratio,
+  Cov4 & P4_pred, FrameDiagnostics & diag)
+{
+  if (!cfg_.enable_imu_scale_guard || imu_scale_guard_.tripped()) {
+    return;
+  }
+  const double scan_dyaw = wrap_angle(matched_theta - prev_theta);
+  if (imu_scale_guard_.evaluate(
+      scan_dyaw, raw_imu_dyaw, dt_imu, gyro_bias_,
+      has_odom_, raw_odom_dyaw, inlier_ratio))
+  {
+    gyro_bias_ = 0.0;
+    P4_.row(3).setZero();
+    P4_.col(3).setZero();
+    P4_(3, 3) = cfg_.gyro_bias_init_var;
+    P4_pred.row(3).setZero();
+    P4_pred.col(3).setZero();
+    P4_pred(3, 3) = cfg_.gyro_bias_init_var;
+    diag.imu_scale_anomaly = true;
+  }
+}
 
 CoreOutput LocalizerCore::on_scan(const Scan & scan)
 {
@@ -391,7 +494,9 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   Pose2 delta{};
   bool imu_used = false;
   double dt_imu = 0.0;
-  compute_motion_delta(delta, imu_used, dt_imu);
+  double raw_odom_dyaw = 0.0;
+  double raw_imu_dyaw = 0.0;
+  compute_motion_delta(delta, imu_used, dt_imu, &raw_odom_dyaw, &raw_imu_dyaw);
 
   // /odom 瞬时跳变/断流突变防护：单周期增量超过物理合理上限时，
   // 保留里程计先验以兼容真实长步长/断流位移，但自动膨胀过程噪声、放宽搜窗，
@@ -516,56 +621,10 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
           opt.window_ang / 15.0, base.step_ang, std::max(base.step_ang, kMaxWideStepAng));
       }
     };
-  MatchOptions active_opt = cfg_.match_opt;
+  MatchOptions active_opt = build_adaptive_match_options(
+    odom_jump, imu_used, dt_imu, raw_dtrans, raw_drot, P4_pred);
   const double base_wlin = cfg_.match_opt.window_lin;
   const double base_wang = cfg_.match_opt.window_ang;
-  if (odom_jump) {
-    // 两段式跳变试探（先窄后宽）：先用常规窗口快速试探 pred，
-    // 真实长步长/低频扫描且里程计准确时一次窄窗即可高置信命中，避免每帧扩窗拖垮实时性；
-    // 仅当窄窗未达高置信门槛时，再扩窗重搜 pred 并在必要时回退至静止先验 last_pose_。
-    if (cfg_.adaptive_window && state_ == LocState::TRACKING && reject_streak_ == 0) {
-      const double nq_t = raw_dtrans * cfg_.odom_trans_var_per_m +
-        raw_drot * cfg_.odom_trans_var_per_rad;
-      const double nq_r = raw_dtrans * cfg_.odom_rot_var_per_m +
-        raw_drot * (imu_used ? cfg_.imu_rot_var_per_rad : cfg_.odom_rot_var_per_rad) +
-        ((imu_used && dt_imu > 0.0) ? dt_imu * cfg_.imu_rot_var_per_rad : 0.0);
-      const double base_p_var = std::max(0.0, std::max(P4_(0, 0), P4_(1, 1)));
-      const double base_a_var = std::max(0.0, P4_(2, 2));
-      const double n_pos_std = std::sqrt(
-        std::max(
-          cfg_.min_pred_trans_var,
-          base_p_var + nq_t + raw_dtrans * raw_dtrans * base_a_var));
-      const double n_ang_std = std::sqrt(
-        std::max(cfg_.min_pred_rot_var, base_a_var + nq_r));
-      active_opt.window_lin = std::clamp(
-        3.5 * n_pos_std + 0.03, std::max(0.06, 0.55 * base_wlin), base_wlin);
-      active_opt.window_ang = std::clamp(
-        3.5 * n_ang_std + 0.02, std::max(0.04, 0.55 * base_wang), base_wang);
-    }
-  } else if (cfg_.adaptive_window) {
-    const double pos_std = std::sqrt(
-      std::max(0.0, std::max(P4_pred(0, 0), P4_pred(1, 1))));
-    const double ang_std = std::sqrt(std::max(0.0, P4_pred(2, 2)));
-    if (state_ == LocState::TRACKING && reject_streak_ == 0) {
-      if (has_odom_) {
-        active_opt.window_lin = std::clamp(
-          3.5 * pos_std + 0.03, std::max(0.06, 0.55 * base_wlin), base_wlin);
-        active_opt.window_ang = std::clamp(
-          3.5 * ang_std + 0.02, std::max(0.04, 0.55 * base_wang), base_wang);
-      }
-    } else {
-      // 连续拒帧或 DEGRADED 时，除先验协方差外还按拒帧数渐进扩窗（最高 3x / 0.50m），
-      // 避免默认低过程噪声下大转弯/滑移超出基础搜窗后 pos_std 几乎不增长导致失锁。
-      const double streak_scale = 1.0 + 0.25 * std::min(reject_streak_, 8);
-      const double max_wlin = std::min(0.50, std::max(base_wlin, 3.0 * base_wlin));
-      const double max_wang = std::min(0.45, std::max(base_wang, 3.0 * base_wang));
-      active_opt.window_lin = std::clamp(
-        std::max(3.5 * pos_std + 0.05, streak_scale * base_wlin), base_wlin, max_wlin);
-      active_opt.window_ang = std::clamp(
-        std::max(3.5 * ang_std + 0.04, streak_scale * base_wang), base_wang, max_wang);
-      adapt_wide_coarse_step(active_opt, cfg_.match_opt);
-    }
-  }
   MatchResult mr = matcher_->match(*field_, pred, *active_scan, active_opt);
   auto is_mr_finite = [](const MatchResult & r) {
       return r.valid &&
@@ -773,6 +832,12 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
   const bool accept = mr_finite && gate_wall && gate_inlier && gate_score &&
     gate_mahal && gate_cov;
 
+  if (first_fix_ && imu_used && mr_finite && gate_wall && gate_inlier && gate_score) {
+    check_imu_scale_anomaly(
+      th, mr.pose.theta, raw_imu_dyaw, dt_imu, raw_odom_dyaw,
+      mr.inlier_ratio, P4_pred, out.diag);
+  }
+
   // 滑动窗口异常监测（绑架主动触发）：仅将匹配失效、极低分或得分与内点率均不达标
   // 视作绑架异常；高分高内点率但仅因马氏门控拒绝属于正常局部抖动/转弯，绝非绑架。
   const bool is_anomaly = !accept &&
@@ -803,14 +868,19 @@ CoreOutput LocalizerCore::on_scan(const Scan & scan)
       }
       last_pose_ = Pose2(pred.x + dx(0), pred.y + dx(1), wrap_angle(pred.theta + dx(2)));
       const double max_b = std::max(0.0, cfg_.max_gyro_bias);
-      const double raw_next_b = gyro_bias_ + dx(3);
-      const double next_b = std::clamp(raw_next_b, -max_b, max_b);
-      out.diag.gyro_bias_saturated = (max_b > 0.0 && std::abs(raw_next_b) > max_b + 1e-9);
       double scale_b = 1.0;
-      if (std::abs(dx(3)) > 1e-12) {
-        scale_b = std::clamp((next_b - gyro_bias_) / dx(3), 0.0, 1.0);
+      if (out.diag.imu_scale_anomaly) {
+        gyro_bias_ = 0.0;
+        scale_b = 0.0;
+      } else {
+        const double raw_next_b = gyro_bias_ + dx(3);
+        const double next_b = std::clamp(raw_next_b, -max_b, max_b);
+        out.diag.gyro_bias_saturated = (max_b > 0.0 && std::abs(raw_next_b) > max_b + 1e-9);
+        if (std::abs(dx(3)) > 1e-12) {
+          scale_b = std::clamp((next_b - gyro_bias_) / dx(3), 0.0, 1.0);
+        }
+        gyro_bias_ = next_b;
       }
-      gyro_bias_ = next_b;
 
       // 步长/零偏限幅时按实际生效比例缩放增益再做 Joseph 更新，避免协方差过度收缩
       Eigen::Matrix<double, 4, 3> K_eff = K4;

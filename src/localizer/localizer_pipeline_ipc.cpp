@@ -332,6 +332,13 @@ void LocalizerPipeline::record_core_output_faults(
       FaultCode::kGyroBiasSaturated, out.score, out.inlier_ratio,
       "gyro bias hit clamp limit"), false, BlackboxTrigger::kNone, false);
   }
+  if (out.diag.imu_scale_anomaly) {
+    emit_fault(make_fault(
+      stamp_s, FaultSource::kLocalizer, FaultSeverity::kError,
+      FaultCode::kLocImuScaleAnomaly, core_ ? core_->last_imu_scale_ratio() : 1.0, 1.0,
+      "IMU gyro scale mismatch detected, tripped to odom/lidar yaw"),
+      false, BlackboxTrigger::kNone, true);
+  }
   if (out.diag.kidnap_triggered) {
     emit_fault(make_fault(
       stamp_s, FaultSource::kLocalizer, FaultSeverity::kCritical,

@@ -566,7 +566,7 @@ void LocalizerPipeline::estimate_twist(
   bool use_imu = false;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
-    use_imu = cfg_.core.use_imu_yaw;
+    use_imu = cfg_.core.use_imu_yaw && (!core_ || !core_->imu_scale_anomaly_detected());
   }
   std::lock_guard<std::mutex> slk(sensor_mtx_);
   const double query_s = stamp_s > 0.0 ? stamp_s : odom_sync_.latest_stamp();

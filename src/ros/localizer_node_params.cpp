@@ -189,6 +189,7 @@ void LocalizerNode::declareParameters()
 
   // 预测噪声与 IMU 融合
   declare_parameter<bool>("use_imu", core_cfg_.use_imu_yaw);
+  declare_parameter<bool>("enable_imu_scale_guard", core_cfg_.enable_imu_scale_guard);
   declare_parameter<double>(
     "odom_trans_var_per_m", core_cfg_.odom_trans_var_per_m);
   declare_parameter<double>(
@@ -348,6 +349,7 @@ bool LocalizerNode::readAndValidateParameters()
   cfg.max_pred_trans_var = get_parameter("max_pred_trans_var").as_double();
   cfg.max_pred_rot_var = get_parameter("max_pred_rot_var").as_double();
   cfg.use_imu_yaw = get_parameter("use_imu").as_bool();
+  cfg.enable_imu_scale_guard = get_parameter("enable_imu_scale_guard").as_bool();
   cfg.odom_trans_var_per_m =
     get_parameter("odom_trans_var_per_m").as_double();
   cfg.odom_rot_var_per_rad =
@@ -656,6 +658,8 @@ rcl_interfaces::msg::SetParametersResult LocalizerNode::onSetParameters(
       core_changed = true;
     } else if (name == "use_imu") {
       next_cfg.use_imu_yaw = p.as_bool();
+    } else if (name == "enable_imu_scale_guard") {
+      next_cfg.enable_imu_scale_guard = p.as_bool();
       core_changed = true;
     } else if (name == "match_window_lin") {
       const double v = p.as_double();

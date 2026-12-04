@@ -185,9 +185,7 @@ void MapperCore::reset()
   imu_roll_ = 0.0;
   imu_pitch_ = 0.0;
   gyro_bias_ = 0.0;
-  imu_scale_fault_ = false;
-  imu_scale_anomaly_streak_ = 0;
-  last_imu_scale_ratio_ = 1.0;
+  imu_scale_guard_.reset();
   P4_ = Eigen::Matrix4d::Zero();
   P4_(0, 0) = 1e-4;
   P4_(1, 1) = 1e-4;
@@ -222,39 +220,18 @@ void MapperCore::checkImuScaleAnomaly(
   const Pose2 & eff_odom_delta, bool has_odom, double inlier_ratio,
   std::uint32_t & fault_flags)
 {
-  if (!cfg_.use_imu || !cfg_.enable_imu_scale_guard || imu_scale_fault_) {
+  if (!cfg_.use_imu || !cfg_.enable_imu_scale_guard || imu_scale_guard_.tripped()) {
     return;
   }
-  const double abs_scan_dyaw = std::abs(scan_dyaw);
-  const bool odom_agrees = !has_odom || (
-    std::abs(eff_odom_delta.theta) >= 0.02 &&
-    std::abs(wrap_angle(scan_dyaw - eff_odom_delta.theta)) <=
-    0.35 * abs_scan_dyaw + 0.015);
-  const bool lidar_confident = has_odom || (inlier_ratio >= 0.65);
-  if (abs_scan_dyaw < 0.03 || !odom_agrees || !lidar_confident) {
-    return;
-  }
-  const double raw_ratio = step_imu_dyaw / scan_dyaw;
-  const double deb_ratio =
-    wrap_angle(step_imu_dyaw - gyro_bias_ * step_imu_dt) / scan_dyaw;
-  const bool raw_bad = (raw_ratio < 0.55 || raw_ratio > 1.65);
-  const bool deb_bad = (deb_ratio < 0.55 || deb_ratio > 1.65);
-  // 仅当陀螺零偏处于合理静态范围 (<=0.15 rad/s) 时允许去偏比例豁免，防止被尺度误差拉爆的假零偏掩盖异常
-  const bool bad_scale = raw_bad && (deb_bad || std::abs(gyro_bias_) > 0.15);
-  if (bad_scale) {
-    ++imu_scale_anomaly_streak_;
-    last_imu_scale_ratio_ = raw_ratio;
-    const int trip_n = has_odom ? 5 : 8;
-    if (imu_scale_anomaly_streak_ >= trip_n) {
-      imu_scale_fault_ = true;
-      gyro_bias_ = 0.0;
-      P4_(3, 3) = cfg_.gyro_bias_init_var;
-      kf_imu_dyaw_ = 0.0;
-      kf_imu_dt_ = 0.0;
-      fault_flags |= MapFaultFlag::kImuScaleAnomaly;
-    }
-  } else {
-    imu_scale_anomaly_streak_ = 0;
+  if (imu_scale_guard_.evaluate(
+      scan_dyaw, step_imu_dyaw, step_imu_dt, gyro_bias_,
+      has_odom, eff_odom_delta.theta, inlier_ratio))
+  {
+    gyro_bias_ = 0.0;
+    P4_(3, 3) = cfg_.gyro_bias_init_var;
+    kf_imu_dyaw_ = 0.0;
+    kf_imu_dt_ = 0.0;
+    fault_flags |= MapFaultFlag::kImuScaleAnomaly;
   }
 }
 
@@ -263,7 +240,7 @@ void MapperCore::maybeAddImuPoseEdge(int prev_kf_id, int kf_id, double odom_meas
   const double kf_imu_odom_diff = std::abs(wrap_angle(kf_imu_dyaw_ - odom_meas_theta));
   const bool imu_edge_consistent =
     kf_imu_odom_diff <= std::max(0.08, 0.35 * std::abs(odom_meas_theta));
-  if (cfg_.use_imu && !imu_scale_fault_ && imu_edge_consistent &&
+  if (cfg_.use_imu && !imu_scale_guard_.tripped() && imu_edge_consistent &&
     kf_imu_dt_ > 1e-4 && kf_imu_dt_ <= 10.0 && P4_(3, 3) <= 0.02)
   {
     PoseEdge2D imu_edge;
@@ -585,7 +562,7 @@ MapperUpdate MapperCore::processScanWithDelta(
 
   // 1. 消费 IMU 航向增量并构建运动先验（启用 IMU 且未触发尺度异常熔断时替代轮式旋转）
   const bool has_raw_imu_step = cfg_.use_imu && has_imu_delta_ && imu_dt_accum_ > 1e-4;
-  const bool use_imu_step = has_raw_imu_step && !imu_scale_fault_;
+  const bool use_imu_step = has_raw_imu_step && !imu_scale_guard_.tripped();
   const double step_imu_dyaw = imu_dyaw_;
   const double step_imu_dt = imu_dt_accum_;
   imu_dyaw_ = 0.0;
