@@ -69,6 +69,42 @@ python3 tools/inspect_recording.py /tmp/bb.slocraw \
   --diff-out /tmp/diff_loc.json
 ```
 
+### 2.3 实机时序模拟回放（`--realtime` / `--rate`）
+
+离线极速回放往往以 10×–20× 倍速灌入数据，会导致异步闭环/全局重定位单槽被高频覆盖，无法真实反映实机 1× 实时调度与并发负载。`scan_mapper_dataset_eval` 与 `scan_localizer_dataset_eval` 现均支持**实机时序模拟回放**（基于零 ROS 的 `ReplayPacer`）：
+
+```bash
+# 1. 建图 1x 实机时序模拟回放 + 暴露 UDS Socket，另一终端可直接连 TUI 实时观测
+./build/scan_mapper_dataset_eval \
+  --input /tmp/run.slocraw \
+  --profile pro \
+  --realtime \
+  --control-sock /tmp/scan_slam_mapper.sock \
+  --enable-governor \
+  --json-out /tmp/realtime_eval.json
+
+# 另一终端实时挂载 TUI 观察 MatchTrd/WorkTrd 火花图、worker_dropped 与 CPU/Temp：
+python3 tools/scan_slam_ctl.py -m
+
+# 2. 2x 倍速压测 + 模拟 ROS 2 SensorDataQoS (KeepLast(1)) 过载掉帧
+./build/scan_mapper_dataset_eval --input /tmp/run.slocraw --rate 2.0 --drop-late
+
+# 3. 定位 1x 实机时序模拟（按真实时间戳交错推进 Odom/IMU/Scan，自动启用异步全局重定位）
+./build/scan_localizer_dataset_eval \
+  --input /tmp/bb.slocraw \
+  --map /maps/warehouse.yaml \
+  --realtime \
+  --control-sock /tmp/scan_slam_localizer.sock \
+  --summary-json /tmp/loc_rt.json
+```
+
+新增回放选项与指标说明：
+- `--realtime` / `--rate <mult>`：`1.0` 为 1× 实机实时速率，`2.0` 为 2× 倍速，`0.5` 为慢放，`<= 0` 保持默认极速模式。
+- `--max-gap-s <sec>`：异常时间戳断层/暂停钳位上限（默认 `2.0 s`），防止录制暂停导致回放卡死。
+- `--drop-late`：模拟实机 `KeepLast(1)` 队列语义——当前端处理滞后超过下一帧到达时刻时丢弃过期扫描并计入 `dropped_late_scans`。
+- `--control-sock <path>` / `--enable-governor`：在回放进程中挂载 UDS 控制面与资源治理器，实现与实机一致的在线观测与降载模拟。
+- 汇总输出新增 `worker_dropped`、`playback_rate`、`realtime_sim`、`pacing_overruns`、`pacing_max_lag_ms`、`pacing_mean_lag_ms`、`dropped_late_scans`。
+
 ---
 
 ## 三、黑匣子事故复盘（`inspect_blackbox.py`）
