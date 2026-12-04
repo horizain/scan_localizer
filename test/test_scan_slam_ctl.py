@@ -216,6 +216,100 @@ class ScanSlamCtlTest(unittest.TestCase):
             self.assertEqual(received[1]['detail'], 'smoke_bb')
             self.assertTrue(any('keyframes=42' in line for line in outputs))
 
+    def test_bars_sparklines_fault_filter_and_pretty(self):
+        """Verify gauge bars, sparklines, fault filtering/scrolling, and pretty CLI output."""
+        self.assertEqual(ctl.render_bar(0.5, width=10, utf8=False), '#####-----')
+        self.assertEqual(len(ctl.render_bar(0.75, width=8, utf8=True)), 8)
+        self.assertEqual(ctl.render_sparkline([], width=10), '-')
+        sp = ctl.render_sparkline([0.0, 5.0, 10.0, 2.5], width=10, utf8=False)
+        self.assertEqual(len(sp), 4)
+        self.assertEqual(sp[0], '.')
+        self.assertEqual(sp[2], '#')
+
+        faults_resp = {
+            'ok': True,
+            'total_faults': 4,
+            'faults': [
+                {'severity': 'INFO', 'stamp_s': 1.0, 'code': 'C1', 'v1': 0.0, 'v2': 0.0},
+                {'severity': 'WARN', 'stamp_s': 2.0, 'code': 'C2', 'v1': 1.0, 'v2': 0.0},
+                {'severity': 'ERROR', 'stamp_s': 3.0, 'code': 'C3', 'v1': 2.0, 'v2': 0.0},
+                {'severity': 'ERROR', 'stamp_s': 4.0, 'code': 'C4', 'v1': 3.0, 'v2': 0.0},
+            ],
+        }
+        err_rows = ctl.format_fault_lines(faults_resp, limit=5, severity_filter='ERROR+')
+        self.assertEqual(len(err_rows), 3)  # header + 2 ERROR items
+        self.assertIn('filter=ERROR+', err_rows[0][1])
+        self.assertIn('C4', err_rows[1][1])
+        self.assertIn('C3', err_rows[2][1])
+
+        scrolled = ctl.format_fault_lines(
+            faults_resp, limit=1, severity_filter='ERROR+', scroll_offset=1)
+        self.assertEqual(len(scrolled), 2)
+        self.assertIn('C3', scrolled[1][1])
+
+        status_resp = {
+            'ok': True,
+            'pose': [1.0, 2.0, 0.5],
+            'num_keyframes': 42,
+            'num_finished_submaps': 3,
+            'num_loop_closures': 5,
+            'num_global_loop_closures': 1,
+            'match_cpu_ms': 3.5,
+            'loop_cpu_ms': 12.0,
+            'worker_dropped': 0,
+            'recording': True,
+            'recorded_scans': 100,
+            'recorded_results': 100,
+            'recorder_dropped': 0,
+            'total_faults': 0,
+            'blackbox_dumps': 0,
+            'governor_enabled': True,
+            'governor_state': 'NORMAL',
+            'system_cpu_pct': 35.0,
+            'max_temp_c': 52.0,
+            'shed_level': 0,
+            'mem_avail_mb': 1500.0,
+            'disk_free_mb': 12000.0,
+            'loadavg_1m': 1.2,
+            'iowait_pct': 0.5,
+            'psi_cpu10': 0.2,
+            'psi_mem10': 0.0,
+            'psi_io10': 0.1,
+            'jitter_ms': 0.8,
+        }
+        pretty = ctl.format_pretty_response('status', status_resp, role='mapper', color=False)
+        self.assertIn('ONLINE', pretty)
+        self.assertIn('CPU Gauge', pretty)
+        self.assertIn('Temp Gauge', pretty)
+
+        state = ctl._TuiState([('mapper', '/tmp/fake_mapper.sock')], 0, 1.0, 1.0)
+        self.assertEqual(state.fault_filter, 'ALL')
+        state.cycle_fault_filter()
+        self.assertEqual(state.fault_filter, 'WARN+')
+        state.cycle_fault_filter()
+        self.assertEqual(state.fault_filter, 'ERROR+')
+        state.adjust_refresh(0.4)
+        self.assertAlmostEqual(state.refresh_s, 1.4, places=1)
+        state.adjust_refresh(-10.0)
+        self.assertAlmostEqual(state.refresh_s, 0.2, places=1)
+
+    def test_nodes_subcommand_and_pretty_cli(self):
+        """Verify nodes subcommand and --pretty flag against a mock UDS server."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = str(Path(tmp) / 'scan_slam_mapper.sock')
+            th, _ = self._start_mock_server(sock_path, 2)
+            rows = ctl.format_nodes_table([('mapper', sock_path)], timeout_s=1.0)
+            self.assertEqual(len(rows), 1)
+            self.assertTrue(rows[0]['online'])
+            self.assertEqual(rows[0]['socket'], sock_path)
+
+            rc = ctl.main(['--sock', sock_path, '--pretty', 'status'])
+            self.assertEqual(rc, 0)
+            th.join(timeout=2.0)
+
+            rc_nodes = ctl.main(['nodes'])
+            self.assertEqual(rc_nodes, 0)
+
 
 if __name__ == '__main__':
     unittest.main()
