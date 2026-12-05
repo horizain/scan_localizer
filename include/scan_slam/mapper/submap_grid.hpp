@@ -130,6 +130,23 @@ public:
   MatchResult matchScan(
     const Pose2 & prior, const Scan & scan, const MatchOptions & opt) const;
 
+  // 2D Wheel-IMU-LiDAR 紧耦合迭代误差状态卡尔曼更新（IESKF，直接对 TSDF 残差迭代）
+  struct IeskfMatchResult
+  {
+    MatchResult match{};
+    double gyro_bias_delta{0.0};
+    Eigen::Matrix4d posterior_P4{Eigen::Matrix4d::Identity()};
+    int iterations{0};
+    bool converged{false};
+  };
+
+  IeskfMatchResult matchScanIeskf(
+    const Pose2 & prior_in_sm,
+    const Eigen::Matrix4d & P4_prior_sm,
+    const Scan & scan,
+    const MatchOptions & opt,
+    double tsdf_obs_var = 0.08) const;
+
   // 计算已观测区域的几何中心（世界系），供闭环空间近邻筛选
   Vec2 centerWorld() const;
 

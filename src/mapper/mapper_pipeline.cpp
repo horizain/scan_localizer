@@ -967,6 +967,8 @@ MapperPipelineDiagnostics MapperPipeline::diagnostics() const
     d.frozen_map_cache_hits = frozen_map_cache_hits_;
     d.frozen_map_cache_misses = frozen_map_cache_misses_;
   }
+  d.ieskf_direct_frames = core_.ieskfDirectFrames();
+  d.ieskf_fallback_frames = core_.ieskfFallbackFrames();
   d.num_pruned_submaps = core_.numPrunedSubmaps();
   d.online_calib = core_.onlineCalibStatus();
   d.ct_time_offset_s = core_.continuousTimeOffsetS();

@@ -1452,3 +1452,44 @@ TEST(MapperCoreTest, JointFactorGraphDetectsStraightYawBiasAndKeepsScanMatchStif
   double clean_sigma = 0.0;
   EXPECT_FALSE(m_clean.hasStraightYawBiasAlarm(&clean_deg_100m, &clean_sigma));
 }
+
+TEST(MapperCoreTest, FrontendIeskfHitsDirectPathAndFallsBackCleanlyOnJump)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  std::mt19937 rng(515);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.005;
+
+  MapperConfig cfg;
+  cfg.use_imu = true;
+  cfg.enable_loop_closure = false;
+  cfg.enable_frontend_ieskf = true;
+  cfg.gyro_bias_init_var = 0.005;
+  MapperCore mapper(cfg);
+
+  Pose2 gt(5.0, 5.0, 0.0);
+  Pose2 odom(0.0, 0.0, 0.0);
+  for (int i = 0; i < 20; ++i) {
+    if (i > 0) {
+      gt = gt * Pose2(0.15, 0.0, 0.0);
+      odom = odom * Pose2(0.15, 0.0, 0.0);
+      mapper.onImuGyro(0.0, 0.10);
+    }
+    const auto upd = mapper.processScan(
+      static_cast<double>(i) * 0.10, sim::make_scan(wh, gt, scfg, rng), odom);
+    EXPECT_TRUE(upd.match_accepted);
+  }
+  // 平稳帧应直接走 IESKF 快路径，跳过 Correlative 粗搜
+  EXPECT_GE(mapper.ieskfDirectFrames(), 15u);
+  EXPECT_LT(std::hypot(mapper.currentPose().x - 2.85, mapper.currentPose().y), 0.15);
+
+  // 注入 >35° 异常里程计跳变，验证自动回退粗搜宽窗自恢复而不跟丢
+  gt = gt * Pose2(0.10, 0.0, 0.0);
+  odom = odom * Pose2(0.10, 0.0, 0.85);
+  const auto upd_jump = mapper.processScan(2.0, sim::make_scan(wh, gt, scfg, rng), odom);
+  EXPECT_TRUE(upd_jump.match_accepted);
+  EXPECT_NE(upd_jump.fault_flags & MapFaultFlag::kAnomalousRotJump, 0u);
+  EXPECT_LT(std::abs(wrap_angle(mapper.currentPose().theta)), 0.10);
+}

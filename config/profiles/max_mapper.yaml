@@ -16,5 +16,6 @@ scan_mapper:
     max_cached_loop_fields: 64
     final_map_reproject: false
     enable_joint_calib_opt: true
+    enable_frontend_ieskf: true
     async_loop_closure: true
     loop_worker_nice: 0

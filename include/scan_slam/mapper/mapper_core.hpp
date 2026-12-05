@@ -92,6 +92,10 @@ struct MapperConfig
   bool use_anisotropic_prior_fusion{true};  // 启用各向异性先验融合（长走廊沿轴信任里程计）
   double prior_trans_var{2.5e-3};    // 单步预测平移基准方差 (m^2，σ≈5cm)
   double prior_rot_var{1.5e-3};      // 单步预测航向基准方差 (rad^2，σ≈2.2°)
+  bool enable_frontend_ieskf{false};        // 2D Wheel-IMU-LiDAR 紧耦合 IESKF 前端（大残差自动回退粗搜）
+  double ieskf_fallback_min_score{0.45};    // IESKF 直通最低得分，低于此值回退 Correlative 粗搜
+  double ieskf_fallback_min_inlier{0.35};   // IESKF 直通最低内点率，低于此值回退 Correlative 粗搜
+  double ieskf_tsdf_obs_var{0.08};          // IESKF 激光 TSDF 观测方差 (m^2)
 
   // 闭环检测参数
   bool enable_loop_closure{true};
@@ -496,6 +500,8 @@ public:
   Pose2 keyframePose(int kf_id) const {return graph_.nodePose(kf_id);}
   const PoseGraph2D & poseGraph() const {return graph_;}
   JointCalibState jointCalibState() const {return graph_.jointCalibState();}
+  std::uint64_t ieskfDirectFrames() const {return ieskf_direct_frames_;}
+  std::uint64_t ieskfFallbackFrames() const {return ieskf_fallback_frames_;}
   bool hasStraightYawBiasAlarm(
     double * deg_per_100m_out = nullptr, double * sigma_out = nullptr) const;
 
@@ -578,6 +584,8 @@ private:
   std::size_t global_loop_closures_{0};
   int pending_unoptimized_loop_edges_{0};
   std::size_t pruned_submaps_{0};
+  std::uint64_t ieskf_direct_frames_{0};
+  std::uint64_t ieskf_fallback_frames_{0};
   std::uint64_t map_version_{0};
   OnlineCalibMonitor online_calib_{};
   BevFeatureIndex bev_index_{};

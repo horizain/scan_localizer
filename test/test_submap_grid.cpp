@@ -496,3 +496,53 @@ TEST(SubmapGridTest, LazyTsdfSkipsAllocationWhenMatchingDisabled)
   EXPECT_GT(g.width, 0);
   EXPECT_GT(g.height, 0);
 }
+
+TEST(SubmapGridTest, MatchScanIeskfConvergesDirectlyAndUpdatesGyroBias)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  std::mt19937 rng(314);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.004;
+
+  SubmapConfig cfg;
+  cfg.resolution = 0.05;
+  SubmapGrid grid(0, Pose2(6.0, 5.0, 0.0), cfg);
+  for (int i = 0; i < 6; ++i) {
+    const Pose2 p(6.0 + 0.05 * i, 5.0, 0.0);
+    grid.insertScan(p, sim::make_scan(wh, p, scfg, rng));
+  }
+
+  const Pose2 gt(6.25, 5.05, 0.02);
+  const Scan scan = sim::make_scan(wh, gt, scfg, rng);
+  // 模拟带 4cm 平移偏差与 2° 航向偏差（含陀螺零偏耦合）的先验
+  const Pose2 prior(6.21, 5.08, 0.055);
+  constexpr double kDt = 0.10;
+  constexpr double kBgVar = 0.01;
+  Eigen::Matrix4d P4 = Eigen::Matrix4d::Zero();
+  P4(0, 0) = 0.01;
+  P4(1, 1) = 0.01;
+  P4(2, 2) = 0.005 + kDt * kDt * kBgVar;
+  P4(3, 3) = kBgVar;
+  P4(2, 3) = -kDt * kBgVar;
+  P4(3, 2) = -kDt * kBgVar;
+
+  MatchOptions opt;
+  opt.max_iterations = 10;
+  const auto res = grid.matchScanIeskf(prior, P4, scan, opt);
+  EXPECT_TRUE(res.match.valid);
+  EXPECT_TRUE(res.converged);
+  EXPECT_LE(res.iterations, 8);
+  EXPECT_GT(res.match.score, 0.55);
+  EXPECT_GT(res.match.inlier_ratio, 0.65);
+  EXPECT_LT(std::hypot(res.match.pose.x - gt.x, res.match.pose.y - gt.y), 0.04);
+  EXPECT_LT(std::abs(wrap_angle(res.match.pose.theta - gt.theta)), 0.02);
+  // 航向从 0.055 拉回 0.02（负创新）且 P(2,3) = -dt*bg_var < 0 -> Δb_g 应为正
+  EXPECT_GT(res.gyro_bias_delta, 0.0);
+  // 后验 4x4 协方差必须严格对称正定且方差收缩
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d> eig(res.posterior_P4);
+  ASSERT_EQ(eig.info(), Eigen::Success);
+  EXPECT_GT(eig.eigenvalues()(0), 0.0);
+  EXPECT_LT(res.posterior_P4(2, 2), P4(2, 2));
+}
