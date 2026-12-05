@@ -591,6 +591,8 @@ private:
   BevFeatureIndex bev_index_{};
   IntensityLoopIndex intensity_loop_index_{};
   double ct_time_offset_s_{0.0};
+  std::deque<ContinuousTimeWindowScan> ct_window_;
+  std::deque<ContinuousTimeOdomSample> ct_odom_window_;
   IntensityDiagnostics intensity_diag_{};
   std::uint32_t last_loop_fault_flags_{MapFaultFlag::kNone};
   std::uint32_t last_async_loop_fault_flags_{MapFaultFlag::kNone};

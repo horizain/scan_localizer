@@ -17,5 +17,8 @@ scan_mapper:
     final_map_reproject: false
     enable_joint_calib_opt: true
     enable_frontend_ieskf: true
+    use_continuous_time_frontend: true
+    ct_window_size: 3
+    ct_odom_vel_weight: 10.0
     async_loop_closure: true
     loop_worker_nice: 0

@@ -1493,3 +1493,105 @@ TEST(MapperCoreTest, FrontendIeskfHitsDirectPathAndFallsBackCleanlyOnJump)
   EXPECT_NE(upd_jump.fault_flags & MapFaultFlag::kAnomalousRotJump, 0u);
   EXPECT_LT(std::abs(wrap_angle(mapper.currentPose().theta)), 0.10);
 }
+
+TEST(MapperCoreTest, ContinuousTimeSlidingWindowJointlyOptimizesScansImuAndWheelVel)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  std::mt19937 rng(618);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 180;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.004;
+
+  // 在活跃子图中建立清晰 TSDF 底图
+  SubmapConfig sm_cfg;
+  sm_cfg.resolution = 0.05;
+  SubmapGrid grid(0, Pose2(6.0, 5.0, 0.0), sm_cfg);
+  for (int i = 0; i < 6; ++i) {
+    const Pose2 p_ins(6.0 + 0.06 * i, 5.0, 0.0);
+    grid.insertScan(p_ins, sim::make_scan(wh, p_ins, scfg, rng));
+  }
+
+  // 构造 3 帧连续运动（前向 0.8 m/s + 急转 0.6 rad/s）的畸变激光帧、IMU 与轮速样本
+  constexpr double kVx = 0.8;
+  constexpr double kWz = 0.6;
+  constexpr double kScanDur = 0.09;
+  auto gt_at = [&](double t) -> Pose2 {
+      const double th = kWz * t;
+      const double x = 6.10 + (kVx / kWz) * std::sin(th);
+      const double y = 5.00 + (kVx / kWz) * (1.0 - std::cos(th));
+      return Pose2(x, y, wrap_angle(th));
+    };
+
+  std::vector<ContinuousTimeWindowScan> win;
+  std::vector<ContinuousTimeOdomSample> odoms;
+  for (int f = 0; f < 3; ++f) {
+    const double t_scan = 0.10 * static_cast<double>(f + 1);
+    const Pose2 gt_ref = gt_at(t_scan);
+    const Scan clean = sim::make_scan(wh, gt_ref, scfg, rng);
+    Scan skewed;
+    skewed.points.reserve(clean.points.size());
+    std::vector<double> rel_t(clean.points.size(), 0.0);
+    for (std::size_t i = 0; i < clean.points.size(); ++i) {
+      const double rt = -0.5 * kScanDur +
+        kScanDur * (static_cast<double>(i) / static_cast<double>(clean.points.size()));
+      rel_t[i] = rt;
+      const Pose2 gt_i = gt_at(t_scan + rt);
+      // 将静止时刻的激光点反投影到实际扫描时刻 t_scan + rt 的车体系下，构造真实运动畸变
+      const Pose2 rel_pose = gt_i.inverse() * gt_ref;
+      const double c = std::cos(rel_pose.theta);
+      const double s = std::sin(rel_pose.theta);
+      const Vec2 & pt = clean.points[i];
+      skewed.points.emplace_back(
+        rel_pose.x + c * pt.x() - s * pt.y(),
+        rel_pose.y + s * pt.x() + c * pt.y());
+    }
+    ContinuousTimeWindowScan ws;
+    ws.stamp_s = t_scan;
+    ws.raw_scan = std::move(skewed);
+    ws.rel_times_s = std::move(rel_t);
+    ws.prior_pose_in_sm = Pose2(gt_ref.x + 0.02, gt_ref.y - 0.02, wrap_angle(gt_ref.theta + 0.02));
+    ws.submap_id = 0;
+    win.push_back(std::move(ws));
+    odoms.push_back({t_scan, kVx, 0.0, kWz});
+  }
+
+  std::vector<ImuGyroSample> imus;
+  for (int k = 0; k <= 40; ++k) {
+    imus.push_back({0.01 * static_cast<double>(k), kWz});
+  }
+
+  ContinuousTimeConfig ct_cfg;
+  ct_cfg.window_size = 3;
+  ct_cfg.odom_vel_weight = 10.0;
+  ct_cfg.knot_dt_s = 0.05;
+  ContinuousTimeSe2Spline spline(ct_cfg);
+  const ContinuousTimeResult res = spline.optimizeWindow(grid, win, 0.0, imus, odoms);
+  EXPECT_TRUE(res.valid);
+  EXPECT_EQ(res.window_scans_used, 3);
+  EXPECT_GE(res.used_points, 12);
+  EXPECT_EQ(res.deskewed_scan.points.size(), win.back().raw_scan.points.size());
+  const Pose2 gt_latest = gt_at(win.back().stamp_s);
+  EXPECT_LT(std::hypot(res.pose_at_scan.x - gt_latest.x, res.pose_at_scan.y - gt_latest.y), 0.06);
+  EXPECT_LT(std::abs(wrap_angle(res.pose_at_scan.theta - gt_latest.theta)), 0.04);
+
+  // 验证 MapperCore 端到端滑窗接口
+  MapperConfig mcfg;
+  mcfg.use_continuous_time_frontend = true;
+  mcfg.ct_frontend.window_size = 3;
+  mcfg.ct_frontend.odom_vel_weight = 10.0;
+  mcfg.enable_loop_closure = false;
+  MapperCore core(mcfg);
+  for (int i = 0; i < 3; ++i) {
+    const Pose2 p_ins(5.5 + 0.30 * i, 5.0, 0.0);
+    (void)core.processScan(0.02 * i, sim::make_scan(wh, p_ins, scfg, rng), p_ins);
+  }
+  Scan out_scan;
+  EXPECT_TRUE(core.refineContinuousTimeScan(
+    win[0].stamp_s, win[0].raw_scan, win[0].rel_times_s,
+    Pose2(0.08, 0.0, 0.06), true, kVx, 0.0, kWz, imus, out_scan));
+  EXPECT_TRUE(core.refineContinuousTimeScan(
+    win[1].stamp_s, win[1].raw_scan, win[1].rel_times_s,
+    Pose2(0.08, 0.0, 0.06), true, kVx, 0.0, kWz, imus, out_scan));
+  EXPECT_EQ(out_scan.points.size(), win[1].raw_scan.points.size());
+}

@@ -44,6 +44,25 @@ struct ContinuousTimeConfig
   double smooth_weight{1.0};           // 控制点二阶差分加速度平滑正则权重
   bool estimate_time_offset{false};    // 是否在线联合估计 LiDAR–IMU 时间偏移 t_L
   double max_time_offset_s{0.05};      // 时间偏移安全限幅 ±50 ms
+  int window_size{1};                  // 连续时间滑窗帧数（1=单帧；3..5=max 档多帧联合滑窗）
+  double odom_vel_weight{10.0};        // 轮速车体系线速度残差权重（滑窗联合优化生效）
+};
+
+struct ContinuousTimeOdomSample
+{
+  double stamp_s{0.0};
+  double vx{0.0};
+  double vy{0.0};
+  double wz{0.0};
+};
+
+struct ContinuousTimeWindowScan
+{
+  double stamp_s{0.0};
+  Scan raw_scan{};
+  std::vector<double> rel_times_s{};
+  Pose2 prior_pose_in_sm{};
+  int submap_id{-1};
 };
 
 struct ContinuousTimeResult
@@ -54,6 +73,7 @@ struct ContinuousTimeResult
   double estimated_time_offset_s{0.0};
   int used_points{0};
   int iterations{0};
+  int window_scans_used{1};
 };
 
 class ContinuousTimeSe2Spline
@@ -71,6 +91,16 @@ public:
     double vx, double vy, double wz,
     double gyro_bias,
     const std::vector<ImuGyroSample> & imu_samples,
+    double init_time_offset_s = 0.0) const;
+
+  // 多帧滑窗连续时间联合优化（max 档）：在同一条 SE(2) B 样条上联合优化
+  // 多帧逐束激光 TSDF + 高频 IMU 陀螺 + 轮速车体系速度 + 平滑正则，导出最新帧无畸变扫描
+  ContinuousTimeResult optimizeWindow(
+    const SubmapGrid & grid,
+    const std::vector<ContinuousTimeWindowScan> & window_scans,
+    double gyro_bias,
+    const std::vector<ImuGyroSample> & imu_samples,
+    const std::vector<ContinuousTimeOdomSample> & odom_samples,
     double init_time_offset_s = 0.0) const;
 
   // 均匀三次 B 样条基函数及其关于时间的一阶导数（公开便于单元测试验证）

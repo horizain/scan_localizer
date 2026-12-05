@@ -116,6 +116,8 @@ void MapperNode::declareParameters()
   declare_parameter<bool>("use_continuous_time_frontend", false);
   declare_parameter<double>("ct_knot_dt_s", 0.05);
   declare_parameter<bool>("ct_estimate_time_offset", false);
+  declare_parameter<int>("ct_window_size", 1);
+  declare_parameter<double>("ct_odom_vel_weight", 10.0);
   declare_parameter<bool>("use_intensity_frontend", false);
   declare_parameter<bool>("use_intensity_loop", false);
   declare_parameter<int>("intensity_loop_max_features", 48);
@@ -229,6 +231,10 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
   cfg.core.ct_frontend.knot_dt_s = get_parameter("ct_knot_dt_s").as_double();
   cfg.core.ct_frontend.estimate_time_offset =
     get_parameter("ct_estimate_time_offset").as_bool();
+  cfg.core.ct_frontend.window_size = std::clamp(
+    static_cast<int>(get_parameter("ct_window_size").as_int()), 1, 5);
+  cfg.core.ct_frontend.odom_vel_weight = std::max(
+    0.0, get_parameter("ct_odom_vel_weight").as_double());
   cfg.core.use_intensity_frontend = get_parameter("use_intensity_frontend").as_bool();
   cfg.core.use_intensity_loop = get_parameter("use_intensity_loop").as_bool();
   cfg.core.intensity_loop.max_features_per_submap =
