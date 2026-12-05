@@ -77,6 +77,9 @@ scan_mapper:
     enable_imu_scale_guard: true
     enable_joint_calib_opt: false
     enable_frontend_ieskf: false
+    use_continuous_time_frontend: false
+    ct_window_size: 1
+    ct_odom_vel_weight: 10.0
     straight_yaw_bias_alarm_deg_per_100m: 1.5
     enable_dynamic_filter: true
     final_map_reproject: false

@@ -198,6 +198,8 @@ void MapperCore::reset()
   intensity_loop_index_.clear();
   intensity_diag_ = IntensityDiagnostics{};
   ct_time_offset_s_ = 0.0;
+  ct_window_.clear();
+  ct_odom_window_.clear();
   calib_odom_accum_ = Pose2{};
   pending_global_loops_.clear();
   pending_local_loops_.clear();
@@ -464,9 +466,42 @@ bool MapperCore::refineContinuousTimeScan(
   const Pose2 prior_in_sm = world_to_sm * prior_world;
 
   ContinuousTimeSe2Spline spline(cfg_.ct_frontend);
-  const ContinuousTimeResult ct = spline.optimizeScan(
-    *primary_sm.grid, stamp_s, raw_scan, rel_times_s,
-    prior_in_sm, vx, vy, wz, gyro_bias_, imu_samples, ct_time_offset_s_);
+  ContinuousTimeResult ct;
+  const int win_cap = std::clamp(cfg_.ct_frontend.window_size, 1, 5);
+  if (win_cap > 1) {
+    if (!ct_window_.empty() && ct_window_.front().submap_id != primary_sm.id) {
+      ct_window_.clear();
+      ct_odom_window_.clear();
+    }
+    ContinuousTimeWindowScan cur_ws;
+    cur_ws.stamp_s = stamp_s;
+    cur_ws.raw_scan = raw_scan;
+    cur_ws.rel_times_s = rel_times_s;
+    cur_ws.prior_pose_in_sm = prior_in_sm;
+    cur_ws.submap_id = primary_sm.id;
+    ct_window_.push_back(std::move(cur_ws));
+    while (static_cast<int>(ct_window_.size()) > win_cap) {
+      ct_window_.pop_front();
+    }
+    if (has_odom && std::isfinite(vx) && std::isfinite(vy)) {
+      ct_odom_window_.push_back({stamp_s, vx, vy, wz});
+      while (ct_odom_window_.size() > 32u) {
+        ct_odom_window_.pop_front();
+      }
+    }
+    if (ct_window_.size() >= 2u) {
+      std::vector<ContinuousTimeWindowScan> win_vec(ct_window_.begin(), ct_window_.end());
+      std::vector<ContinuousTimeOdomSample> odom_vec(
+        ct_odom_window_.begin(), ct_odom_window_.end());
+      ct = spline.optimizeWindow(
+        *primary_sm.grid, win_vec, gyro_bias_, imu_samples, odom_vec, ct_time_offset_s_);
+    }
+  }
+  if (!ct.valid) {
+    ct = spline.optimizeScan(
+      *primary_sm.grid, stamp_s, raw_scan, rel_times_s,
+      prior_in_sm, vx, vy, wz, gyro_bias_, imu_samples, ct_time_offset_s_);
+  }
   if (!ct.valid) {
     return false;
   }
