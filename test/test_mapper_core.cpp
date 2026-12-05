@@ -1382,3 +1382,73 @@ TEST(MapperCoreTest, AsyncOptDefersSmallResidualAndTriggersOnBatchOrLargeResidua
     EXPECT_EQ(core.mapVersion(), ver_before);
   }
 }
+
+TEST(MapperCoreTest, JointFactorGraphDetectsStraightYawBiasAndKeepsScanMatchStiff)
+{
+  const auto wh = sim::make_warehouse(0.05);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.005;
+
+  auto run_straight = [&](double bias_rad_per_m) {
+      MapperConfig cfg;
+      cfg.use_imu = true;
+      cfg.enable_imu_scale_guard = true;
+      cfg.enable_loop_closure = false;
+      cfg.gyro_bias_init_var = 0.005;
+      cfg.graph_opt.enable_joint_calib_opt = true;
+      cfg.straight_yaw_bias_alarm_deg_per_100m = 1.5;
+      cfg.straight_yaw_bias_alarm_min_sigma = 3.0;
+      MapperCore mapper(cfg);
+
+      std::mt19937 rng(404);
+      Pose2 gt(2.0, 5.0, 0.0);
+      Pose2 odom(0.0, 0.0, 0.0);
+      for (int i = 0; i < 45; ++i) {
+        if (i > 0) {
+          constexpr double kStep = 0.30;
+          gt = gt * Pose2(kStep, 0.0, 0.0);
+          odom = odom * Pose2(kStep, 0.0, bias_rad_per_m * kStep);
+          mapper.onImuGyro(0.0, 0.10);
+        }
+        (void)mapper.processScan(
+          static_cast<double>(i) * 0.10, sim::make_scan(wh, gt, scfg, rng), odom);
+      }
+      (void)mapper.optimizeGraph();
+      return mapper;
+    };
+
+  // 场景 1：存在明显轮速直行偏航 (+12 deg / 100 m = 0.002094 rad/m)
+  const MapperCore m_biased = run_straight(0.002094);
+  int generic_cnt = 0;
+  int raw_odom_cnt = 0;
+  int imu_cnt = 0;
+  for (const auto & e : m_biased.poseGraph().edges()) {
+    if (e.kind == PoseEdgeKind::kGeneric && !e.is_loop_closure) {
+      ++generic_cnt;
+      // 激光配准顺序边航向刚度必须保持完整，绝不削弱
+      EXPECT_GE(e.information(2, 2), 200.0);
+    } else if (e.kind == PoseEdgeKind::kRawOdom) {
+      ++raw_odom_cnt;
+    } else if (e.kind == PoseEdgeKind::kImuYaw) {
+      ++imu_cnt;
+      EXPECT_GT(e.imu_dt_s, 0.0);
+    }
+  }
+  EXPECT_GE(generic_cnt, 10);
+  EXPECT_EQ(raw_odom_cnt, generic_cnt);
+  EXPECT_GE(imu_cnt, 10);
+
+  double deg_100m = 0.0;
+  double z_sigma = 0.0;
+  EXPECT_TRUE(m_biased.hasStraightYawBiasAlarm(&deg_100m, &z_sigma));
+  EXPECT_GT(deg_100m, 5.0);
+  EXPECT_GE(z_sigma, 3.0);
+
+  // 场景 2：轮速无直行偏航时不得误报
+  const MapperCore m_clean = run_straight(0.0);
+  double clean_deg_100m = 0.0;
+  double clean_sigma = 0.0;
+  EXPECT_FALSE(m_clean.hasStraightYawBiasAlarm(&clean_deg_100m, &clean_sigma));
+}

@@ -14,15 +14,18 @@
 
 #pragma once
 // ============================================================================
-// PoseGraph2D —— 零外部依赖 2D SE(2) 稀疏位姿图优化器（纯 C++20 + Eigen Sparse）
+// PoseGraph2D —— 零外部依赖 2D SE(2) 稀疏位姿图 / 联合因子图优化器（C++20 + Eigen）
 //
 // 特性：
 //   · 状态变量为关键帧 SE(2) 位姿 [x, y, θ]；
-//   · 解析雅可比 + Eigen::SimplicialLDLT 稀疏 Levenberg-Marquardt 求解；
+//   · 可选联合标定状态 [δs_v, k_yaw, δb_g]（轮速尺度、直行偏航、IMU 残余零偏），
+//     并通过稀疏 Cholesky 3 次回代计算精确后验边际标准差以驱动在线健康检测；
+//   · 解析雅可比 + Eigen::SimplicialLDLT 下三角结构复用稀疏 Levenberg-Marquardt；
 //   · 闭环边自动挂接 Cauchy IRLS 鲁棒核，抑制偶发假闭环拉崩全图；
 //   · 直接接收各向异性 3x3 信息矩阵（如来自 FieldGnMatcher 未阻尼 Hessian）。
 // ============================================================================
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 #include "Eigen/Dense"
@@ -30,6 +33,13 @@
 
 namespace sloc
 {
+
+enum class PoseEdgeKind : std::uint8_t
+{
+  kGeneric = 0,  // 激光配准顺序边、闭环边及通用 SE(2) 约束边
+  kRawOdom = 1,  // 关键帧间原始轮速里程计因子（耦合 δs_v 与直行偏航 k_yaw）
+  kImuYaw = 2,   // 关键帧间 IMU 航向预积分因子（耦合残余陀螺零偏 δb_g）
+};
 
 struct PoseEdge2D
 {
@@ -39,6 +49,20 @@ struct PoseEdge2D
   Eigen::Matrix3d information{Eigen::Matrix3d::Identity()};  // 3x3 信息矩阵 Ω = Σ^-1
   bool is_loop_closure{false};                     // true 时启用 Cauchy 鲁棒核
   bool multi_frame_confirmed{false};               // true 时表示经多帧一致性检验确认的大环路闭环
+  PoseEdgeKind kind{PoseEdgeKind::kGeneric};       // 因子类型（默认 kGeneric 保持完全兼容）
+  double odom_forward_m{0.0};                      // kRawOdom: 关键帧间前向位移 (m)
+  double imu_dt_s{0.0};                            // kImuYaw: 关键帧间 IMU 积分时长 (s)
+};
+
+struct JointCalibState
+{
+  double wheel_scale_delta{0.0};             // 轮速线尺度偏差 δs_v（有效尺度 = 1 + δs_v）
+  double wheel_straight_yaw_rad_per_m{0.0};  // 轮速直行偏航偏差 k_yaw (rad/m)
+  double imu_gyro_bias_delta{0.0};           // IMU 残余陀螺零偏 δb_g (rad/s)
+  double wheel_scale_std{0.25};              // δs_v 后验边际标准差
+  double wheel_straight_yaw_std{0.05};       // k_yaw 后验边际标准差 (rad/m)
+  double imu_gyro_bias_std{0.10};            // δb_g 后验边际标准差 (rad/s)
+  bool valid{false};                         // 是否完成过至少一次联合因子图求解
 };
 
 struct PoseGraphOptions
@@ -49,6 +73,10 @@ struct PoseGraphOptions
   double lm_max_lambda{1e6};
   double rel_cost_tol{1e-6};
   double step_norm_tol{1e-6};
+  bool enable_joint_calib_opt{false};      // 开启 2D 联合因子图（位姿 + 轮速/IMU 偏置联合优化）
+  double calib_wheel_scale_prior_std{0.25};
+  double calib_wheel_yaw_prior_std{0.05};   // 弱正则先验 rad/m，避免压制真实偏航观测量
+  double calib_imu_bias_prior_std{0.10};    // 弱正则先验 rad/s
 };
 
 struct PoseGraphStats
@@ -73,6 +101,7 @@ public:
   std::size_t numEdges() const {return edges_.size();}
   const std::vector<PoseEdge2D> & edges() const {return edges_;}
   std::size_t numLoopEdges() const;
+  const JointCalibState & jointCalibState() const {return calib_state_;}
 
   // 计算当前所有边的总鲁棒代价
   double evaluateCost(double cauchy_delta = 1.0) const;
@@ -101,6 +130,7 @@ private:
 
   std::vector<Node> nodes_;
   std::vector<PoseEdge2D> edges_;
+  JointCalibState calib_state_{};
 };
 
 }  // namespace sloc

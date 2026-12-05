@@ -80,6 +80,7 @@ void PoseGraph2D::clear()
 {
   nodes_.clear();
   edges_.clear();
+  calib_state_ = JointCalibState{};
 }
 
 Eigen::Vector3d PoseGraph2D::edgeError(
@@ -160,8 +161,8 @@ void computePcmLoopWeights(
   std::vector<bool> has_step(num_nodes, false);
   std::vector<Pose2> step_meas(num_nodes);
   for (const auto & e : edges) {
-    if (!e.is_loop_closure && e.to_id == e.from_id + 1 &&
-      e.information(0, 0) > 0.0 &&
+    if (!e.is_loop_closure && e.kind == PoseEdgeKind::kGeneric &&
+      e.to_id == e.from_id + 1 && e.information(0, 0) > 0.0 &&
       e.from_id >= 0 && static_cast<std::size_t>(e.to_id) < num_nodes)
     {
       has_step[static_cast<std::size_t>(e.to_id)] = true;
@@ -223,6 +224,61 @@ void computePcmLoopWeights(
   }
 }
 
+
+inline bool edgeUsesCalib(const PoseEdge2D & edge)
+{
+  return !edge.is_loop_closure &&
+         (edge.kind == PoseEdgeKind::kRawOdom || edge.kind == PoseEdgeKind::kImuYaw);
+}
+
+inline Eigen::Vector3d edgeErrorCalib(
+  const Pose2 & pi, const Pose2 & pj, const PoseEdge2D & edge,
+  const Eigen::Vector3d & c_vec, bool use_calib)
+{
+  const double c = std::cos(pi.theta);
+  const double s = std::sin(pi.theta);
+  const double dx = pj.x - pi.x;
+  const double dy = pj.y - pi.y;
+  Eigen::Vector3d e;
+  if (use_calib && edge.kind == PoseEdgeKind::kRawOdom) {
+    const double scale = 1.0 + c_vec(0);
+    e(0) = c * dx + s * dy - edge.measurement.x * scale;
+    e(1) = -s * dx + c * dy - edge.measurement.y * scale;
+    e(2) = wrap_angle(
+      pj.theta - pi.theta - edge.measurement.theta + c_vec(1) * edge.odom_forward_m);
+  } else if (use_calib && edge.kind == PoseEdgeKind::kImuYaw) {
+    e(0) = c * dx + s * dy - edge.measurement.x;
+    e(1) = -s * dx + c * dy - edge.measurement.y;
+    e(2) = wrap_angle(
+      pj.theta - pi.theta - edge.measurement.theta + c_vec(2) * edge.imu_dt_s);
+  } else {
+    e(0) = c * dx + s * dy - edge.measurement.x;
+    e(1) = -s * dx + c * dy - edge.measurement.y;
+    e(2) = wrap_angle(pj.theta - pi.theta - edge.measurement.theta);
+  }
+  return e;
+}
+
+inline Eigen::Matrix3d calibJacobian(const PoseEdge2D & edge)
+{
+  Eigen::Matrix3d Jc = Eigen::Matrix3d::Zero();
+  if (edge.kind == PoseEdgeKind::kRawOdom) {
+    Jc(0, 0) = -edge.measurement.x;
+    Jc(1, 0) = -edge.measurement.y;
+    Jc(2, 1) = edge.odom_forward_m;
+  } else if (edge.kind == PoseEdgeKind::kImuYaw) {
+    Jc(2, 2) = edge.imu_dt_s;
+  }
+  return Jc;
+}
+
+inline void clampCalibVec(Eigen::Vector3d & c_vec)
+{
+  c_vec(0) = std::clamp(c_vec(0), -0.25, 0.25);
+  c_vec(1) = std::clamp(c_vec(1), -0.02, 0.02);
+  c_vec(2) = std::clamp(c_vec(2), -0.10, 0.10);
+}
+
 }  // namespace
 
 PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
@@ -232,7 +288,18 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
     stats.converged = true;
     return stats;
   }
-  if (numLoopEdges() == 0u) {
+  bool has_calib_edges = false;
+  if (opt.enable_joint_calib_opt) {
+    for (const auto & e : edges_) {
+      if (edgeUsesCalib(e)) {
+        has_calib_edges = true;
+        break;
+      }
+    }
+  }
+  const bool use_calib = opt.enable_joint_calib_opt && has_calib_edges;
+
+  if (numLoopEdges() == 0u && !use_calib) {
     const double init_c = evaluateCost(opt.cauchy_delta);
     if (init_c < 1e-12) {
       stats.initial_cost = init_c;
@@ -263,7 +330,24 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
     return stats;
   }
 
-  const int dim = 3 * num_free;
+  const int c_blk = use_calib ? num_free : -1;
+  const int c_base = 3 * num_free;
+  const int dim = use_calib ? (c_base + 3) : c_base;
+  const Eigen::Vector3d prior_std(
+    std::max(1e-4, opt.calib_wheel_scale_prior_std),
+    std::max(1e-5, opt.calib_wheel_yaw_prior_std),
+    std::max(1e-5, opt.calib_imu_bias_prior_std));
+  const Eigen::Vector3d prior_info(
+    1.0 / (prior_std(0) * prior_std(0)),
+    1.0 / (prior_std(1) * prior_std(1)),
+    1.0 / (prior_std(2) * prior_std(2)));
+  Eigen::Vector3d c_vec(
+    calib_state_.wheel_scale_delta,
+    calib_state_.wheel_straight_yaw_rad_per_m,
+    calib_state_.imu_gyro_bias_delta);
+  if (!use_calib) {
+    c_vec.setZero();
+  }
   std::vector<double> loop_delta_scale;
   computePcmLoopWeights(nodes_.size(), edges_, loop_delta_scale);
 
@@ -294,7 +378,8 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
   Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>, Eigen::Lower> solver;
 
   // 预构建下三角稀疏矩阵结构与直接写入偏移，避免每轮 LM 迭代重复 setFromTriplets 排序与分配
-  auto run_lm_stage = [&](const std::vector<double> & scales, int max_iters, bool record_init) {
+  auto run_lm_stage = [&](const std::vector<double> & scales, int max_iters,
+    bool record_init, bool compute_calib_cov) {
       std::vector<std::size_t> active_edges;
       active_edges.reserve(edges_.size());
       for (std::size_t ei = 0; ei < edges_.size(); ++ei) {
@@ -305,7 +390,7 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
       }
 
       std::vector<Triplet> pat_triplets;
-      pat_triplets.reserve(active_edges.size() * 21u + static_cast<std::size_t>(dim));
+      pat_triplets.reserve(active_edges.size() * 39u + static_cast<std::size_t>(dim) + 6u);
       for (int k = 0; k < dim; ++k) {
         pat_triplets.emplace_back(k, k, 0.0);
       }
@@ -326,6 +411,9 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
             }
           }
         };
+      if (use_calib) {
+        add_lower_pat(c_blk, c_blk);
+      }
       for (std::size_t ei : active_edges) {
         const int fi = free_idx[static_cast<std::size_t>(edges_[ei].from_id)];
         const int fj = free_idx[static_cast<std::size_t>(edges_[ei].to_id)];
@@ -337,6 +425,10 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
           } else {
             add_lower_pat(fj, fi);
           }
+        }
+        if (use_calib && edgeUsesCalib(edges_[ei])) {
+          if (fi >= 0) {add_lower_pat(c_blk, fi);}
+          if (fj >= 0) {add_lower_pat(c_blk, fj);}
         }
       }
 
@@ -359,15 +451,28 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
         diag_slots[static_cast<std::size_t>(k)] = find_slot(k, k);
       }
 
+      int cc_slots[6]{};
+      if (use_calib) {
+        int idx = 0;
+        for (int r = 0; r < 3; ++r) {
+          for (int col = 0; col <= r; ++col) {
+            cc_slots[idx++] = find_slot(c_base + r, c_base + col);
+          }
+        }
+      }
+
       struct EdgeSlots
       {
         std::size_t ei{0};
         int fi{-1};
         int fj{-1};
         bool off_transposed{false};
+        bool has_calib{false};
         int ii[6]{};
         int jj[6]{};
         int off[9]{};
+        int ci[9]{};
+        int cj[9]{};
       };
       std::vector<EdgeSlots> edge_slots;
       edge_slots.reserve(active_edges.size());
@@ -406,6 +511,25 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
             }
           }
         }
+        if (use_calib && edgeUsesCalib(edges_[ei])) {
+          es.has_calib = true;
+          if (es.fi >= 0) {
+            const int c0 = 3 * es.fi;
+            for (int r = 0; r < 3; ++r) {
+              for (int col = 0; col < 3; ++col) {
+                es.ci[r * 3 + col] = find_slot(c_base + r, c0 + col);
+              }
+            }
+          }
+          if (es.fj >= 0) {
+            const int c0 = 3 * es.fj;
+            for (int r = 0; r < 3; ++r) {
+              for (int col = 0; col < 3; ++col) {
+                es.cj[r * 3 + col] = find_slot(c_base + r, c0 + col);
+              }
+            }
+          }
+        }
         edge_slots.push_back(es);
       }
 
@@ -414,12 +538,18 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
           for (std::size_t ei : active_edges) {
             const auto & edge = edges_[ei];
             const double sc = scales[ei];
-            const Eigen::Vector3d e = edgeError(
+            const Eigen::Vector3d e = edgeErrorCalib(
               nodes_[static_cast<std::size_t>(edge.from_id)].pose,
               nodes_[static_cast<std::size_t>(edge.to_id)].pose,
-              edge.measurement);
+              edge, c_vec, use_calib);
             const double e_omega_e = std::max(0.0, e.dot(edge.information * e));
             total += robustCost(e_omega_e, edge.is_loop_closure, opt.cauchy_delta * sc);
+          }
+          if (use_calib) {
+            total += 0.5 * (
+              prior_info(0) * c_vec(0) * c_vec(0) +
+              prior_info(1) * c_vec(1) * c_vec(1) +
+              prior_info(2) * c_vec(2) * c_vec(2));
           }
           return total;
         };
@@ -447,7 +577,7 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
           const Pose2 & pi = nodes_[static_cast<std::size_t>(edge.from_id)].pose;
           const Pose2 & pj = nodes_[static_cast<std::size_t>(edge.to_id)].pose;
 
-          const Eigen::Vector3d e = edgeError(pi, pj, edge.measurement);
+          const Eigen::Vector3d e = edgeErrorCalib(pi, pj, edge, c_vec, use_calib);
           const double e_omega_e = std::max(0.0, e.dot(edge.information * e));
           const double w = robustWeight(e_omega_e, edge.is_loop_closure, opt.cauchy_delta * sc);
           const Eigen::Matrix3d Omega = w * edge.information;
@@ -507,6 +637,45 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
               }
             }
           }
+          if (es.has_calib) {
+            const Eigen::Matrix3d Jc = calibJacobian(edge);
+            const Eigen::Matrix3d JcT_O = Jc.transpose() * Omega;
+            const Eigen::Matrix3d Hcc = JcT_O * Jc;
+            h_vals[cc_slots[0]] += Hcc(0, 0);
+            h_vals[cc_slots[1]] += Hcc(1, 0);
+            h_vals[cc_slots[2]] += Hcc(1, 1);
+            h_vals[cc_slots[3]] += Hcc(2, 0);
+            h_vals[cc_slots[4]] += Hcc(2, 1);
+            h_vals[cc_slots[5]] += Hcc(2, 2);
+            b.segment<3>(c_base).noalias() += JcT_O * e;
+            diag_h.segment<3>(c_base) += Hcc.diagonal();
+            if (es.fi >= 0) {
+              const Eigen::Matrix3d Hci = JcT_O * Ji;
+              for (int r = 0; r < 3; ++r) {
+                for (int col = 0; col < 3; ++col) {
+                  h_vals[es.ci[r * 3 + col]] += Hci(r, col);
+                }
+              }
+            }
+            if (es.fj >= 0) {
+              const Eigen::Matrix3d Hcj = JcT_O * Jj;
+              for (int r = 0; r < 3; ++r) {
+                for (int col = 0; col < 3; ++col) {
+                  h_vals[es.cj[r * 3 + col]] += Hcj(r, col);
+                }
+              }
+            }
+          }
+        }
+
+        if (use_calib) {
+          h_vals[cc_slots[0]] += prior_info(0);
+          h_vals[cc_slots[2]] += prior_info(1);
+          h_vals[cc_slots[5]] += prior_info(2);
+          b(c_base + 0) += prior_info(0) * c_vec(0);
+          b(c_base + 1) += prior_info(1) * c_vec(1);
+          b(c_base + 2) += prior_info(2) * c_vec(2);
+          diag_h.segment<3>(c_base) += prior_info;
         }
 
         for (int k = 0; k < dim; ++k) {
@@ -527,6 +696,7 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
         }
 
         std::vector<Pose2> backup(nodes_.size());
+        const Eigen::Vector3d c_backup = c_vec;
         for (std::size_t i = 0; i < nodes_.size(); ++i) {
           backup[i] = nodes_[i].pose;
           const int fi = free_idx[i];
@@ -535,6 +705,10 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
             nodes_[i].pose.y += delta(3 * fi + 1);
             nodes_[i].pose.theta = wrap_angle(nodes_[i].pose.theta + delta(3 * fi + 2));
           }
+        }
+        if (use_calib) {
+          c_vec += delta.segment<3>(c_base);
+          clampCalibVec(c_vec);
         }
 
         const double cand_cost = eval_weighted_cost();
@@ -555,21 +729,75 @@ PoseGraphStats PoseGraph2D::optimize(const PoseGraphOptions & opt)
           for (std::size_t i = 0; i < nodes_.size(); ++i) {
             nodes_[i].pose = backup[i];
           }
+          c_vec = c_backup;
           lambda = std::min(opt.lm_max_lambda, lambda * 5.0);
           if (lambda >= opt.lm_max_lambda) {
             break;
           }
         }
       }
+
+      if (use_calib && compute_calib_cov) {
+        // 利用最后一次收敛后的稀疏 Cholesky 分解做 3 次回代，结合后验单位权方差因子 σ_0
+        // 计算精确边际后验标准差，使显著性检验不受保守图权重人为放大的影响
+        double chi2_odom_xy = 0.0;
+        double chi2_odom_yaw = 0.0;
+        double chi2_imu_yaw = 0.0;
+        int n_odom = 0;
+        int n_imu = 0;
+        for (std::size_t ei : active_edges) {
+          const auto & edge = edges_[ei];
+          if (edge.kind == PoseEdgeKind::kRawOdom) {
+            const Eigen::Vector3d e = edgeErrorCalib(
+              nodes_[static_cast<std::size_t>(edge.from_id)].pose,
+              nodes_[static_cast<std::size_t>(edge.to_id)].pose,
+              edge, c_vec, true);
+            chi2_odom_xy += e(0) * e(0) * edge.information(0, 0) +
+              e(1) * e(1) * edge.information(1, 1);
+            chi2_odom_yaw += e(2) * e(2) * edge.information(2, 2);
+            ++n_odom;
+          } else if (edge.kind == PoseEdgeKind::kImuYaw) {
+            const Eigen::Vector3d e = edgeErrorCalib(
+              nodes_[static_cast<std::size_t>(edge.from_id)].pose,
+              nodes_[static_cast<std::size_t>(edge.to_id)].pose,
+              edge, c_vec, true);
+            chi2_imu_yaw += e(2) * e(2) * edge.information(2, 2);
+            ++n_imu;
+          }
+        }
+        const Eigen::Vector3d sigma0(
+          (n_odom >= 10) ? std::clamp(std::sqrt(chi2_odom_xy / (2.0 * (n_odom - 1))), 0.01, 5.0) : 1.0,
+          (n_odom >= 10) ? std::clamp(std::sqrt(chi2_odom_yaw / (n_odom - 1)), 0.01, 5.0) : 1.0,
+          (n_imu >= 10) ? std::clamp(std::sqrt(chi2_imu_yaw / (n_imu - 1)), 0.01, 5.0) : 1.0);
+        Eigen::VectorXd rhs = Eigen::VectorXd::Zero(dim);
+        Eigen::Vector3d std_out = prior_std;
+        for (int k = 0; k < 3; ++k) {
+          rhs.setZero();
+          rhs(c_base + k) = 1.0;
+          const Eigen::VectorXd col = solver.solve(rhs);
+          if (solver.info() == Eigen::Success && std::isfinite(col(c_base + k)) &&
+            col(c_base + k) > 0.0)
+          {
+            std_out(k) = std::min(prior_std(k), sigma0(k) * std::sqrt(col(c_base + k)));
+          }
+        }
+        calib_state_.wheel_scale_delta = c_vec(0);
+        calib_state_.wheel_straight_yaw_rad_per_m = c_vec(1);
+        calib_state_.imu_gyro_bias_delta = c_vec(2);
+        calib_state_.wheel_scale_std = std_out(0);
+        calib_state_.wheel_straight_yaw_std = std_out(1);
+        calib_state_.imu_gyro_bias_std = std_out(2);
+        calib_state_.valid = true;
+      }
     };
 
   if (has_large_confirmed_loop) {
     const int stage1_iters = std::max(8, opt.max_iterations / 2);
-    run_lm_stage(stage1_scale, stage1_iters, true);
+    run_lm_stage(stage1_scale, stage1_iters, true, false);
     stats.converged = false;
-    run_lm_stage(loop_delta_scale, opt.max_iterations, false);
+    run_lm_stage(loop_delta_scale, opt.max_iterations, false, true);
   } else {
-    run_lm_stage(loop_delta_scale, opt.max_iterations, true);
+    run_lm_stage(loop_delta_scale, opt.max_iterations, true, true);
   }
 
 

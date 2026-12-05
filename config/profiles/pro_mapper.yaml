@@ -15,6 +15,7 @@ scan_mapper:
     loop_map_resolution_m: 0.05
     max_cached_loop_fields: 48
     final_map_reproject: false
+    enable_joint_calib_opt: true
     async_loop_closure: true
     loop_worker_cpu_affinity: [4, 5, 6, 7]
     loop_worker_nice: 5

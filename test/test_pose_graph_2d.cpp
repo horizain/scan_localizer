@@ -266,3 +266,109 @@ TEST(PoseGraph2DTest, OptimizeLocalSpanSolvesWindowAndPropagatesTail)
   EXPECT_LT(g.nodePose(8).x, 7.90);
   EXPECT_NEAR(g.nodePose(11).x - g.nodePose(8).x, 3.0, 1e-4);
 }
+
+TEST(PoseGraph2DTest, JointCalibRecoversWheelScaleStraightYawAndImuBias)
+{
+  constexpr int kN = 40;
+  constexpr double kStep = 1.0;
+  constexpr double kDt = 0.5;
+  constexpr double kTrueScaleDelta = 0.03;               // +3% 轮速线尺度偏差
+  constexpr double kTrueStraightYaw = 0.0008726646;      // +5.0 deg / 100 m
+  constexpr double kTrueImuBias = 0.004;                 // +0.004 rad/s 残余零偏
+
+  std::vector<Pose2> gt;
+  gt.reserve(kN);
+  Pose2 cur(0.0, 0.0, 0.0);
+  gt.push_back(cur);
+  for (int i = 1; i < kN; ++i) {
+    const double dth = (i % 10 == 0) ? (0.5 * kPi) : 0.0;
+    cur = cur * Pose2(kStep, 0.0, dth);
+    gt.push_back(cur);
+  }
+
+  PoseGraph2D g;
+  for (int i = 0; i < kN; ++i) {
+    // 略带初始位姿扰动
+    const Pose2 noisy(
+      gt[static_cast<std::size_t>(i)].x + (i > 0 ? 0.02 : 0.0),
+      gt[static_cast<std::size_t>(i)].y - (i > 0 ? 0.02 : 0.0),
+      gt[static_cast<std::size_t>(i)].theta);
+    g.addNode(noisy, i == 0);
+  }
+
+  const Eigen::Matrix3d scan_info = Eigen::Vector3d(200.0, 200.0, 400.0).asDiagonal();
+  const Eigen::Matrix3d odom_info = Eigen::Vector3d(40.0, 40.0, 200.0).asDiagonal();
+  Eigen::Matrix3d imu_info = Eigen::Matrix3d::Zero();
+  imu_info(2, 2) = 100.0;
+
+  for (int i = 1; i < kN; ++i) {
+    const Pose2 rel = gt[static_cast<std::size_t>(i - 1)].inverse() *
+      gt[static_cast<std::size_t>(i)];
+
+    // 1) 激光配准顺序边 (kGeneric)
+    PoseEdge2D sm_e;
+    sm_e.from_id = i - 1;
+    sm_e.to_id = i;
+    sm_e.measurement = rel;
+    sm_e.information = scan_info;
+    sm_e.kind = PoseEdgeKind::kGeneric;
+    g.addEdge(sm_e);
+
+    // 2) 原始轮速因子 (kRawOdom): 带尺度偏差与直行偏航偏差
+    PoseEdge2D odom_e;
+    odom_e.from_id = i - 1;
+    odom_e.to_id = i;
+    odom_e.measurement = Pose2(
+      rel.x / (1.0 + kTrueScaleDelta),
+      rel.y / (1.0 + kTrueScaleDelta),
+      wrap_angle(rel.theta + kTrueStraightYaw * kStep));
+    odom_e.information = odom_info;
+    odom_e.kind = PoseEdgeKind::kRawOdom;
+    odom_e.odom_forward_m = kStep;
+    g.addEdge(odom_e);
+
+    // 3) IMU 航向预积分因子 (kImuYaw): 带残余陀螺零偏
+    PoseEdge2D imu_e;
+    imu_e.from_id = i - 1;
+    imu_e.to_id = i;
+    imu_e.measurement = Pose2(0.0, 0.0, wrap_angle(rel.theta + kTrueImuBias * kDt));
+    imu_e.information = imu_info;
+    imu_e.kind = PoseEdgeKind::kImuYaw;
+    imu_e.imu_dt_s = kDt;
+    g.addEdge(imu_e);
+  }
+
+  // 闭环边
+  PoseEdge2D loop_e;
+  loop_e.from_id = kN - 1;
+  loop_e.to_id = 0;
+  loop_e.measurement = gt.back().inverse() * gt.front();
+  loop_e.information = Eigen::Vector3d(300.0, 300.0, 600.0).asDiagonal();
+  loop_e.is_loop_closure = true;
+  g.addEdge(loop_e);
+
+  // 关闭联合标定（lite 档）时保持零开销、不更新标定状态
+  PoseGraphOptions opt_off;
+  opt_off.enable_joint_calib_opt = false;
+  PoseGraph2D g_off = g;
+  const auto st_off = g_off.optimize(opt_off);
+  EXPECT_TRUE(st_off.converged);
+  EXPECT_FALSE(g_off.jointCalibState().valid);
+
+  // 开启联合标定（pro/max 档）时应精确反推出三项偏置且后验标准差显著小于先验
+  PoseGraphOptions opt_on;
+  opt_on.enable_joint_calib_opt = true;
+  const auto st_on = g.optimize(opt_on);
+  EXPECT_TRUE(st_on.converged);
+  const auto & cs = g.jointCalibState();
+  EXPECT_TRUE(cs.valid);
+  EXPECT_NEAR(cs.wheel_scale_delta, kTrueScaleDelta, 0.005);
+  EXPECT_NEAR(cs.wheel_straight_yaw_rad_per_m, kTrueStraightYaw, 0.0002);
+  EXPECT_NEAR(cs.imu_gyro_bias_delta, kTrueImuBias, 0.0008);
+  EXPECT_GT(cs.wheel_scale_std, 0.0);
+  EXPECT_LT(cs.wheel_scale_std, opt_on.calib_wheel_scale_prior_std);
+  EXPECT_GT(cs.wheel_straight_yaw_std, 0.0);
+  EXPECT_LT(cs.wheel_straight_yaw_std, opt_on.calib_wheel_yaw_prior_std);
+  EXPECT_GT(cs.imu_gyro_bias_std, 0.0);
+  EXPECT_LT(cs.imu_gyro_bias_std, opt_on.calib_imu_bias_prior_std);
+}

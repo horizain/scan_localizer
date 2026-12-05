@@ -135,12 +135,14 @@ struct MapperConfig
   int global_loop_min_submap_sep{4};         // 全局 B&B 候选拓扑分散最小子图间隔
   double global_loop_min_descriptor_sim{0.92};  // 描述子召回保底名额最小余弦相似度
 
-  // 位姿图权重与优化器参数
-  double odom_info_xy{100.0};        // 关闭各向异性权重时的兼容平移底座
-  double odom_info_theta{200.0};     // 关闭各向异性权重时的兼容旋转底座
-  bool anisotropic_odom_info{true};  // 基于匹配协方差特征分解构造各向异性里程计信息矩阵
-  double odom_info_floor_xy{25.0};   // 各向异性里程计边沿退化方向正则下限
-  double odom_info_floor_theta{25.0};  // 各向异性里程计边航向正则下限
+  // 位姿图权重与优化器参数（odom_info_* 兼容旧命名，实际作用于激光配准顺序边 scan_match_edge）
+  double odom_info_xy{100.0};        // 激光配准顺序边平移信息底座
+  double odom_info_theta{200.0};     // 激光配准顺序边航向信息底座
+  bool anisotropic_odom_info{true};  // 基于匹配协方差特征分解构造各向异性配准边信息矩阵
+  double odom_info_floor_xy{25.0};   // 激光配准顺序边沿退化方向正则下限
+  double odom_info_floor_theta{25.0};  // 激光配准顺序边航向正则下限
+  double straight_yaw_bias_alarm_deg_per_100m{1.5};  // 联合因子图后验直行偏航告警阈值 (deg/100m)
+  double straight_yaw_bias_alarm_min_sigma{3.0};     // 直行偏航告警最小后验显著性倍数 (k*sigma)
   double loop_info_scale{0.5};       // 闭环 Hessian 信息缩放因子
   bool final_map_reproject{true};         // saveMapYaml 默认启用全关键帧终态重投影
   double reproj_max_free_ray_range{8.0};  // 终态重投影自由空间截断距离 (m)
@@ -493,6 +495,9 @@ public:
     Scan & out_deskewed_scan);
   Pose2 keyframePose(int kf_id) const {return graph_.nodePose(kf_id);}
   const PoseGraph2D & poseGraph() const {return graph_;}
+  JointCalibState jointCalibState() const {return graph_.jointCalibState();}
+  bool hasStraightYawBiasAlarm(
+    double * deg_per_100m_out = nullptr, double * sigma_out = nullptr) const;
 
 private:
   struct SubmapRecord
@@ -519,7 +524,7 @@ private:
   static std::int64_t spatialBucketKey(int bx, int by);
   static ScanDescriptor computeScanDescriptor(const Scan & scan);
   static Eigen::Matrix3d covarianceToInfo(const Cov3 & cov, double scale);
-  static Eigen::Matrix3d buildOdomEdgeInformation(
+  static Eigen::Matrix3d buildScanMatchEdgeInformation(
     const Pose2 & prev_kf_pose, const Cov3 & match_cov, const MapperConfig & cfg);
 
   MapperConfig cfg_{};
@@ -545,6 +550,9 @@ private:
   bool has_imu_delta_{false};
   double kf_imu_dyaw_{0.0};
   double kf_imu_dt_{0.0};
+  Pose2 kf_raw_odom_delta_{};
+  double kf_raw_odom_fwd_m_{0.0};
+  bool kf_has_raw_odom_{false};
   bool has_imu_tilt_{false};
   double imu_roll_{0.0};
   double imu_pitch_{0.0};

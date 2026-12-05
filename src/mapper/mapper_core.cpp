@@ -170,6 +170,9 @@ void MapperCore::reset()
   has_imu_delta_ = false;
   kf_imu_dyaw_ = 0.0;
   kf_imu_dt_ = 0.0;
+  kf_raw_odom_delta_ = Pose2{};
+  kf_raw_odom_fwd_m_ = 0.0;
+  kf_has_raw_odom_ = false;
   has_imu_tilt_ = false;
   imu_roll_ = 0.0;
   imu_pitch_ = 0.0;
@@ -238,6 +241,8 @@ void MapperCore::maybeAddImuPoseEdge(int prev_kf_id, int kf_id, double odom_meas
     imu_edge.to_id = kf_id;
     imu_edge.measurement = Pose2(0.0, 0.0, wrap_angle(kf_imu_dyaw_));
     imu_edge.is_loop_closure = false;
+    imu_edge.kind = PoseEdgeKind::kImuYaw;
+    imu_edge.imu_dt_s = kf_imu_dt_;
     imu_edge.information = Eigen::Matrix3d::Zero();
     const double imu_var = std::max(
       1e-4, cfg_.imu_rot_var_per_rad * std::abs(kf_imu_dyaw_) + 5.0e-4 * kf_imu_dt_);
@@ -355,7 +360,30 @@ bool MapperCore::shouldInsertKeyframe(const Pose2 & pose) const
   return dist >= cfg_.keyframe_dist_m || dang >= cfg_.keyframe_ang_rad;
 }
 
-Eigen::Matrix3d MapperCore::buildOdomEdgeInformation(
+bool MapperCore::hasStraightYawBiasAlarm(
+  double * deg_per_100m_out, double * sigma_out) const
+{
+  const JointCalibState st = graph_.jointCalibState();
+  if (!st.valid || !std::isfinite(st.wheel_straight_yaw_rad_per_m) ||
+    !std::isfinite(st.wheel_straight_yaw_std) || st.wheel_straight_yaw_std <= 1e-9)
+  {
+    return false;
+  }
+  constexpr double kRadPerMToDegPer100M = 100.0 * (180.0 / kPi);
+  const double deg_100m = st.wheel_straight_yaw_rad_per_m * kRadPerMToDegPer100M;
+  const double std_deg_100m = st.wheel_straight_yaw_std * kRadPerMToDegPer100M;
+  const double z_score = std::abs(deg_100m) / std_deg_100m;
+  if (deg_per_100m_out != nullptr) {
+    *deg_per_100m_out = deg_100m;
+  }
+  if (sigma_out != nullptr) {
+    *sigma_out = z_score;
+  }
+  return std::abs(deg_100m) >= cfg_.straight_yaw_bias_alarm_deg_per_100m &&
+         z_score >= cfg_.straight_yaw_bias_alarm_min_sigma;
+}
+
+Eigen::Matrix3d MapperCore::buildScanMatchEdgeInformation(
   const Pose2 & prev_kf_pose,
   const Cov3 & match_cov,
   const MapperConfig & cfg)
@@ -561,6 +589,11 @@ MapperUpdate MapperCore::processScanWithDelta(
 
   // 陀螺零偏尚未收敛（P_bg > 0.02）且存在里程计时，先验航向暂用里程计避免未标定零偏污染首子图，
   // 同时继续由激光航向增量驱动 4D EKF 快速收敛零偏；收敛后立即切回无打滑 IMU 航向先验。
+  if (has_odom) {
+    kf_raw_odom_delta_ = kf_raw_odom_delta_ * odom_delta;
+    kf_raw_odom_fwd_m_ += odom_delta.x;
+    kf_has_raw_odom_ = true;
+  }
   Pose2 eff_odom_delta = odom_delta;
   if (has_odom && cfg_.apply_online_odom_scale_calib && online_calib_.config().enabled) {
     const OnlineCalibStatus cst = online_calib_.status();
@@ -886,14 +919,32 @@ void MapperCore::commitKeyframeAndSubmaps(
   const Pose2 prev_kf_pose = graph_.nodePose(prev_kf_id);
   const int kf_id = graph_.addNode(current_pose_, /*fixed=*/false);
 
-  PoseEdge2D odom_edge;
-  odom_edge.from_id = prev_kf_id;
-  odom_edge.to_id = kf_id;
-  odom_edge.measurement = prev_kf_pose.inverse() * current_pose_;
-  odom_edge.is_loop_closure = false;
-  odom_edge.information = buildOdomEdgeInformation(prev_kf_pose, match_cov, cfg_);
-  graph_.addEdge(odom_edge);
-  maybeAddImuPoseEdge(prev_kf_id, kf_id, odom_edge.measurement.theta);
+  // 激光配准顺序边（完整保留 3x3 各向异性信息矩阵，不削弱激光墙面航向刚度）
+  PoseEdge2D scan_match_edge;
+  scan_match_edge.from_id = prev_kf_id;
+  scan_match_edge.to_id = kf_id;
+  scan_match_edge.measurement = prev_kf_pose.inverse() * current_pose_;
+  scan_match_edge.is_loop_closure = false;
+  scan_match_edge.kind = PoseEdgeKind::kGeneric;
+  scan_match_edge.information = buildScanMatchEdgeInformation(
+    prev_kf_pose, match_cov, cfg_);
+  graph_.addEdge(scan_match_edge);
+  maybeAddImuPoseEdge(prev_kf_id, kf_id, scan_match_edge.measurement.theta);
+  // 仅在启用 2D 联合因子图时附加独立的原始轮速因子（与激光配准边解耦）
+  if (cfg_.graph_opt.enable_joint_calib_opt && kf_has_raw_odom_) {
+    PoseEdge2D raw_odom_edge;
+    raw_odom_edge.from_id = prev_kf_id;
+    raw_odom_edge.to_id = kf_id;
+    raw_odom_edge.measurement = kf_raw_odom_delta_;
+    raw_odom_edge.is_loop_closure = false;
+    raw_odom_edge.kind = PoseEdgeKind::kRawOdom;
+    raw_odom_edge.odom_forward_m = kf_raw_odom_fwd_m_;
+    raw_odom_edge.information = Eigen::Vector3d(25.0, 25.0, 200.0).asDiagonal();
+    graph_.addEdge(raw_odom_edge);
+  }
+  kf_raw_odom_delta_ = Pose2{};
+  kf_raw_odom_fwd_m_ = 0.0;
+  kf_has_raw_odom_ = false;
 
   // 4. 更新全部活跃子图（双活跃交叠机制）
   const ScanDescriptor kf_desc = computeScanDescriptor(scan);

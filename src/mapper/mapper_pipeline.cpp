@@ -443,6 +443,17 @@ MapperUpdate MapperPipeline::process_scan_with_odom(
       }
       last_calib_alarm_ = cstat.alarm;
     }
+    double yaw_deg_100m = 0.0;
+    double yaw_sigma = 0.0;
+    const bool yaw_alarm = core_.hasStraightYawBiasAlarm(&yaw_deg_100m, &yaw_sigma);
+    if (yaw_alarm && !last_straight_yaw_alarm_) {
+      emit_fault(make_fault(
+        stamp_s, FaultSource::kMapper, FaultSeverity::kWarn,
+        FaultCode::kCalibOdomStraightYawBias, yaw_deg_100m,
+        cfg_.core.straight_yaw_bias_alarm_deg_per_100m,
+        "joint factor graph posterior alarm: wheel odom straight yaw bias (deg/100m)"), true);
+    }
+    last_straight_yaw_alarm_ = yaw_alarm;
   }
   {
     const std::uint64_t wd = loop_worker_.dropped_count();

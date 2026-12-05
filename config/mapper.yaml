@@ -75,6 +75,8 @@ scan_mapper:
     loop_map_resolution_m: 0.05
     max_cached_loop_fields: 32
     enable_imu_scale_guard: true
+    enable_joint_calib_opt: false
+    straight_yaw_bias_alarm_deg_per_100m: 1.5
     enable_dynamic_filter: true
     final_map_reproject: false
     reproj_max_free_ray_range: 8.0

@@ -113,6 +113,7 @@ struct EvalArgs
   std::string control_sock_path;
   double map_publish_period_s{0.0};
   bool sync_map_publish{false};
+  int joint_calib_override{-1};  // -1 按 profile 默认，0 强制关闭，1 强制开启
 };
 
 double read_peak_rss_mb()
@@ -652,6 +653,7 @@ void apply_profile(const std::string & profile, MapperPipelineConfig & pcfg)
     pcfg.core.loop_max_local_candidates = 4;
     pcfg.core.loop_max_edges_per_check = 1;
     pcfg.core.max_cached_loop_fields = 16;
+    pcfg.core.graph_opt.enable_joint_calib_opt = false;
   } else if (profile == "max") {
     pcfg.core.submap.resolution = 0.025;
     pcfg.core.scan_subsample = 1;
@@ -660,6 +662,7 @@ void apply_profile(const std::string & profile, MapperPipelineConfig & pcfg)
     pcfg.core.loop_max_local_candidates = 8;
     pcfg.core.loop_max_edges_per_check = 2;
     pcfg.core.max_cached_loop_fields = 64;
+    pcfg.core.graph_opt.enable_joint_calib_opt = true;
   } else {
     // 默认 pro 档位
     pcfg.core.submap.resolution = 0.05;
@@ -669,6 +672,7 @@ void apply_profile(const std::string & profile, MapperPipelineConfig & pcfg)
     pcfg.core.loop_max_local_candidates = 6;
     pcfg.core.loop_max_edges_per_check = 2;
     pcfg.core.max_cached_loop_fields = 48;
+    pcfg.core.graph_opt.enable_joint_calib_opt = true;
   }
 }
 
@@ -729,10 +733,15 @@ bool parse_args(int argc, char ** argv, EvalArgs & a)
       a.map_publish_period_s = std::stod(need_val(arg));
     } else if (arg == "--sync-map-publish") {
       a.sync_map_publish = true;
+    } else if (arg == "--joint-calib") {
+      a.joint_calib_override = 1;
+    } else if (arg == "--no-joint-calib") {
+      a.joint_calib_override = 0;
     } else if (arg == "-h" || arg == "--help") {
       std::cout << "Usage: scan_mapper_dataset_eval --input <file.clf|.slocds|.slocraw> "
                 << "[--relations <file.relations>] [--gt-tum <gt.txt>] "
                 << "[--profile lite|pro|max] [--sync] [--no-odom] "
+                << "[--joint-calib | --no-joint-calib] "
                 << "[--realtime | --rate <mult>] [--max-gap-s <sec>] [--drop-late] "
                 << "[--control-sock <path>] [--enable-governor] "
                 << "[--algo-csv <out.csv>] [--json-out <out.json>] "
@@ -775,6 +784,9 @@ int main(int argc, char ** argv)
   }
   if (!imus.empty()) {
     pcfg.core.use_imu = true;
+  }
+  if (args.joint_calib_override >= 0) {
+    pcfg.core.graph_opt.enable_joint_calib_opt = (args.joint_calib_override == 1);
   }
   pcfg.enable_resource_governor = args.enable_governor;
   pcfg.control_socket_path = args.control_sock_path;
