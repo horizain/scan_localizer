@@ -114,6 +114,7 @@ struct EvalArgs
   double map_publish_period_s{0.0};
   bool sync_map_publish{false};
   int joint_calib_override{-1};  // -1 按 profile 默认，0 强制关闭，1 强制开启
+  int ieskf_override{-1};        // -1 按 profile 默认，0 强制关闭，1 强制开启
 };
 
 double read_peak_rss_mb()
@@ -654,6 +655,7 @@ void apply_profile(const std::string & profile, MapperPipelineConfig & pcfg)
     pcfg.core.loop_max_edges_per_check = 1;
     pcfg.core.max_cached_loop_fields = 16;
     pcfg.core.graph_opt.enable_joint_calib_opt = false;
+    pcfg.core.enable_frontend_ieskf = false;
   } else if (profile == "max") {
     pcfg.core.submap.resolution = 0.025;
     pcfg.core.scan_subsample = 1;
@@ -663,6 +665,7 @@ void apply_profile(const std::string & profile, MapperPipelineConfig & pcfg)
     pcfg.core.loop_max_edges_per_check = 2;
     pcfg.core.max_cached_loop_fields = 64;
     pcfg.core.graph_opt.enable_joint_calib_opt = true;
+    pcfg.core.enable_frontend_ieskf = true;
   } else {
     // 默认 pro 档位
     pcfg.core.submap.resolution = 0.05;
@@ -673,6 +676,7 @@ void apply_profile(const std::string & profile, MapperPipelineConfig & pcfg)
     pcfg.core.loop_max_edges_per_check = 2;
     pcfg.core.max_cached_loop_fields = 48;
     pcfg.core.graph_opt.enable_joint_calib_opt = true;
+    pcfg.core.enable_frontend_ieskf = true;
   }
 }
 
@@ -737,11 +741,15 @@ bool parse_args(int argc, char ** argv, EvalArgs & a)
       a.joint_calib_override = 1;
     } else if (arg == "--no-joint-calib") {
       a.joint_calib_override = 0;
+    } else if (arg == "--ieskf") {
+      a.ieskf_override = 1;
+    } else if (arg == "--no-ieskf") {
+      a.ieskf_override = 0;
     } else if (arg == "-h" || arg == "--help") {
       std::cout << "Usage: scan_mapper_dataset_eval --input <file.clf|.slocds|.slocraw> "
                 << "[--relations <file.relations>] [--gt-tum <gt.txt>] "
                 << "[--profile lite|pro|max] [--sync] [--no-odom] "
-                << "[--joint-calib | --no-joint-calib] "
+                << "[--joint-calib | --no-joint-calib] [--ieskf | --no-ieskf] "
                 << "[--realtime | --rate <mult>] [--max-gap-s <sec>] [--drop-late] "
                 << "[--control-sock <path>] [--enable-governor] "
                 << "[--algo-csv <out.csv>] [--json-out <out.json>] "
@@ -788,6 +796,9 @@ int main(int argc, char ** argv)
   if (args.joint_calib_override >= 0) {
     pcfg.core.graph_opt.enable_joint_calib_opt = (args.joint_calib_override == 1);
   }
+  if (args.ieskf_override >= 0) {
+    pcfg.core.enable_frontend_ieskf = (args.ieskf_override == 1);
+  }
   pcfg.enable_resource_governor = args.enable_governor;
   pcfg.control_socket_path = args.control_sock_path;
 
@@ -819,6 +830,8 @@ int main(int argc, char ** argv)
   std::uint64_t async_map_coalesced = 0;
   std::uint64_t frozen_map_cache_hits = 0;
   std::uint64_t frozen_map_cache_misses = 0;
+  std::uint64_t ieskf_direct_frames = 0;
+  std::uint64_t ieskf_fallback_frames = 0;
   double mapbuild_ms = 0.0;
   std::vector<Pose2> final_poses;
 
@@ -996,6 +1009,8 @@ int main(int argc, char ** argv)
     async_map_coalesced = diag.async_map_coalesced;
     frozen_map_cache_hits = diag.frozen_map_cache_hits;
     frozen_map_cache_misses = diag.frozen_map_cache_misses;
+    ieskf_direct_frames = diag.ieskf_direct_frames;
+    ieskf_fallback_frames = diag.ieskf_fallback_frames;
     reconstruct_final_poses(kf_opt);
 
     const auto mb0 = std::chrono::steady_clock::now();
@@ -1085,7 +1100,9 @@ int main(int argc, char ** argv)
        << "  \"async_map_builds\": " << async_map_builds << ",\n"
        << "  \"async_map_coalesced\": " << async_map_coalesced << ",\n"
        << "  \"frozen_map_cache_hits\": " << frozen_map_cache_hits << ",\n"
-       << "  \"frozen_map_cache_misses\": " << frozen_map_cache_misses;
+       << "  \"frozen_map_cache_misses\": " << frozen_map_cache_misses << ",\n"
+       << "  \"ieskf_direct_frames\": " << ieskf_direct_frames << ",\n"
+       << "  \"ieskf_fallback_frames\": " << ieskf_fallback_frames;
   if (has_rels) {
     json << ",\n"
          << "  \"relations\": {\n"

@@ -174,6 +174,7 @@ void MapperNode::declareParameters()
   declare_parameter<bool>("enable_map_auto_align", false);
   declare_parameter<bool>("enable_imu_scale_guard", true);
   declare_parameter<bool>("enable_joint_calib_opt", false);
+  declare_parameter<bool>("enable_frontend_ieskf", false);
   declare_parameter<double>("straight_yaw_bias_alarm_deg_per_100m", 1.5);
   declare_parameter<bool>("enable_dynamic_filter", true);
   declare_parameter<std::vector<int64_t>>("loop_worker_cpu_affinity", std::vector<int64_t>{});
@@ -305,6 +306,8 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
   cfg.core.enable_imu_scale_guard = get_parameter("enable_imu_scale_guard").as_bool();
   cfg.core.graph_opt.enable_joint_calib_opt =
     get_parameter("enable_joint_calib_opt").as_bool();
+  cfg.core.enable_frontend_ieskf =
+    get_parameter("enable_frontend_ieskf").as_bool();
   cfg.core.straight_yaw_bias_alarm_deg_per_100m = std::max(
     0.1, get_parameter("straight_yaw_bias_alarm_deg_per_100m").as_double());
   cfg.core.submap.enable_dynamic_filter = get_parameter("enable_dynamic_filter").as_bool();

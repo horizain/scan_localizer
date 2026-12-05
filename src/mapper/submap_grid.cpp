@@ -1275,6 +1275,212 @@ MatchResult SubmapGrid::matchScan(
   return res;
 }
 
+
+SubmapGrid::IeskfMatchResult SubmapGrid::matchScanIeskf(
+  const Pose2 & prior_in_sm,
+  const Eigen::Matrix4d & P4_prior_sm,
+  const Scan & scan,
+  const MatchOptions & opt,
+  double tsdf_obs_var) const
+{
+  IeskfMatchResult out;
+  out.posterior_P4 = P4_prior_sm;
+  if (empty() || scan.points.empty() || tsdf_.empty() || width_ < 2 || height_ < 2) {
+    return out;
+  }
+
+  Eigen::Matrix4d P_sym = 0.5 * (P4_prior_sm + P4_prior_sm.transpose());
+  P_sym.diagonal().array() += 1e-9;
+  Eigen::LDLT<Eigen::Matrix4d> p_ldlt(P_sym);
+  if (p_ldlt.info() != Eigen::Success) {
+    return out;
+  }
+  const Eigen::Matrix4d P_inv = p_ldlt.solve(Eigen::Matrix4d::Identity());
+  if (!P_inv.allFinite()) {
+    return out;
+  }
+
+  const double inv_res = 1.0 / cfg_.resolution;
+  const double tau = static_cast<double>(tsdf_trunc_);
+  const double tsdf_huber = std::max(0.03, std::min(opt.huber_delta, 0.5 * tau));
+  const double inv_obs_var = 1.0 / std::max(1e-4, tsdf_obs_var);
+  const int max_iters = std::clamp(opt.max_iterations, 4, 10);
+  const std::uint8_t * p8 = prob_u8_.data();
+  const bool has_p8 = !prob_u8_.empty();
+
+  Pose2 cur = prior_in_sm;
+  double db = 0.0;
+  Eigen::Matrix3d last_H_lidar = Eigen::Matrix3d::Zero();
+  Eigen::Matrix4d last_A = P_inv;
+  int valid_iters = 0;
+
+  for (int iter = 0; iter < max_iters; ++iter) {
+    const double c = std::cos(cur.theta);
+    const double s = std::sin(cur.theta);
+    Eigen::Matrix3d H_lidar = Eigen::Matrix3d::Zero();
+    Eigen::Vector3d b_lidar = Eigen::Vector3d::Zero();
+    int used_pts = 0;
+
+    for (const auto & pt : scan.points) {
+      const double rx = c * pt.x() - s * pt.y();
+      const double ry = s * pt.x() + c * pt.y();
+      const double wx = cur.x + rx;
+      const double wy = cur.y + ry;
+
+      double d = 0.0;
+      Eigen::Vector2d grad;
+      if (!tsdfAtWorld(wx, wy, d, &grad)) {
+        continue;
+      }
+      if (std::abs(d) >= 0.98 * tau) {
+        continue;
+      }
+      const double ad = std::abs(d);
+      double w = (ad <= tsdf_huber) ? 1.0 : (tsdf_huber / ad);
+      if (has_p8) {
+        const int cix = static_cast<int>(std::floor((wx - origin_x_) * inv_res));
+        const int ciy = static_cast<int>(std::floor((wy - origin_y_) * inv_res));
+        if (static_cast<unsigned>(cix) < static_cast<unsigned>(width_) &&
+          static_cast<unsigned>(ciy) < static_cast<unsigned>(height_))
+        {
+          const std::uint8_t pv = p8[static_cast<std::size_t>(ciy) * width_ + cix];
+          if (pv != 255u && pv <= 31u) {
+            w *= 0.25;
+          }
+        }
+      }
+
+      Eigen::RowVector3d J;
+      J(0) = grad.x();
+      J(1) = grad.y();
+      J(2) = -grad.x() * ry + grad.y() * rx;
+      H_lidar.noalias() += w * (J.transpose() * J);
+      b_lidar.noalias() += w * J.transpose() * d;
+      ++used_pts;
+    }
+
+    if (used_pts < 12) {
+      return out;
+    }
+    ++valid_iters;
+    out.iterations = valid_iters;
+    last_H_lidar = H_lidar;
+
+    Eigen::Vector4d dx_prior;
+    dx_prior << cur.x - prior_in_sm.x,
+      cur.y - prior_in_sm.y,
+      wrap_angle(cur.theta - prior_in_sm.theta),
+      db;
+
+    Eigen::Matrix4d A = P_inv;
+    A.topLeftCorner<3, 3>().noalias() += inv_obs_var * H_lidar;
+    Eigen::Vector4d rhs = P_inv * dx_prior;
+    rhs.head<3>().noalias() += inv_obs_var * b_lidar;
+    last_A = A;
+
+    const Eigen::Vector4d step = A.ldlt().solve(-rhs);
+    if (!step.allFinite()) {
+      return out;
+    }
+    // 单步信任域保护：若先验偏离过大导致步长越界，立即交由外层 Correlative 粗搜兜底
+    if (std::hypot(step(0), step(1)) > 0.35 || std::abs(step(2)) > 0.30) {
+      return out;
+    }
+
+    cur.x += step(0);
+    cur.y += step(1);
+    cur.theta = wrap_angle(cur.theta + step(2));
+    db += step(3);
+
+    if (std::hypot(step(0), step(1)) < opt.converg_t && std::abs(step(2)) < opt.converg_r) {
+      out.converged = true;
+      break;
+    }
+  }
+
+  if (valid_iters == 0) {
+    return out;
+  }
+
+  // 评估得分、内点率与纯激光诚实各向异性协方差（与 matchScan 口径完全一致）
+  double final_score = 0.0;
+  int inliers = 0;
+  const double c = std::cos(cur.theta);
+  const double s = std::sin(cur.theta);
+  for (const auto & pt : scan.points) {
+    const double wx = cur.x + c * pt.x() - s * pt.y();
+    const double wy = cur.y + s * pt.x() + c * pt.y();
+    const double p = probabilityAtWorld(wx, wy, nullptr);
+    final_score += p;
+    bool hit_inlier = (p >= 0.53);
+    if (!hit_inlier) {
+      const int nix = static_cast<int>(std::floor((wx - origin_x_) * inv_res));
+      const int niy = static_cast<int>(std::floor((wy - origin_y_) * inv_res));
+      for (int dy = -1; dy <= 1 && !hit_inlier; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+          if (probabilityAtCell(nix + dx, niy + dy) >= cfg_.occ_thresh) {
+            hit_inlier = true;
+            break;
+          }
+        }
+      }
+    }
+    if (hit_inlier) {
+      ++inliers;
+    }
+  }
+
+  out.match.pose = cur;
+  out.match.score = final_score / static_cast<double>(scan.points.size());
+  out.match.inlier_ratio = static_cast<double>(inliers) / static_cast<double>(scan.points.size());
+  out.gyro_bias_delta = db;
+
+  const Eigen::Matrix3d H_metric = last_H_lidar * 0.25;
+  Eigen::Matrix2d H_xy = H_metric.topLeftCorner(2, 2);
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_xy(H_xy);
+  bool corridor_degenerate = false;
+  Eigen::Vector2d deg_dir(1.0, 0.0);
+  if (eig_xy.info() == Eigen::Success) {
+    const double lmin = std::max(0.0, eig_xy.eigenvalues()(0));
+    const double lmax = std::max(1e-6, eig_xy.eigenvalues()(1));
+    if (lmin / lmax < 0.08) {
+      corridor_degenerate = true;
+      deg_dir = eig_xy.eigenvectors().col(0);
+    }
+  }
+
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(H_metric);
+  if (eig.info() == Eigen::Success) {
+    const Eigen::Vector3d & vals = eig.eigenvalues();
+    const Eigen::Matrix3d & vecs = eig.eigenvectors();
+    Eigen::Vector3d inv_vals;
+    constexpr double kNoiseScale = 0.02;
+    for (int k = 0; k < 3; ++k) {
+      const double v = std::max(vals(k), 1e-4);
+      inv_vals(k) = std::clamp(kNoiseScale / v, 1e-4, 12.0);
+    }
+    out.match.covariance = vecs * inv_vals.asDiagonal() * vecs.transpose();
+    if (corridor_degenerate) {
+      Eigen::Vector3d u3(deg_dir.x(), deg_dir.y(), 0.0);
+      out.match.covariance.noalias() += 12.0 * (u3 * u3.transpose());
+    }
+  } else {
+    out.match.covariance = Eigen::Matrix3d::Identity() * 0.25;
+  }
+
+  Eigen::LDLT<Eigen::Matrix4d> a_ldlt(0.5 * (last_A + last_A.transpose()));
+  if (a_ldlt.info() == Eigen::Success) {
+    const Eigen::Matrix4d P_post = a_ldlt.solve(Eigen::Matrix4d::Identity());
+    if (P_post.allFinite()) {
+      out.posterior_P4 = 0.5 * (P_post + P_post.transpose());
+    }
+  }
+
+  out.match.valid = std::isfinite(out.match.pose.x) && std::isfinite(out.match.pose.y) &&
+    std::isfinite(out.match.pose.theta) && out.match.score > 0.25;
+  return out;
+}
+
 std::array<float, 25> SubmapGrid::computeBevDescriptor(const Vec2 & center_world) const
 {
   std::array<float, 25> desc{};

@@ -104,6 +104,8 @@ struct MapperPipelineDiagnostics
   std::uint64_t async_map_coalesced{0};
   std::uint64_t frozen_map_cache_hits{0};
   std::uint64_t frozen_map_cache_misses{0};
+  std::uint64_t ieskf_direct_frames{0};
+  std::uint64_t ieskf_fallback_frames{0};
   std::size_t num_pruned_submaps{0};
   OnlineCalibStatus online_calib{};
   double ct_time_offset_s{0.0};

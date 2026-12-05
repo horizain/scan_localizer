@@ -191,6 +191,8 @@ void MapperCore::reset()
   global_loop_closures_ = 0;
   pending_unoptimized_loop_edges_ = 0;
   pruned_submaps_ = 0;
+  ieskf_direct_frames_ = 0;
+  ieskf_fallback_frames_ = 0;
   online_calib_.reset();
   bev_index_.clear();
   intensity_loop_index_.clear();
@@ -666,21 +668,70 @@ MapperUpdate MapperCore::processScanWithDelta(
     P4_pred(3, 2) = -step_imu_dt * bg_var_pred;
   }
 
-  MatchResult mr = primary_sm.grid->matchScan(prior_in_sm, scan, mopt);
-  double known_overlap = primary_sm.grid->computeKnownOverlapRatio(
-    mr.valid ? mr.pose : prior_in_sm, scan);
-  bool match_ok =
-    mr.valid &&
-    mr.score >= cfg_.min_match_score &&
-    mr.inlier_ratio >= cfg_.min_match_inlier_ratio &&
-    known_overlap >= cfg_.min_write_overlap_ratio;
-
-  // 里程计航向异常跳变（如冻结缓冲后突发 >35° 转角）或常规窗口配准失败时，启用宽窗自恢复
-  // （仅在 >35° 异常航向跳变时额外尝试零跳变种子 prev_in_sm，避免普通帧回吸）
   const bool anomalous_rot_jump = has_odom && (dth > 0.60);
   if (anomalous_rot_jump) {
     out.fault_flags |= MapFaultFlag::kAnomalousRotJump;
   }
+
+  MatchResult mr;
+  double known_overlap = 0.0;
+  bool match_ok = false;
+  bool used_ieskf = false;
+  SubmapGrid::IeskfMatchResult ieskf_res;
+
+  const bool try_ieskf =
+    cfg_.enable_frontend_ieskf &&
+    cfg_.use_anisotropic_prior_fusion &&
+    (has_odom || use_imu_step) &&
+    !anomalous_rot_jump &&
+    dth_motion <= 0.15 &&
+    primary_sm.grid->hasActiveTsdf();
+  if (try_ieskf) {
+    const double wc = std::cos(world_to_sm.theta);
+    const double ws = std::sin(world_to_sm.theta);
+    Eigen::Matrix4d R4_w2sm = Eigen::Matrix4d::Identity();
+    R4_w2sm(0, 0) = wc;
+    R4_w2sm(0, 1) = -ws;
+    R4_w2sm(1, 0) = ws;
+    R4_w2sm(1, 1) = wc;
+    const Eigen::Matrix4d P4_pred_sm = 0.5 * (
+      R4_w2sm * P4_pred * R4_w2sm.transpose() +
+      (R4_w2sm * P4_pred * R4_w2sm.transpose()).transpose());
+    ieskf_res = primary_sm.grid->matchScanIeskf(
+      prior_in_sm, P4_pred_sm, scan, mopt, cfg_.ieskf_tsdf_obs_var);
+    if (ieskf_res.match.valid) {
+      const double ieskf_ov = primary_sm.grid->computeKnownOverlapRatio(
+        ieskf_res.match.pose, scan);
+      if (ieskf_res.match.score >= std::max(cfg_.min_match_score, cfg_.ieskf_fallback_min_score) &&
+        ieskf_res.match.inlier_ratio >=
+          std::max(cfg_.min_match_inlier_ratio, cfg_.ieskf_fallback_min_inlier) &&
+        ieskf_ov >= cfg_.min_write_overlap_ratio)
+      {
+        mr = ieskf_res.match;
+        known_overlap = ieskf_ov;
+        match_ok = true;
+        used_ieskf = true;
+        ++ieskf_direct_frames_;
+      }
+    }
+    if (!used_ieskf) {
+      ++ieskf_fallback_frames_;
+    }
+  }
+
+  if (!used_ieskf) {
+    mr = primary_sm.grid->matchScan(prior_in_sm, scan, mopt);
+    known_overlap = primary_sm.grid->computeKnownOverlapRatio(
+      mr.valid ? mr.pose : prior_in_sm, scan);
+    match_ok =
+      mr.valid &&
+      mr.score >= cfg_.min_match_score &&
+      mr.inlier_ratio >= cfg_.min_match_inlier_ratio &&
+      known_overlap >= cfg_.min_write_overlap_ratio;
+  }
+
+  // 里程计航向异常跳变（如冻结缓冲后突发 >35° 转角）或常规窗口配准失败时，启用宽窗自恢复
+  // （仅在 >35° 异常航向跳变时额外尝试零跳变种子 prev_in_sm，避免普通帧回吸）
   bool used_recovery = false;
   if (anomalous_rot_jump || !match_ok) {
     MatchOptions rec_opt = mopt;
@@ -784,7 +835,39 @@ MapperUpdate MapperCore::processScanWithDelta(
       (R_sm2w * mr.covariance * R_sm2w.transpose()).transpose());
     match_cov = R_world;
 
-    if (cfg_.use_anisotropic_prior_fusion && (has_odom || use_imu_step)) {
+    if (used_ieskf) {
+      // IESKF 已在单步迭代内联合完成激光 TSDF、轮速与 IMU 先验融合，直接采用后验位姿与协方差
+      est_world = obs_world;
+      Eigen::Matrix4d R4_sm2w = Eigen::Matrix4d::Identity();
+      R4_sm2w(0, 0) = rc;
+      R4_sm2w(0, 1) = -rs;
+      R4_sm2w(1, 0) = rs;
+      R4_sm2w(1, 1) = rc;
+      P4_ = 0.5 * (
+        R4_sm2w * ieskf_res.posterior_P4 * R4_sm2w.transpose() +
+        (R4_sm2w * ieskf_res.posterior_P4 * R4_sm2w.transpose()).transpose());
+      if (use_imu_step && imu_bias_ready) {
+        const double raw_b = gyro_bias_ + ieskf_res.gyro_bias_delta;
+        if (std::abs(raw_b) > cfg_.max_gyro_bias + 1e-9) {
+          out.fault_flags |= MapFaultFlag::kGyroBiasSaturated;
+        }
+        gyro_bias_ = std::clamp(raw_b, -cfg_.max_gyro_bias, cfg_.max_gyro_bias);
+      } else if (use_imu_step && !imu_bias_ready) {
+        const double scan_dyaw = wrap_angle(est_world.theta - prev_pose.theta);
+        const double imu_innov = wrap_angle(
+          scan_dyaw - (step_imu_dyaw - gyro_bias_ * step_imu_dt));
+        const double h_b = -step_imu_dt;
+        const double s_b = h_b * h_b * bg_var_pred + R_world(2, 2) + cfg_.imu_rot_var_floor;
+        const double k_b = (bg_var_pred * h_b) / std::max(1e-9, s_b);
+        const double raw_b = gyro_bias_ + k_b * imu_innov;
+        if (std::abs(raw_b) > cfg_.max_gyro_bias + 1e-9) {
+          out.fault_flags |= MapFaultFlag::kGyroBiasSaturated;
+        }
+        gyro_bias_ = std::clamp(raw_b, -cfg_.max_gyro_bias, cfg_.max_gyro_bias);
+        P4_(3, 3) = std::clamp((1.0 - k_b * h_b) * bg_var_pred, 1e-7, 4.0);
+      }
+      P4_(3, 3) = std::clamp(P4_(3, 3), 1e-7, 4.0);
+    } else if (cfg_.use_anisotropic_prior_fusion && (has_odom || use_imu_step)) {
       const Eigen::Vector3d innov(
         obs_world.x - prior_world.x,
         obs_world.y - prior_world.y,
