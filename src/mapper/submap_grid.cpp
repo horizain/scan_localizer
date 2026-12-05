@@ -15,6 +15,7 @@
 #include "scan_slam/mapper/submap_grid.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 
@@ -695,6 +696,235 @@ double SubmapGrid::probabilityAtWorld(
   return val;
 }
 
+namespace
+{
+
+const std::array<std::uint8_t, 256> & submap_prob_lut()
+{
+  static const std::array<std::uint8_t, 256> kLut = []() {
+      std::array<std::uint8_t, 256> lut{};
+      for (int v = 0; v < 255; ++v) {
+        lut[static_cast<std::size_t>(v)] = static_cast<std::uint8_t>(v);
+      }
+      lut[255] = 25u;
+      return lut;
+    }();
+  return kLut;
+}
+
+struct SubmapCorrelativeScratch
+{
+  std::vector<Vec2> ordered_pts;
+  std::vector<float> rot_gx_f;
+  std::vector<float> rot_gy_f;
+  std::vector<int> base_gx;
+  std::vector<int> base_gy;
+  std::vector<std::int32_t> flat_offs;
+};
+
+void prepare_bit_reversed_scan(const std::vector<Vec2> & pts, SubmapCorrelativeScratch & ws)
+{
+  ws.ordered_pts.clear();
+  ws.ordered_pts.reserve(pts.size());
+  std::size_t pow2 = 1u;
+  int bits = 0;
+  while (pow2 < pts.size()) {
+    pow2 <<= 1u;
+    ++bits;
+  }
+  for (std::size_t k = 0; k < pow2; ++k) {
+    std::size_t rev = 0u;
+    std::size_t v = k;
+    for (int b = 0; b < bits; ++b) {
+      rev = (rev << 1u) | (v & 1u);
+      v >>= 1u;
+    }
+    if (rev < pts.size()) {
+      ws.ordered_pts.push_back(pts[rev]);
+    }
+  }
+  ws.rot_gx_f.resize(ws.ordered_pts.size());
+  ws.rot_gy_f.resize(ws.ordered_pts.size());
+  ws.base_gx.resize(ws.ordered_pts.size());
+  ws.base_gy.resize(ws.ordered_pts.size());
+  ws.flat_offs.resize(ws.ordered_pts.size());
+}
+
+Pose2 correlative_window_search_u8(
+  const std::uint8_t * p8, int width, int height,
+  double origin_x, double origin_y, double inv_res,
+  const Pose2 & prior, const Pose2 & center,
+  double wlin, double wang, double slin, double sang,
+  double pen_w, double opt_wlin, double opt_wang,
+  SubmapCorrelativeScratch & ws)
+{
+  const auto & lut = submap_prob_lut();
+  const int n_pts = static_cast<int>(ws.ordered_pts.size());
+  const double inv_n255 = 1.0 / (255.0 * static_cast<double>(n_pts));
+  const double n255_d = 255.0 * static_cast<double>(n_pts);
+  const double inv_wlin2 = 1.0 / std::max(0.01, opt_wlin * opt_wlin);
+  const double inv_wang2 = 1.0 / std::max(0.005, opt_wang * opt_wang);
+
+  const int nx = static_cast<int>(std::ceil(wlin / slin));
+  const int na = static_cast<int>(std::ceil(wang / sang));
+  const double step_g_d = slin * inv_res;
+  const int step_g_i = static_cast<int>(std::lround(step_g_d));
+  const bool int_step = (step_g_i >= 1) && (std::abs(step_g_d - step_g_i) < 1e-6);
+  const float step_g_f = static_cast<float>(step_g_d);
+
+  double best_score = -1.0;
+  Pose2 local_best = center;
+
+  auto eval_angle_slice = [&](int ia) {
+      const double th = wrap_angle(center.theta + ia * sang);
+      const double c = std::cos(th);
+      const double s = std::sin(th);
+      const double dth_p = wrap_angle(th - prior.theta);
+      const double ang_pen = pen_w * (dth_p * dth_p) * inv_wang2;
+
+      int min_gx = std::numeric_limits<int>::max();
+      int max_gx = std::numeric_limits<int>::min();
+      int min_gy = std::numeric_limits<int>::max();
+      int max_gy = std::numeric_limits<int>::min();
+      for (int i = 0; i < n_pts; ++i) {
+        const auto & pt = ws.ordered_pts[static_cast<std::size_t>(i)];
+        const double rx = c * pt.x() - s * pt.y();
+        const double ry = s * pt.x() + c * pt.y();
+        const double gx_d = (center.x + rx - origin_x) * inv_res;
+        const double gy_d = (center.y + ry - origin_y) * inv_res;
+        if (int_step) {
+          const int gx0 = static_cast<int>(std::floor(gx_d));
+          const int gy0 = static_cast<int>(std::floor(gy_d));
+          ws.base_gx[static_cast<std::size_t>(i)] = gx0;
+          ws.base_gy[static_cast<std::size_t>(i)] = gy0;
+          ws.flat_offs[static_cast<std::size_t>(i)] =
+            static_cast<std::int32_t>(gy0 * width + gx0);
+          min_gx = std::min(min_gx, gx0);
+          max_gx = std::max(max_gx, gx0);
+          min_gy = std::min(min_gy, gy0);
+          max_gy = std::max(max_gy, gy0);
+        } else {
+          ws.rot_gx_f[static_cast<std::size_t>(i)] = static_cast<float>(gx_d);
+          ws.rot_gy_f[static_cast<std::size_t>(i)] = static_cast<float>(gy_d);
+        }
+      }
+
+      const std::int32_t * const offs_ptr = ws.flat_offs.data();
+      const int * const bgx_ptr = ws.base_gx.data();
+      const int * const bgy_ptr = ws.base_gy.data();
+      const float * const fgx_ptr = ws.rot_gx_f.data();
+      const float * const fgy_ptr = ws.rot_gy_f.data();
+
+      for (int iy = -nx; iy <= nx; ++iy) {
+        const double wy_base = center.y + iy * slin;
+        const double dy_p = wy_base - prior.y;
+        const double dy_pen = pen_w * (dy_p * dy_p) * inv_wlin2 + ang_pen;
+        const int dy_g = iy * step_g_i;
+        const float dy_f = static_cast<float>(iy) * step_g_f;
+
+        for (int ix = -nx; ix <= nx; ++ix) {
+          const double wx_base = center.x + ix * slin;
+          const double dx_p = wx_base - prior.x;
+          const double dist_pen = dy_pen + pen_w * (dx_p * dx_p) * inv_wlin2;
+
+          const double req_score = best_score + dist_pen;
+          const std::uint32_t min_sum_u8 = (req_score > 0.0) ?
+            static_cast<std::uint32_t>(std::floor(req_score * n255_d)) : 0u;
+          if (min_sum_u8 >= static_cast<std::uint32_t>(n_pts) * 254u) {
+            continue;
+          }
+
+          std::uint32_t sum_u8 = 0u;
+          bool pruned = false;
+          if (int_step) {
+            const int dx_g = ix * step_g_i;
+            if (min_gx + dx_g >= 0 && max_gx + dx_g < width &&
+              min_gy + dy_g >= 0 && max_gy + dy_g < height)
+            {
+              const std::uint8_t * const base =
+                p8 + static_cast<std::ptrdiff_t>(dy_g) * width + dx_g;
+              int i = 0;
+              for (; i + 4 <= n_pts; i += 4) {
+                sum_u8 += static_cast<std::uint32_t>(lut[base[offs_ptr[i]]]) +
+                  static_cast<std::uint32_t>(lut[base[offs_ptr[i + 1]]]) +
+                  static_cast<std::uint32_t>(lut[base[offs_ptr[i + 2]]]) +
+                  static_cast<std::uint32_t>(lut[base[offs_ptr[i + 3]]]);
+                if (((i + 4) & 15) == 0 && min_sum_u8 > 0u) {
+                  if (sum_u8 + static_cast<std::uint32_t>(n_pts - (i + 4)) * 254u <= min_sum_u8) {
+                    pruned = true;
+                    break;
+                  }
+                }
+              }
+              if (!pruned) {
+                for (; i < n_pts; ++i) {
+                  sum_u8 += static_cast<std::uint32_t>(lut[base[offs_ptr[i]]]);
+                }
+              }
+            } else {
+              for (int i = 0; i < n_pts; ++i) {
+                const int gx = bgx_ptr[i] + dx_g;
+                const int gy = bgy_ptr[i] + dy_g;
+                if (static_cast<unsigned>(gx) < static_cast<unsigned>(width) &&
+                  static_cast<unsigned>(gy) < static_cast<unsigned>(height))
+                {
+                  sum_u8 += static_cast<std::uint32_t>(
+                    lut[p8[static_cast<std::size_t>(gy) * width + gx]]);
+                } else {
+                  sum_u8 += 25u;
+                }
+                if (((i + 1) & 15) == 0 && min_sum_u8 > 0u) {
+                  if (sum_u8 + static_cast<std::uint32_t>(n_pts - 1 - i) * 254u <= min_sum_u8) {
+                    pruned = true;
+                    break;
+                  }
+                }
+              }
+            }
+          } else {
+            const float dx_f = static_cast<float>(ix) * step_g_f;
+            for (int i = 0; i < n_pts; ++i) {
+              const int gx = static_cast<int>(std::floor(fgx_ptr[i] + dx_f));
+              const int gy = static_cast<int>(std::floor(fgy_ptr[i] + dy_f));
+              if (static_cast<unsigned>(gx) < static_cast<unsigned>(width) &&
+                static_cast<unsigned>(gy) < static_cast<unsigned>(height))
+              {
+                sum_u8 += static_cast<std::uint32_t>(
+                  lut[p8[static_cast<std::size_t>(gy) * width + gx]]);
+              } else {
+                sum_u8 += 25u;
+              }
+              if (((i + 1) & 15) == 0 && min_sum_u8 > 0u) {
+                if (sum_u8 + static_cast<std::uint32_t>(n_pts - 1 - i) * 254u <= min_sum_u8) {
+                  pruned = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (pruned) {
+            continue;
+          }
+          const double avg_p = static_cast<double>(sum_u8) * inv_n255 - dist_pen;
+          if (avg_p > best_score) {
+            best_score = avg_p;
+            local_best = Pose2(wx_base, wy_base, th);
+          }
+        }
+      }
+    };
+
+  // 先搜中心角 ia=0，再向外对称展开，尽快抬高 best_score 剪枝下界
+  eval_angle_slice(0);
+  for (int da = 1; da <= na; ++da) {
+    eval_angle_slice(da);
+    eval_angle_slice(-da);
+  }
+  return local_best;
+}
+
+}  // namespace
+
 MatchResult SubmapGrid::matchScan(
   const Pose2 & prior, const Scan & scan, const MatchOptions & opt) const
 {
@@ -704,73 +934,26 @@ MatchResult SubmapGrid::matchScan(
     return res;
   }
 
-  // Stage 1: 两级由粗到精 Correlative 捕获（uint8 零 exp() 查表，自动适配 5cm/2.5cm 高分栅格）
+  // Stage 1: 两级由粗到精 Correlative 捕获（uint8 LUT + 位反转重排 + 整数扁平偏移 + 上界早停）
   Pose2 best_pose = prior;
   const double inv_res = 1.0 / cfg_.resolution;
   const double coarse_lin = std::max(cfg_.resolution, opt.step_lin);
   const double coarse_ang = std::max(0.005, opt.step_ang);
-  std::vector<Vec2> rot_pts(scan.points.size());
   const std::uint8_t * const p8 = prob_u8_.data();
-  const double inv_n255 = 1.0 / (255.0 * static_cast<double>(scan.points.size()));
+  thread_local SubmapCorrelativeScratch ws;
+  prepare_bit_reversed_scan(scan.points, ws);
 
-  auto run_correlative_window = [&](
-    const Pose2 & center, double wlin, double wang, double slin, double sang, double pen_w) {
-      const int nx = static_cast<int>(std::ceil(wlin / slin));
-      const int na = static_cast<int>(std::ceil(wang / sang));
-      double best_score = -1.0;
-      Pose2 local_best = center;
-      for (int ia = -na; ia <= na; ++ia) {
-        const double th = wrap_angle(center.theta + ia * sang);
-        const double c = std::cos(th);
-        const double s = std::sin(th);
-        for (std::size_t i = 0; i < scan.points.size(); ++i) {
-          const double px = scan.points[i].x();
-          const double py = scan.points[i].y();
-          rot_pts[i] = Vec2(c * px - s * py, s * px + c * py);
-        }
-        const double dth_p = wrap_angle(th - prior.theta);
-        for (int iy = -nx; iy <= nx; ++iy) {
-          const double wy_base = center.y + iy * slin;
-          const double dy_p = wy_base - prior.y;
-          for (int ix = -nx; ix <= nx; ++ix) {
-            const double wx_base = center.x + ix * slin;
-            const double dx_p = wx_base - prior.x;
-            std::uint32_t sum_u8 = 0u;
-            for (const auto & rp : rot_pts) {
-              const int gx = static_cast<int>(
-                std::floor((wx_base + rp.x() - origin_x_) * inv_res));
-              const int gy = static_cast<int>(
-                std::floor((wy_base + rp.y() - origin_y_) * inv_res));
-              if (static_cast<unsigned>(gx) < static_cast<unsigned>(width_) &&
-                static_cast<unsigned>(gy) < static_cast<unsigned>(height_))
-              {
-                const std::uint8_t v = p8[static_cast<std::size_t>(gy) * width_ + gx];
-                sum_u8 += (v == 255u) ? 25u : v;
-              } else {
-                sum_u8 += 25u;
-              }
-            }
-            const double dist_pen = pen_w * (
-              (dx_p * dx_p + dy_p * dy_p) / std::max(0.01, opt.window_lin * opt.window_lin) +
-              (dth_p * dth_p) / std::max(0.005, opt.window_ang * opt.window_ang));
-            const double avg_p = static_cast<double>(sum_u8) * inv_n255 - dist_pen;
-            if (avg_p > best_score) {
-              best_score = avg_p;
-              local_best = Pose2(wx_base, wy_base, th);
-            }
-          }
-        }
-      }
-      return local_best;
-    };
-
-  best_pose = run_correlative_window(
-    prior, opt.window_lin, opt.window_ang, coarse_lin, coarse_ang, 2.0e-3);
+  best_pose = correlative_window_search_u8(
+    p8, width_, height_, origin_x_, origin_y_, inv_res,
+    prior, prior, opt.window_lin, opt.window_ang, coarse_lin, coarse_ang,
+    2.0e-3, opt.window_lin, opt.window_ang, ws);
   // 细搜轮：在粗最优 ±1 粗步长内以单格分辨率 & 1/3 角步长重扫，避免高分栅格漏掉单格薄墙
   const double fine_lin = std::max(cfg_.resolution * 0.75, coarse_lin * 0.5);
   const double fine_ang = std::max(0.004, coarse_ang / 3.0);
-  best_pose = run_correlative_window(
-    best_pose, coarse_lin, coarse_ang, fine_lin, fine_ang, 2.0e-3);
+  best_pose = correlative_window_search_u8(
+    p8, width_, height_, origin_x_, origin_y_, inv_res,
+    prior, best_pose, coarse_lin, coarse_ang, fine_lin, fine_ang,
+    2.0e-3, opt.window_lin, opt.window_ang, ws);
 
   // Stage 2: 连续概率场 Gauss-Newton 精修（残差 r_i = 1 - P(T * p_i)，Huber 鲁棒核）
   auto match_prob_cell = [&](int ix, int iy) -> double {
