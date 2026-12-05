@@ -75,6 +75,8 @@ scan_mapper:
     loop_map_resolution_m: 0.05
     max_cached_loop_fields: 32
     enable_imu_scale_guard: true
+    relax_odom_yaw_when_imu_ready: false
+    imu_ready_odom_yaw_info_scale: 0.05
     enable_dynamic_filter: true
     final_map_reproject: false
     reproj_max_free_ray_range: 8.0

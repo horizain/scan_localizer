@@ -141,6 +141,9 @@ struct MapperConfig
   bool anisotropic_odom_info{true};  // 基于匹配协方差特征分解构造各向异性里程计信息矩阵
   double odom_info_floor_xy{25.0};   // 各向异性里程计边沿退化方向正则下限
   double odom_info_floor_theta{25.0};  // 各向异性里程计边航向正则下限
+  // 默认关闭：开启后在 IMU 收敛且未触发尺度保护时放宽位姿图里程计边航向权重（保留平移权重）
+  bool relax_odom_yaw_when_imu_ready{false};
+  double imu_ready_odom_yaw_info_scale{0.05};  // IMU 主导时里程计边航向信息缩放因子 (0, 1]
   double loop_info_scale{0.5};       // 闭环 Hessian 信息缩放因子
   bool final_map_reproject{true};         // saveMapYaml 默认启用全关键帧终态重投影
   double reproj_max_free_ray_range{8.0};  // 终态重投影自由空间截断距离 (m)
@@ -521,6 +524,8 @@ private:
   static Eigen::Matrix3d covarianceToInfo(const Cov3 & cov, double scale);
   static Eigen::Matrix3d buildOdomEdgeInformation(
     const Pose2 & prev_kf_pose, const Cov3 & match_cov, const MapperConfig & cfg);
+  static Eigen::Matrix3d relaxOdomEdgeYawInformation(
+    const Eigen::Matrix3d & info, double yaw_info_scale);
 
   MapperConfig cfg_{};
   Pose2 current_pose_{};
@@ -535,7 +540,8 @@ private:
     double scan_dyaw, double step_imu_dyaw, double step_imu_dt,
     const Pose2 & eff_odom_delta, bool has_odom, double inlier_ratio,
     std::uint32_t & fault_flags);
-  void maybeAddImuPoseEdge(int prev_kf_id, int kf_id, double odom_meas_theta);
+  bool buildImuPoseEdge(
+    int prev_kf_id, int kf_id, double odom_meas_theta, PoseEdge2D & out_edge);
   void commitKeyframeAndSubmaps(
     double stamp_s, const Scan & scan, const Cov3 & match_cov, MapperUpdate & out);
 

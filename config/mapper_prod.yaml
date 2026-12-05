@@ -9,6 +9,7 @@
     # 建图质量与防错台护栏
     max_cached_loop_fields: 16
     enable_imu_scale_guard: true
+    relax_odom_yaw_when_imu_ready: false
     enable_dynamic_filter: true
     final_map_reproject: true
     reproj_max_free_ray_range: 8.0

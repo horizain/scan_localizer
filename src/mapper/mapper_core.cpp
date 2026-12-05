@@ -225,27 +225,29 @@ void MapperCore::checkImuScaleAnomaly(
   }
 }
 
-void MapperCore::maybeAddImuPoseEdge(int prev_kf_id, int kf_id, double odom_meas_theta)
+bool MapperCore::buildImuPoseEdge(
+  int prev_kf_id, int kf_id, double odom_meas_theta, PoseEdge2D & out_edge)
 {
   const double kf_imu_odom_diff = std::abs(wrap_angle(kf_imu_dyaw_ - odom_meas_theta));
   const bool imu_edge_consistent =
     kf_imu_odom_diff <= std::max(0.08, 0.35 * std::abs(odom_meas_theta));
+  bool ready = false;
   if (cfg_.use_imu && !imu_scale_guard_.tripped() && imu_edge_consistent &&
     kf_imu_dt_ > 1e-4 && kf_imu_dt_ <= 10.0 && P4_(3, 3) <= 0.02)
   {
-    PoseEdge2D imu_edge;
-    imu_edge.from_id = prev_kf_id;
-    imu_edge.to_id = kf_id;
-    imu_edge.measurement = Pose2(0.0, 0.0, wrap_angle(kf_imu_dyaw_));
-    imu_edge.is_loop_closure = false;
-    imu_edge.information = Eigen::Matrix3d::Zero();
+    out_edge.from_id = prev_kf_id;
+    out_edge.to_id = kf_id;
+    out_edge.measurement = Pose2(0.0, 0.0, wrap_angle(kf_imu_dyaw_));
+    out_edge.is_loop_closure = false;
+    out_edge.information = Eigen::Matrix3d::Zero();
     const double imu_var = std::max(
       1e-4, cfg_.imu_rot_var_per_rad * std::abs(kf_imu_dyaw_) + 5.0e-4 * kf_imu_dt_);
-    imu_edge.information(2, 2) = std::clamp(1.0 / imu_var, 20.0, 120.0);
-    graph_.addEdge(imu_edge);
+    out_edge.information(2, 2) = std::clamp(1.0 / imu_var, 20.0, 120.0);
+    ready = true;
   }
   kf_imu_dyaw_ = 0.0;
   kf_imu_dt_ = 0.0;
+  return ready;
 }
 
 void MapperCore::onImuGyro(double wz, double dt_s)
@@ -394,6 +396,25 @@ Eigen::Matrix3d MapperCore::buildOdomEdgeInformation(
     }
   }
   return base_info + covarianceToInfo(cov_local, 0.25);
+}
+
+Eigen::Matrix3d MapperCore::relaxOdomEdgeYawInformation(
+  const Eigen::Matrix3d & info, double yaw_info_scale)
+{
+  const double s = std::clamp(
+    std::isfinite(yaw_info_scale) ? yaw_info_scale : 1.0, 1e-3, 1.0);
+  if (s >= 1.0) {
+    return info;
+  }
+  const double alpha = std::sqrt(s);
+  Eigen::Matrix3d out = info;
+  // 合同变换 D*info*D (D=diag(1,1,sqrt(s))) 精确保留 2x2 平移权重并保持 3x3 严格正定
+  out(0, 2) *= alpha;
+  out(1, 2) *= alpha;
+  out(2, 0) *= alpha;
+  out(2, 1) *= alpha;
+  out(2, 2) *= s;
+  return out;
 }
 
 Eigen::Matrix3d MapperCore::covarianceToInfo(const Cov3 & cov, double scale)
@@ -892,8 +913,17 @@ void MapperCore::commitKeyframeAndSubmaps(
   odom_edge.measurement = prev_kf_pose.inverse() * current_pose_;
   odom_edge.is_loop_closure = false;
   odom_edge.information = buildOdomEdgeInformation(prev_kf_pose, match_cov, cfg_);
+  PoseEdge2D imu_edge;
+  const bool has_imu_edge = buildImuPoseEdge(
+    prev_kf_id, kf_id, odom_edge.measurement.theta, imu_edge);
+  if (has_imu_edge && cfg_.relax_odom_yaw_when_imu_ready) {
+    odom_edge.information = relaxOdomEdgeYawInformation(
+      odom_edge.information, cfg_.imu_ready_odom_yaw_info_scale);
+  }
   graph_.addEdge(odom_edge);
-  maybeAddImuPoseEdge(prev_kf_id, kf_id, odom_edge.measurement.theta);
+  if (has_imu_edge) {
+    graph_.addEdge(imu_edge);
+  }
 
   // 4. 更新全部活跃子图（双活跃交叠机制）
   const ScanDescriptor kf_desc = computeScanDescriptor(scan);

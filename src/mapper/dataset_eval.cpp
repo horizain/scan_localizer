@@ -113,6 +113,8 @@ struct EvalArgs
   std::string control_sock_path;
   double map_publish_period_s{0.0};
   bool sync_map_publish{false};
+  bool relax_odom_yaw_when_imu_ready{false};
+  double imu_ready_odom_yaw_info_scale{0.05};
 };
 
 double read_peak_rss_mb()
@@ -729,10 +731,15 @@ bool parse_args(int argc, char ** argv, EvalArgs & a)
       a.map_publish_period_s = std::stod(need_val(arg));
     } else if (arg == "--sync-map-publish") {
       a.sync_map_publish = true;
+    } else if (arg == "--relax-odom-yaw-with-imu") {
+      a.relax_odom_yaw_when_imu_ready = true;
+    } else if (arg == "--imu-ready-odom-yaw-scale") {
+      a.imu_ready_odom_yaw_info_scale = std::stod(need_val(arg));
     } else if (arg == "-h" || arg == "--help") {
       std::cout << "Usage: scan_mapper_dataset_eval --input <file.clf|.slocds|.slocraw> "
                 << "[--relations <file.relations>] [--gt-tum <gt.txt>] "
                 << "[--profile lite|pro|max] [--sync] [--no-odom] "
+                << "[--relax-odom-yaw-with-imu] [--imu-ready-odom-yaw-scale <0..1>] "
                 << "[--realtime | --rate <mult>] [--max-gap-s <sec>] [--drop-late] "
                 << "[--control-sock <path>] [--enable-governor] "
                 << "[--algo-csv <out.csv>] [--json-out <out.json>] "
@@ -776,6 +783,8 @@ int main(int argc, char ** argv)
   if (!imus.empty()) {
     pcfg.core.use_imu = true;
   }
+  pcfg.core.relax_odom_yaw_when_imu_ready = args.relax_odom_yaw_when_imu_ready;
+  pcfg.core.imu_ready_odom_yaw_info_scale = args.imu_ready_odom_yaw_info_scale;
   pcfg.enable_resource_governor = args.enable_governor;
   pcfg.control_socket_path = args.control_sock_path;
 

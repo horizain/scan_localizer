@@ -1382,3 +1382,118 @@ TEST(MapperCoreTest, AsyncOptDefersSmallResidualAndTriggersOnBatchOrLargeResidua
     EXPECT_EQ(core.mapVersion(), ver_before);
   }
 }
+
+TEST(MapperCoreTest, RelaxOdomYawWhenImuReadyPreservesTranslationAndRespectsGuards)
+{
+  const MapperConfig def_cfg;
+  EXPECT_FALSE(def_cfg.relax_odom_yaw_when_imu_ready);
+  EXPECT_NEAR(def_cfg.imu_ready_odom_yaw_info_scale, 0.05, 1e-9);
+
+  const auto wh = sim::make_warehouse(0.05);
+  sim::ScanSimConfig scfg;
+  scfg.beams = 360;
+  scfg.range_max = 12.0;
+  scfg.noise_std = 0.005;
+
+  // 预生成同一组扫描与里程计轨迹，分别对比默认关闭与开启放宽后的位姿图边信息矩阵
+  std::mt19937 rng(77);
+  std::vector<Scan> scans;
+  std::vector<Pose2> odoms;
+  Pose2 pose(4.0, 5.0, 0.0);
+  for (int i = 0; i < 12; ++i) {
+    if (i > 0) {
+      pose = pose * Pose2(0.30, 0.0, 0.0);
+    }
+    scans.push_back(sim::make_scan(wh, pose, scfg, rng));
+    odoms.push_back(pose);
+  }
+
+  auto run_with_relax = [&](bool relax, double scale) {
+      MapperConfig cfg;
+      cfg.use_imu = true;
+      cfg.enable_imu_scale_guard = true;
+      cfg.enable_loop_closure = false;
+      cfg.gyro_bias_init_var = 0.005;  // 直接处于已收敛区间 (<= 0.02)
+      cfg.relax_odom_yaw_when_imu_ready = relax;
+      cfg.imu_ready_odom_yaw_info_scale = scale;
+      MapperCore mapper(cfg);
+      for (std::size_t i = 0; i < scans.size(); ++i) {
+        if (i > 0) {
+          mapper.onImuGyro(0.0, 0.10);
+        }
+        (void)mapper.processScan(static_cast<double>(i) * 0.10, scans[i], odoms[i]);
+      }
+      return mapper;
+    };
+
+  const MapperCore m_off = run_with_relax(false, 0.05);
+  const MapperCore m_on = run_with_relax(true, 0.05);
+  const auto & edges_off = m_off.poseGraph().edges();
+  const auto & edges_on = m_on.poseGraph().edges();
+  ASSERT_EQ(edges_off.size(), edges_on.size());
+
+  int checked_relaxed_pairs = 0;
+  for (std::size_t i = 0; i + 1 < edges_off.size(); ++i) {
+    const auto & e_off = edges_off[i];
+    const auto & e_on = edges_on[i];
+    const auto & next_on = edges_on[i + 1];
+    // 识别相邻的 (odom_edge, imu_edge) 配对
+    const bool is_odom_with_imu =
+      !e_on.is_loop_closure && !next_on.is_loop_closure &&
+      e_on.from_id == next_on.from_id && e_on.to_id == next_on.to_id &&
+      next_on.information.topLeftCorner<2, 2>().norm() < 1e-9 &&
+      next_on.information(2, 2) > 0.0;
+    if (!is_odom_with_imu) {
+      continue;
+    }
+    ++checked_relaxed_pairs;
+    // 2x2 平移信息块必须严格保持一致
+    EXPECT_NEAR(
+      (e_on.information.topLeftCorner<2, 2>() -
+      e_off.information.topLeftCorner<2, 2>()).norm(),
+      0.0, 1e-6);
+    // 航向信息权重按 0.05 缩放，且远小于原值
+    EXPECT_NEAR(e_on.information(2, 2), e_off.information(2, 2) * 0.05, 1e-4);
+    EXPECT_LT(e_on.information(2, 2), e_off.information(2, 2) * 0.10);
+    // 合同变换后仍严格对称正定
+    EXPECT_NEAR((e_on.information - e_on.information.transpose()).norm(), 0.0, 1e-9);
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(e_on.information);
+    ASSERT_EQ(eig.info(), Eigen::Success);
+    EXPECT_GT(eig.eigenvalues()(0), 0.0);
+  }
+  EXPECT_GE(checked_relaxed_pairs, 4);
+
+  // 场景 2：当 IMU 触发尺度异常熔断后，不得放宽里程计边航向权重
+  MapperConfig cfg_guard;
+  cfg_guard.use_imu = true;
+  cfg_guard.enable_imu_scale_guard = true;
+  cfg_guard.enable_loop_closure = false;
+  cfg_guard.relax_odom_yaw_when_imu_ready = true;
+  cfg_guard.imu_ready_odom_yaw_info_scale = 0.05;
+  MapperCore m_guard(cfg_guard);
+
+  std::mt19937 rng2(2026);
+  constexpr double kDt = 0.10;
+  constexpr double kStepYaw = 0.087266;  // 5 deg
+  Pose2 true_pose{6.0, 5.0, 0.0};
+  Pose2 odom{0.0, 0.0, 0.0};
+  for (int i = 0; i < 36; ++i) {
+    if (i > 0) {
+      true_pose.theta = wrap_angle(true_pose.theta + kStepYaw);
+      odom.theta = wrap_angle(odom.theta + kStepYaw);
+      m_guard.onImuGyro(0.25 * (kStepYaw / kDt), kDt);
+    }
+    const auto scan = sim::make_scan(wh, true_pose, scfg, rng2);
+    (void)m_guard.processScan(static_cast<double>(i) * kDt, scan, odom);
+  }
+  ASSERT_TRUE(m_guard.imuScaleAnomalyDetected());
+  const std::size_t edges_before = m_guard.poseGraph().edges().size();
+  // 熔断后再前进一个关键帧，验证新里程计边未添加 IMU 边且保持完整航向权重
+  true_pose = true_pose * Pose2(0.35, 0.0, 0.0);
+  odom = odom * Pose2(0.35, 0.0, 0.0);
+  m_guard.onImuGyro(0.0, kDt);
+  (void)m_guard.processScan(3.6, sim::make_scan(wh, true_pose, scfg, rng2), odom);
+  ASSERT_EQ(m_guard.poseGraph().edges().size(), edges_before + 1u);
+  const auto & post_trip_edge = m_guard.poseGraph().edges().back();
+  EXPECT_GE(post_trip_edge.information(2, 2), cfg_guard.odom_info_theta);
+}

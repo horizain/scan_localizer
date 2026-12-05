@@ -173,6 +173,8 @@ void MapperNode::declareParameters()
   declare_parameter<int>("reproj_min_occ_hits", 2);
   declare_parameter<bool>("enable_map_auto_align", false);
   declare_parameter<bool>("enable_imu_scale_guard", true);
+  declare_parameter<bool>("relax_odom_yaw_when_imu_ready", false);
+  declare_parameter<double>("imu_ready_odom_yaw_info_scale", 0.05);
   declare_parameter<bool>("enable_dynamic_filter", true);
   declare_parameter<std::vector<int64_t>>("loop_worker_cpu_affinity", std::vector<int64_t>{});
   declare_parameter<int>("loop_worker_nice", 10);
@@ -301,6 +303,10 @@ MapperPipelineConfig MapperNode::buildPipelineConfig() const
     static_cast<int>(get_parameter("reproj_min_occ_hits").as_int());
   cfg.core.enable_map_auto_align = get_parameter("enable_map_auto_align").as_bool();
   cfg.core.enable_imu_scale_guard = get_parameter("enable_imu_scale_guard").as_bool();
+  cfg.core.relax_odom_yaw_when_imu_ready =
+    get_parameter("relax_odom_yaw_when_imu_ready").as_bool();
+  cfg.core.imu_ready_odom_yaw_info_scale = std::clamp(
+    get_parameter("imu_ready_odom_yaw_info_scale").as_double(), 1e-3, 1.0);
   cfg.core.submap.enable_dynamic_filter = get_parameter("enable_dynamic_filter").as_bool();
 
   const auto aff = get_parameter("loop_worker_cpu_affinity").as_integer_array();
