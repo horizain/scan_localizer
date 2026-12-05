@@ -354,6 +354,7 @@ BlackboxTrigger default_trigger_for_fault(FaultCode code)
       return BlackboxTrigger::kSensorAnomaly;
     case FaultCode::kCalibOdomScaleDrift:
     case FaultCode::kCalibExtrinsicLoosened:
+    case FaultCode::kCalibOdomStraightYawBias:
       return BlackboxTrigger::kCalibAlarm;
     case FaultCode::kLocGateWallPhys:
       return BlackboxTrigger::kWallPhysReject;

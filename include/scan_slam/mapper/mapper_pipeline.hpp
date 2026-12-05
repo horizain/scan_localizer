@@ -278,6 +278,7 @@ private:
   double last_sys_stat_stamp_s_{-1e18};
   bool odom_ever_received_{false};
   CalibAlarm last_calib_alarm_{CalibAlarm::kNone};
+  bool last_straight_yaw_alarm_{false};
   std::uint64_t last_worker_dropped_{0};
   std::uint64_t last_recorder_dropped_{0};
   std::uint64_t last_recorder_write_errors_{0};
